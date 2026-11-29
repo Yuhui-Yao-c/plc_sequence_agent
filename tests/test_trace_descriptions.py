@@ -463,6 +463,29 @@ class TraceDescriptionTests(unittest.TestCase):
             e['id'] for e in context['evidence'] if e['category'] == 'candidate_path')
         self.assertIn('仅可作上下文', validate_context_result(result, context)[1])
 
+    def test_start_action_anchors_and_source_gate_survive_in_one_description_packet(self):
+        from plc_trace.trace.trace_source_evidence import TraceSourceIndex
+
+        self.record()
+        cmd = self.command(10, 1, 'ControlTwo', 'CY_1=Cylinder[3];CY_2=Cylinder[4];D1=0;D2=1')
+        rows = [cmd]
+        for slot in (1, 2):
+            binding = self.command(0, slot, 'BindDevice', f'CY=Cylinder[{slot + 2}]')
+            binding.update(scope='Program::Bindings', start='', comment=f'下料{slot}号夹子气缸')
+            rows.append(binding)
+            for member, guard in [('AutoAnastole', f'NOT D{slot}'), ('AutoStrOut', f'D{slot}')]:
+                write = self.command(0, len(rows), 'coil_set', f'CY_{slot}.{member}')
+                write.update(scope='ControlTwo::body', start='', guard=guard)
+                rows.append(write)
+        self.write_csv(self.run/'native_command_evidence.csv', rows)
+        idx = TraceSourceIndex(self.run, ('Step[1]',))
+        state = ('step[1]', 10)
+        gate = {'condition_symbols': ['Release'], 'guard': 'Step[1]=10 AND Release', 'scope': 'Program::Step',
+                'source_line': 15, 'from': 10, 'to': 20}
+        packet = idx.context.packet(state, None, 'start_step', [], [], idx.commands[state], [], writes=[gate])
+        self.assertEqual(len(packet['required_actions']), 2)
+        self.assertEqual([e['data'] for e in packet['evidence'] if e['category'] == 'step_condition'], [gate])
+
     def test_timeout_monitoring_evidence_does_not_support_a_fixed_dwell(self):
         self.record(10, 20)
         self.source_edges(self.run, [(10, 20)])

@@ -14,7 +14,7 @@ from plc_trace.capture.write_index import write_index
 from plc_trace.capture.sysmac_discovery import _numbered_network_notes
 from plc_trace.cli import main
 from plc_trace.trace.action_branches import BranchIndex, Write
-from tests.test_plcopen_trace_control import compare, contact, ladder, move, operand, program
+from tests.test_plcopen_trace_control import compare, contact, ladder, move, network, operand, program
 
 
 SCENARIO = """CASE Phase OF
@@ -249,6 +249,103 @@ class ActionBranchTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, '无法续跑'):
                 main()
 
+    def test_sampled_rows_describe_only_the_start_across_endpoints_and_resume(self):
+        def rung(base, start, end, comment, guard=''):
+            enable = base + 4 if guard else base + 3
+            return (network(base + 90, comment) + operand(base + 1, 'Phase')
+                    + operand(base + 2, str(start)) + compare(base + 3, base + 1, base + 2)
+                    + (contact(enable, [base + 3], guard) if guard else '')
+                    + operand(base + 5, str(end)) + move(base + 6, enable, base + 5, 'Phase'))
+
+        self.source_body(ladder(rung(10, 10, 20, '10-夹具夹紧') + rung(20, 20, 30, '20-移至放料位')
+                                + rung(30, 30, 40, '30-升降台下降') + rung(40, 50, 60, '', 'Release')
+                                + rung(50, 60, 70, '60-夹具松开') + rung(60, 70, 80, '70-顶升气缸伸出')
+                                + rung(70, 90, 91, '90-内侧夹具夹紧', 'Left')
+                                + rung(80, 90, 92, '90-外侧夹具松开', 'Right')))
+        trace = self.root / '20260101080000_00001.csv'
+        values = (0, 10, 10, 30, 10, 40, 50, 70, 50, 80, 90, 99)
+        trace.write_text('TraceType,Continuous\nSampleTimingType,interval\nIndex,RawTime,Phase:INT\n'
+                         + ''.join(f'{i},{1700000000000000000 + i * 10**7},{step}\n'
+                                   for i, step in enumerate(values)))
+        out = self.root / 'run'
+        args = ['plc_cli.py', 'trace', '--source', str(self.source), '--trace', str(trace), '--out', str(out)]
+        def run(extra=()):
+            with patch('sys.argv', args + list(extra)), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                main()
+
+        run()
+        packets = []
+        for path in (out/'batches_desc').glob('*.input.json'):
+            batch = json.loads(path.read_bytes())
+            answers = {}
+            for req in batch['rows']:
+                packets.append(req)
+                answer = dict(basis=req['basis'], ok=False, reason='该步缺少可归属的工艺说明。')
+                if req['id'] == 'STEP:phase=50':
+                    fact, = [e for e in req['context']['evidence'] if e['category'] == 'step_condition']
+                    self.assertIn('Release', {s['symbol'] for s in fact['subjects']})
+                    self.assertEqual(req['end'], '')
+                    self.assertFalse({'observed_pair', 'candidate_path', 'neighbor_comment'}
+                                     & {e['category'] for e in req['context']['evidence']})
+                    answer = dict(basis=req['basis'], ok=True, kind='交接判断', reasoning='起始步读取放行许可。',
+                                  actions=[dict(subject='放行许可', action='是否置位', subject_symbol='Release',
+                                                condition_use='check', source_ref=fact['id'])])
+                answers[req['id']] = answer
+            path.with_name(path.name.replace('.input.', '.result.')).write_text(json.dumps({
+                'run_id': batch['run_id'], 'batch_id': batch['batch_id'], 'descs': answers}, ensure_ascii=False))
+        self.assertEqual(sum(r['id'] == 'STEP:phase=50' for r in packets), 1)
+        conflicting, = [r for r in packets if r['id'] == 'STEP:phase=90']
+        self.assertIn('conflicting_comments', conflicting['context']['source_issues'])
+        self.assertFalse(any(e['category'] in ('start_comment', 'step_condition', 'action_anchor')
+                             for e in conflicting['context']['evidence']))
+        run(['--resume'])
+        with (out/'action_desc_final.csv').open(encoding='utf-8-sig') as stream:
+            descriptions = [r for r in csv.DictReader(stream) if r['描述ID'] == 'STEP:phase=50']
+        self.assertEqual({r['结束标签'] for r in descriptions}, {'Phase=70', 'Phase=80'})
+        book = load_workbook(next(out.glob('*.xlsx')), read_only=True)
+        self.addCleanup(book.close)
+        rows = list(book['时序拆解'].values)
+        sampled = {(r[8], r[9]): dict(zip(rows[1], r)) for r in rows[2:] if r[16] == '实测跳变'}
+        for end in (30, 40):
+            row = sampled['Phase=10', f'Phase={end}']
+            self.assertEqual((row['动作描述'], row['描述来源'], row['发生次数']), ('夹具夹紧', '注释', 1))
+            self.assertIn('10-夹具夹紧', row['证据链'])
+        for end in (70, 80):
+            row = sampled['Phase=50', f'Phase={end}']
+            self.assertEqual((row['动作描述'], row['描述来源']), ('判断放行许可是否置位', 'LLM'))
+            self.assertIn('Release', row['证据链'])
+        self.assertIsNone(sampled['Phase=90', 'Phase=99']['动作描述'])
+
+    def test_start_step_keeps_only_common_branch_selectors_and_requires_neutral_wording(self):
+        from plc_trace.description.trace_description_context import _branch_selectors, validate_context_result
+        from plc_trace.description.trace_description_report import action_evidence_text
+
+        def edge(target, guard):
+            return dict(scope='Feed', source_line=target, source_id=f'W{target}', guard=guard,
+                        guard_complete=True, **{'from': 10, 'to': target})
+        writes = [edge(20, 'Phase=10 AND (Ready OR Bypass) AND NOT Route'),
+                  edge(30, 'Phase=10 AND (Route AND Left OR Route AND Right)')]
+        selector, = _branch_selectors(writes)
+        self.assertEqual(selector['condition_symbols'], ['Route'])
+        self.assertEqual([(e['to'], e['required_value']) for e in selector['exits']], [(20, False), (30, True)])
+        self.assertFalse(list(_branch_selectors([*writes, edge(40, 'Phase=10 AND Bypass')])))
+        self.assertFalse(list(_branch_selectors([writes[0], dict(writes[1], guard_complete=False)])))
+        packet = dict(schema='trace-description-context-v4', basis='test', required_actions=[], evidence=[
+            dict(id='step', category='source_step', local=True, data={'variable': 'phase', 'from': 10}),
+            dict(id='choice', category='branch_selector', local=True, data=selector)])
+        clause = dict(subject='选路信号', subject_symbol='Route', source_ref='choice', condition_use='check')
+        reply = dict(basis='test', ok=True, kind='分支判断', reasoning='各出口分别判断选路位。', actions=[clause])
+        candidate, issue = validate_context_result(reply, packet)
+        self.assertFalse(issue)
+        self.assertEqual(candidate['desc'], '根据选路信号状态选择分支')
+        evidence = action_evidence_text({'description_context': packet}, candidate)
+        self.assertIn('Route=0 对应出口 20', evidence)
+        self.assertIn('W30', evidence)
+        for changes in (dict(condition_use='wait'), dict(action='置位'), dict(subject_symbol='Ready')):
+            candidate, issue = validate_context_result(dict(reply, actions=[dict(clause, **changes)]), packet)
+            self.assertIsNone(candidate)
+            self.assertTrue(issue)
+
     def test_main_sheet_keeps_sampled_path_and_same_endpoint_competition_once(self):
         self.st("""CASE Phase OF
             10: Phase:=20;
@@ -281,7 +378,8 @@ class ActionBranchTests(unittest.TestCase):
             ('Phase=110', 'Phase=120', 10, 1, 1), ('Phase=120', 'Phase=140', 30, 1, 1)})
         self.assertEqual(len(pair(110, 120)), 1)
         self.assertIn('10 → 20 → 100 → 110', pair(10, 110)[0][14])
-        self.assertEqual(pair(10, 110)[0][5], 'Trace')
+        self.assertEqual(pair(10, 110)[0][4:6], (None, None))
+        self.assertEqual(pair(10, 110)[0][16], '实测跳变')
         for a, b in ((10, 20), (20, 100), (20, 200), (100, 110)):
             self.assertEqual([r[6] for r in pair(a, b)], [None])
         self.assertEqual([r[6] for r in pair(120, 140)], [30, None])

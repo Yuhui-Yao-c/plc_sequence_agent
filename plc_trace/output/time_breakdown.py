@@ -14,8 +14,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
-from plc_trace.description.trace_description_report import annotation_evidence_text, annotation_supplement, waiting_role
-from plc_trace.trace.branch_report import EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE
+from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
+from plc_trace.trace.branch_report import EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
 from plc_trace.trace.sample_continuity import GAP_FILE
 from plc_trace.trace.trace_source_evidence import EVIDENCE_FILE, RELATION_TEXT
 
@@ -118,6 +118,7 @@ def _header(ws, proc, digest):
     notes = {'构成要素': '工位标识-源码例程原名。每个完整步序变量独立分块。批注中可查通道和所属源码位置。',
              '动作时间': '模板的独立动作时间。本表记录观测停留时长，见时长（ms）。',
              '完成时间': '多次采集按状态对归并，无法给出单次执行的累计完成时间。',
+             '动作描述': '该开始步执行的指令、判断或等待条件。描述来源及源码引用见证据链。',
              '动作': '按开始标签分类。等待步填「等待」。执行动作、动作与等待并存、直接过渡填「动作」。'
                    '证据不足的步暂列「动作」，单元格批注及证据链注明待核。分类说明步序职责，实测停留另见时长列。',
              '时长（ms）': '起始步进入和离开均在同一连续采样段内时才计时。显示完整观测的中位数，单位为毫秒。空白表示没有完整计时。',
@@ -159,19 +160,21 @@ def _evidence(pair, desc, info, audits):
     if pair.get('状态') == 'trace_observation':
         details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源')
                    if pair.get(field)]
-        return '\n'.join(filter(None, [obs, audit, *details]))
-    relation = RELATION_TEXT.get(pair.get('源码关系'), '源码关系待核')
-    loc = '，'.join(s for s in (pair.get('证据POU'), pair.get('证据节点')) if s)
-    parts = [obs, audit or '观测依据仅有状态对 CSV，跳变和稳定段台账缺失', relation + (f'〔{loc}〕' if loc else '')]
-    if EVIDENCE_FILE in audits:
-        parts.append(f'{EVIDENCE_FILE} → pairs → {start}|||{end}')
+        parts = list(filter(None, [obs, audit, *details]))
+        parts.append('动作描述对应开始标签 ' + start)
     else:
-        parts.append('本轮源码证据索引缺失')
-    if guard := pair.get('原始条件'):
-        parts.append('源码门控 ' + guard)
-    if path := info.get('candidate_path'):
-        steps = [path[0]['from'], *(edge['to'] for edge in path)]
-        parts.append('源码候选路径（中间步未经本次采样确认） ' + ' → '.join(map(str, steps)))
+        relation = RELATION_TEXT.get(pair.get('源码关系'), '源码关系待核')
+        loc = '，'.join(s for s in (pair.get('证据POU'), pair.get('证据节点')) if s)
+        parts = [obs, audit or '观测依据仅有状态对 CSV，跳变和稳定段台账缺失', relation + (f'〔{loc}〕' if loc else '')]
+        if EVIDENCE_FILE in audits:
+            parts.append(f'{EVIDENCE_FILE} → pairs → {start}|||{end}')
+        else:
+            parts.append('本轮源码证据索引缺失')
+        if guard := pair.get('原始条件'):
+            parts.append('源码门控 ' + guard)
+        if path := info.get('candidate_path'):
+            steps = [path[0]['from'], *(edge['to'] for edge in path)]
+            parts.append('源码候选路径（中间步未经本次采样确认） ' + ' → '.join(map(str, steps)))
     if variables := desc.get('动作变量') or pair.get('动作变量'):
         parts.append('源码动作变量（引用） ' + variables)
     detail = desc.get('证据')
@@ -315,10 +318,10 @@ def _remark(pair, desc, info, owner, role):
         notes.append('多个源码位置都可能控制本步，需确认归属。')
     elif relation == 'unresolved':
         notes.append('源码中尚未找到与这次跳变对应的路径。')
-    if not observation and not desc.get('动作描述'):
+    if not desc.get('动作描述'):
         status = desc.get('描述状态')
         notes.append({'B档待处理': '动作描述待补写。', 'B档待修订': '动作描述需重新核对。'}.get(
-            status, '动作描述缺少可核对的依据。'))
+            status, ('动作描述待核：' + desc['待核原因'] if desc.get('待核原因') else '动作描述缺少可核对的依据。')))
     if role in ('待料', '堵料'):
         direction = '上游供料' if role == '待料' else '下游接料'
         notes.append(f'等待{direction}。' if not desc.get('描述来源', '').startswith('B档')
@@ -502,16 +505,19 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
             first = r
             for pair in records:
                 start, end = pair['开始标签'], pair['结束标签']
-                key = pair.get('分支ID') or (start, end)
+                key = row_key(pair) if branch_mode else (start, end)
                 desc = descriptions.get(key, {})
                 info = evidence.get(key if branch_mode else f'{start}|||{end}', {})
+                if branch_mode and info.get('description') and not desc.get('描述状态'):
+                    # An A-only preparation or older export predates the resolved observation rows.
+                    role, ref = waiting_role(info, start)
+                    desc = {'动作描述': action_text(info['description'], start), '描述状态': '源码注释',
+                            '描述来源': info['description_source'], '证据': annotation_evidence_text(info),
+                            '注释补充': annotation_supplement(info), '等待判定': role, '等待依据': ref}
                 text = desc.get('动作描述', '')
                 status = desc.get('描述状态', '')
                 origin = _origin(desc)
                 b_rows += int(origin == 'LLM')
-                if pair.get('状态') == 'trace_observation':
-                    text = f"实测跳变 {start.rsplit('=', 1)[-1]} → {end.rsplit('=', 1)[-1]}"
-                    origin = 'Trace'
                 kind, basis, pending = kinds[start.casefold()]
                 kind_counts[kind] += 1
                 kind_review_rows += int(pending)

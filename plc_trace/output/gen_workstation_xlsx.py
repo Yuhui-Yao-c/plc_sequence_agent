@@ -22,7 +22,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 from plc_trace.output.time_breakdown import restore_annotation_details, write_breakdown
-from plc_trace.trace.branch_report import BRANCH_FILE, OBSERVATIONS_FILE, delivery_evidence, observation_display_rows
+from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations
 from plc_trace.trace.trace_source_evidence import read_trace_evidence
 from plc_trace.output.station_identity import source_station_displays
 from plc_trace.output.utils import load_station_identity, infer_proc_name
@@ -397,7 +397,7 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
             vt = '' if pd.isna(vt) or str(vt).strip() in ('nan', 'None') else str(vt)
             desc_text = r.get('动作描述', '')
             desc_text = '' if pd.isna(desc_text) or str(desc_text).strip().lower() in ('nan', 'none') else str(desc_text).strip()
-            key = cell_str(r.get('分支ID', '')) if branch_mode else (str(r['开始标签']), str(r['结束标签']))
+            key = (cell_str(r.get('描述ID', '')) or cell_str(r.get('分支ID', ''))) if branch_mode else (str(r['开始标签']), str(r['结束标签']))
             desc_map[key] = {
                 '动作描述': desc_text, '动作变量': vt,
                 **{field: cell_str(r.get(field, '')) for field in (
@@ -408,8 +408,7 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
     df = pd.read_csv(prediction, dtype=str, encoding='utf-8-sig')
     observations = None
     if branch_mode:
-        with open(os.path.join(run, OBSERVATIONS_FILE), encoding='utf-8-sig', newline='') as stream:
-            observations = list(csv.DictReader(stream))
+        observations = read_observations(run)
         measured = pd.DataFrame.from_records(observation_display_rows(observations))
         if not measured.empty:
             df = pd.concat([measured, df], ignore_index=True)

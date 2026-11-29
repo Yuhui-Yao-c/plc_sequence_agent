@@ -4,7 +4,9 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.capture.write_index import write_index
+from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import _conditions, _numeric_conditions, step_comment_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.action_branches import BranchIndex, Write
@@ -27,8 +29,12 @@ def dump_rows(path, fields, records):
         writer.writerows(records)
 
 
+def step_id(label):
+    return 'STEP:' + label.casefold()
+
+
 def row_key(row):
-    return row.get('分支ID') or f"{row['开始标签']}|||{row['结束标签']}"
+    return row.get('描述ID') or row.get('分支ID') or f"{row['开始标签']}|||{row['结束标签']}"
 
 
 def observation_display_rows(observations):
@@ -37,15 +43,61 @@ def observation_display_rows(observations):
               '源码步序路径', '所属程序段', '其他写入来源', *TIME_FIELDS)
     for row in observations:
         if not row['分支ID']:
-            yield {**{key: row[key] for key in fields}, '状态': 'trace_observation', '本次状态': '实测跳变'}
+            yield {**{key: row.get(key, '') for key in fields}, '描述ID': step_id(row['开始标签']),
+                   '状态': 'trace_observation', '本次状态': '实测跳变'}
+
+
+def read_observations(run):
+    with (Path(run) / OBSERVATIONS_FILE).open(encoding='utf-8-sig', newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def documented_start(notes, label):
+    """Select one start-state annotation in one scope, without consulting the sampled destination."""
+    applicable = [n for n in notes if n.get('applies_to_step', True) and n.get('text')]
+    scopes = {n.get('scope') for n in applicable}
+    if len(scopes) != 1 or not all(scopes) or not all(n.get('id') for n in applicable):
+        return {}
+    rank = max(n.get('priority', 0) for n in applicable)
+    best = [n for n in applicable if n.get('priority', 0) == rank]
+    if len({action_text(n['text'], label) for n in best}) != 1:
+        return {}
+    return dict(relation='start_step', description=best[0]['text'], description_source='A档(起始步源码注释)',
+                description_refs=list(dict.fromkeys(n['id'] for n in best)), start_notes=best)
 
 
 def delivery_evidence(run):
-    path = Path(run) / EVIDENCE_FILE
-    if path.is_file():
-        return json.loads(path.read_text(encoding='utf-8'))['branches']
     from plc_trace.trace.trace_source_evidence import read_trace_evidence
-    return read_trace_evidence(run)
+    path = Path(run) / EVIDENCE_FILE
+    if not path.is_file():
+        return read_trace_evidence(run)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if 'start_steps' in data:
+        return {**data['branches'], **data['start_steps']}
+    # Re-render a saved branch run. Its exact-start notes can still support an A description.
+    # Require agreement across the old branch writes too, even when only one row was measured.
+    by_start = defaultdict(dict)
+    ambiguous = set()
+    for key, info in (read_trace_evidence(run) or {}).items():
+        label = step_id(key.split('|||', 1)[0])
+        if info.get('relation') == 'ambiguous_scope' or 'conflicting_comments' in info.get('source_issues', ()):
+            ambiguous.add(label)
+        for note in info.get('start_notes', ()):
+            by_start[label][note.get('id')] = note
+    for info in data['branches'].values():
+        site = info.get('site', {})
+        direct = info.get('direct', ())
+        if not direct or 'from' not in direct[0] or not site.get('selector'):
+            continue
+        label = f"{site['selector']}={direct[0]['from']}"
+        key = step_id(label)
+        note = documented_start(by_start.get(key, {}).values(), label)
+        if note and (not info.get('description') or
+                     action_text(info['description'], label) != action_text(note['description'], label)):
+            ambiguous.add(key)
+    archived = {key: info for key, notes in by_start.items()
+                if key not in ambiguous and (info := documented_start(notes.values(), key))}
+    return {**data['branches'], **archived}
 
 
 def save_step_kinds(run, source_kinds, rows):
@@ -99,6 +151,51 @@ def describe(index, edge, status):
             'description': description, 'description_source': 'A档(源码控制注释)' if description else '',
             'description_refs': refs, 'source_issues': issues, 'description_context': context,
             'basis': context.get('basis', '')}
+
+
+def describe_start(source, graph, state, label, existing):
+    """Describe a sampled starting state across its possible exits, including unadmitted writes."""
+    edges = graph.outgoing.get(state, ())
+    unknown = graph.unresolved.get(state, ()) or graph.unresolved.get((state[0], None), ())
+    owners = {e.body[:4] for e in edges}  # channel, owning program/routine, bound call path
+    notes = source.notes.get(state, ())
+    scopes = {e.site['scope'] for e in edges} or {n['scope'] for n in notes}
+    issues = []
+    if len(owners) > 1 or len(scopes) > 1 or len(source.bindings.get(state[0], ())) > 1:
+        issues.append('ambiguous_scope')
+    if unknown:
+        issues.append('dynamic_state_write')
+    facts = [] if issues else [existing.get(e.id) or describe(source, e, '源码出口') for e in edges]
+    titles = {f.get('description', '') for f in facts}
+    writes = [w for f in facts for w in f['direct']]
+    if titles and '' not in titles and len({action_text(t, label) for t in titles}) == 1:
+        selected = {n['id']: n for f in facts for n in f.get('start_notes', ())}
+        return dict(relation='start_step', description=facts[0]['description'], description_source='A档(起始步源码注释)',
+                    description_refs=list(dict.fromkeys(ref for f in facts for ref in f['description_refs'])),
+                    start_notes=list(selected.values()), start_state_writes=writes)
+    if not issues and not (titles - {''}) and len(facts) <= 1:
+        annotation = documented_start((n for n in notes if not scopes or n['scope'] in scopes), label)
+        if annotation:
+            return annotation
+    if len(titles) > 1:
+        issues.append('conflicting_comments')
+    # The same instruction must belong to every possible exit. Commands on later steps
+    # and commands private to one competing branch cannot describe this measurement.
+    commands = []
+    if facts:
+        common = set.intersection(*({c['id'] for c in f['linked_commands']} for f in facts))
+        commands = [c for c in facts[0]['linked_commands'] if c['id'] in common]
+        if len(facts) > 1:
+            # A native rung can list sibling commands under mutually exclusive enables.
+            commands = [c for c in commands if c.get('guard_complete') and all(
+                w['guard_complete'] and implies_at(source_condition(w['guard']), source_condition(c['guard']), *state)
+                for w in writes)]
+    shared_guard = writes[:1] if writes and all(w['guard_complete'] for w in writes) and len({
+        w['guard'] for w in writes}) == 1 else []
+    packet = source.context.packet(state, None, 'start_step', [], [], commands, [], issues, writes=shared_guard,
+                                   alternatives=writes if not shared_guard else ())
+    return dict(relation='start_step', description='', description_refs=[], source_issues=issues,
+                start_commands=commands, start_state_writes=writes, description_context=packet, basis=packet['basis'])
 
 
 def number(s):
@@ -208,8 +305,13 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     dump_rows(run / BRANCH_FILE, [*PAIR_FIELDS, *BRANCH_FIELDS], rows)
     comparison = []
     origins = []
+    start_steps = {}
     for key, row in observations.items():
         outcome = outcomes[key]
+        label = row['开始标签']
+        ident = step_id(label)
+        if not outcome.get('branch') and ident not in start_steps:
+            start_steps[ident] = describe_start(source_index, index, key[:2], label, evidence)
         if event_counts[key] != row['发生次数']:
             raise ValueError(f'原始跳变与状态对计数不一致 {key}')
         for ident in (*outcome['candidates'], *outcome['pending_exits']):
@@ -231,7 +333,8 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号',
               '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
     save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
-    (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 2, 'branches': evidence, 'candidates': links,'observations':origins},
+    (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 3, 'branches': evidence, 'start_steps': start_steps,
+                                                'candidates': links, 'observations': origins},
                                                ensure_ascii=False, indent=1), encoding='utf-8')
     return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations),
             'origins':dict(Counter(o['kind'] for o in origins)),

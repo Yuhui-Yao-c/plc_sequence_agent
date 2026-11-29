@@ -16,9 +16,9 @@ import pandas as pd
 from plc_trace.paths import RESOURCE_ROOT
 from plc_trace.output.gen_workstation_xlsx import load_action_map, var_of, load_var_docs
 from plc_trace.trace.trace_source_evidence import RELATION_TEXT
-from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, row_key
+from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key
 from plc_trace.description.trace_description_report import (
-    action_evidence_text, annotation_evidence_text, annotation_supplement, waiting_role,
+    action_evidence_text, action_text, annotation_evidence_text, annotation_supplement, waiting_role,
 )
 from plc_trace.description.trace_description_context import (
     LEGACY_CLAUSE_SCHEMA, SCHEMA as TRACE_CONTEXT_SCHEMA, validate_context_result,
@@ -288,16 +288,21 @@ def cmd_a(run):
     p = os.path.join(run, 'action_desc_a.csv')
     if trace_evidence is not None:
         rows = []
-        for i, r in df.iterrows():
+        inputs = df.to_dict('records')
+        branch_mode = Path(src_csv).name == BRANCH_FILE
+        if branch_mode:
+            inputs.extend(observation_display_rows(read_observations(run)))
+        for i, r in enumerate(inputs):
             key = row_key(r)
             evidence = trace_evidence.get(key, {})
             desc = evidence.get('description', '')
             rows.append({
-                '分支ID': r.get('分支ID', ''), '行号': i, '开始标签': r['开始标签'], '结束标签': r['结束标签'],
+                '分支ID': r.get('分支ID', ''), '描述ID': key, '行号': i,
+                '开始标签': r['开始标签'], '结束标签': r['结束标签'],
                 '动作变量': r.get('动作变量', ''), 'A档描述': desc,
                 '行性质': '源码步序' if desc else '待核验',
             })
-        fields = _A_FIELDS + (['分支ID'] if '分支ID' in df else [])
+        fields = _A_FIELDS + (['分支ID', '描述ID'] if branch_mode else [])
         pd.DataFrame(rows, columns=fields).to_csv(p, index=False, encoding='utf-8-sig')
         print(f"Trace A档: {sum(bool(r['A档描述']) for r in rows)}/{len(rows)}行有对齐源码注释")
         return p
@@ -367,6 +372,8 @@ def cmd_build(run, batch_size=40):
     trace_evidence = delivery_evidence(run)
     run_id = _description_run_id(run)
     if trace_evidence is not None:
+        if '描述ID' in df:
+            df = df.drop_duplicates('描述ID')
         return _build_trace_batches(df, outdir, trace_evidence, batch_size, run_id)
     # Rebuild only the inputs. Results are matched to the current batch and source basis.
     for f in outdir.glob('*.input.json'):
@@ -444,11 +451,13 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
         key = row_key(row)
         info = evidence.get(key, {})
         context = info.get('description_context', {})
+        if not context and not info.get('b_evidence') and '描述ID' in row and not row.get('分支ID'):
+            continue  # A historical observation can have no surviving local source evidence.
         if context.get('schema') != TRACE_CONTEXT_SCHEMA:
             raise ValueError('Trace描述上下文需更新，请用当前版本运行trace --force以重建证据包')
         rows.append({
-            'id': key, 'basis': info['basis'], 'start': row['开始标签'], 'end': row['结束标签'],
-            'context': context,
+            'id': key, 'basis': info['basis'], 'start': row['开始标签'],
+            'end': '' if info['relation'] == 'start_step' else row['结束标签'], 'context': context,
         })
     chunks, chunk, size = [], [], 0
     for row in rows:
@@ -475,6 +484,7 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
                 'source_write写入保留对象、值和门控。定位命令、结果写入和反馈判断分别描述，避免把条件说成执行动作。'
                 '如引用本步注释且其中明确包含对象和动作，可省略subject_symbol。'
                 '有目标时填写target，引用实参时用target_parameter写出同一调用中的形参名。'
+                'branch_selector表示不同源码出口要求同一信号取相反的值。绑定该信号，填写condition_use=check，省略action和target。'
                 '工艺词和kind按当前工程表达。命名类比只用于识别对象，不能当动作依据。'
                 '步号不匹配的注释仅作上下文。区分指令、反馈与完成，区分超时监控和正常等待。'
                 '明确为物料交接等待时，可在wait分句附material_flow：side为upstream（待料）或downstream（堵料），peer_quote及handoff_quote分别原样引用所选subject的label中的交接方与物料交接。缺少任一依据就省略。保留basis、kind及reasoning。缺证据时提交ok=false和明确的reason。交付描述由通过的分句合成。'
@@ -600,7 +610,9 @@ def _validate_trace(run, a, evidence, allowed, stats):
                       else RELATION_TEXT.get(relation, '缺少Trace源码证据，需重跑'))
             counts['unresolved_rows'] += 1
         wait, wait_ref = waiting_role(info, row['开始标签'], candidate, results.get(key))
-        record = {k: row[k] for k in ('行号', '开始标签', '结束标签', '动作变量', '分支ID') if k in row}
+        if status == '源码注释' and '描述ID' in row:
+            desc = action_text(desc, row['开始标签'])
+        record = {k: row[k] for k in ('行号', '开始标签', '结束标签', '动作变量', '分支ID', '描述ID') if k in row}
         rows.append({
             **record, '动作描述': desc, '行性质': kind, '描述来源': source,
             '描述状态': status, '证据引用': '; '.join(refs),
@@ -612,7 +624,7 @@ def _validate_trace(run, a, evidence, allowed, stats):
         })
         if reason:
             review.append({**record, '描述状态': status, '原因': reason})
-    fields = ['行号', '开始标签', '结束标签', '动作变量'] + (['分支ID'] if '分支ID' in a else [])
+    fields = ['行号', '开始标签', '结束标签', '动作变量'] + [k for k in ('分支ID', '描述ID') if k in a]
     out = run / 'action_desc_final.csv'
     columns = fields + ['动作描述', '行性质', '描述来源', '描述状态', '证据引用', '推断依据', '证据等级', '注释补充', '证据', '等待判定', '等待依据', '待核原因']
     pd.DataFrame(rows, columns=columns).to_csv(out, index=False, encoding='utf-8-sig')

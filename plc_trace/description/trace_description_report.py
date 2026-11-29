@@ -118,6 +118,13 @@ def _fact_text(item):
         detail = f'{role}「{data["text"]}」'
     elif category == 'timer_alarm':
         detail = f'定时器输出关联报警 {data["target"]}'
+    elif category == 'branch_selector':
+        signal, = data['condition_symbols']
+        paths = [f"{signal}={int(e['required_value'])} 对应出口 {e['to']}"
+                 + _location(e, e['source_id'], include_scope=False) for e in data['exits']]
+        detail = '本步分支选择条件。' + '。'.join(paths)
+    elif category == 'source_step':
+        detail = f"起始步 {data['variable']}={data['from']}"
     elif category in ('observed_pair', 'source_branch'):
         return ''  # The Trace pair is already in the report's two label cells.
     else:
@@ -161,7 +168,7 @@ def action_evidence_text(info, candidate):
 def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     references = info.get('description_refs', ())
-    records = {e.get('source_id'): e for e in info.get('direct', ())}
+    records = {e.get('source_id'): e for e in (*info.get('start_state_writes', ()), *info.get('direct', ()))}
     records.update((n.get('id'), n) for n in info.get('start_notes', ()))
     lines = []
     for ref in references:
@@ -169,6 +176,15 @@ def annotation_evidence_text(info):
         text = info['description']  # A multi-step source note can contain other branches.
         lines.append(f'起始步原注「{text}」' + _location(record, ref))
     return '\n'.join(dict.fromkeys(lines))
+
+
+def action_text(text, start):
+    """Drop only an explicit heading for this exact step. Keep parallel actions and equipment numbers."""
+    heading = re.match(r'^\s*(?:#\s*|步\s*)?([+-]?\d+)\s*(?:[-—:：]|>+)\s*|^\s*步\s*([+-]?\d+)\s*(?=[^\d\s])', text)
+    number = start.rpartition('=')[2].strip()
+    if heading and re.fullmatch(r'[+-]?\d+', number) and int(heading[1] or heading[2]) == int(number):
+        return text[heading.end():].strip() or text
+    return text
 
 
 def _comment_wait(text, start):

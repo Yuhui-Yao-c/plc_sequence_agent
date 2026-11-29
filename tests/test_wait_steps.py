@@ -10,7 +10,7 @@ import unittest
 from plc_trace.analysis.wait_conditions import bind, operands, truth
 from plc_trace.analysis.wait_steps import WaitIndex, wait_note
 from plc_trace.runtime.understanding import run
-from plc_trace.source.source_expressions import source_condition
+from plc_trace.source.source_expressions import SourceConditions, source_condition, valid_scalar
 from plc_trace.trace.wait_observations import Observations
 from tests.test_plcopen_trace_control import compare, ladder, move, network, operand, port, program
 
@@ -128,6 +128,15 @@ class WaitStepsTests(unittest.TestCase):
         self.assertIs(truth(expr, {'pressure':1}), False)
         self.assertIsNone(truth(expr, {'pressure':3.5,'left':1}))
         self.assertIs(truth(expr, {'pressure':3.5,'temp':3.5}), True)
+
+    def test_typed_pressure_limits_preserve_the_guard_without_creating_input_tags(self):
+        parser = SourceConditions()
+        for literal in ('real#0', 'LREAL#-1.5E+3'):
+            pred = parser.relational('Pressure[2]', '=', literal)
+            self.assertEqual(parser.definitions[pred.args[0]]['reads'], ['Pressure[2]'])
+            self.assertIn(literal, parser.expand(pred.text()))
+        self.assertFalse(valid_scalar('REAL#Bad'))
+        self.assertFalse(valid_scalar('LREAL#1.5Missing'))
 
     def test_trace_dwell_and_optional_arm_releases_without_permission(self):
         s=self.step(self.index(project(CONSUMER,PRODUCER)))

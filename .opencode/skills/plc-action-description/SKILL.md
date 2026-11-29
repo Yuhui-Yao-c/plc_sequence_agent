@@ -14,7 +14,7 @@ compatibility: opencode
 
 | 入口 | 当前输入 | 使用协议 |
 | --- | --- | --- |
-| 一 | 分支 ID、`trace_branch_evidence.json`、A 档和批次上下文 | Trace `trace-description-context-v4` |
+| 一 | 描述 ID、`trace_branch_evidence.json`、A 档和批次上下文 | Trace `trace-description-context-v4` |
 
 本环节使用本轮源码和观测证据。GT、人工表、历史结果和后加监控不得作为描述依据。
 
@@ -24,7 +24,7 @@ compatibility: opencode
 
 #### 注释与观测证据
 
-- 以分支 ID 查对应上下文。同端点存在多个写点时逐个核对，未观测分支只描述源码职责。有唯一适用的起始步注释就填 A 档，按完整状态变量及数组下标对齐。观测跨步时照填已知注释，同时保留迁移复核。
+- 以描述 ID 查本轮上下文。写点 ID 定位分支；STEP 项定位独立测量行的起始步。STEP 项只采用归属确定的起始步原注或各候选出口共有的本步指令与条件。同一次采集跨过的中间步单独核对。同端点存在多个写点时逐个核对，未观测分支只描述源码职责。有唯一适用的起始步注释就填 A 档，按完整状态变量及数组下标对齐。观测跨步时照填已知注释，同时保留迁移复核。
 - PLCopen 通过 LD/FBD 接线、FB 实例具名实参和 ST 分支定位本步。内嵌 `EXECUTE` 同时保留外层使能和内部写入条件。步注释、条件写入和迁移分别保存。有明确门控和类型的算术回写按源码求步值，FB 的运行时输出仍需复核。
 - 沿原始控制链核对注释。跨多步注释只选能归属本步的原文片段。多个适用原文冲突时交复核。全局数组按完整通道及实际写入 POU 对齐。`trace_source_evidence.json` 提供 XML 位置、实例绑定、写步表达式和待核原因。
 - 排除后加的测量触发、工程计时、监控赋值、统计、显示文本和历史候选注释。只从当前工程的源码、变量文档和控制证据取义。
@@ -35,7 +35,7 @@ compatibility: opencode
 
 1. 逐个核对 `context.required_actions`，提交每个锚点的 `action_ref`。锚点保留已绑定对象、指令和已知目标。并行对象分别覆盖。有相反方向时查看实参和门控，区分条件请求与现场执行。
 2. 通用分句填写 `subject`、`action`、`source_ref` 和 `subject_symbol`。`source_ref` 指向本步写入、已定位的指令、已解析的控制条件或适用注释。`subject_symbol` 填该证据中的完整 PLC 对象或条件符号。注释已明确包含对象和动作时可省略该字段。名称示例和相邻步可以写入 `evidence_refs` 作为辅助引用。
-   证据提供 `subjects` 时，从符合当前分支的同一证据项选择 `symbol`。引用 `step_condition` 时填写 `condition_use` 为 `wait` 或 `check`。`subject` 写对象，`action` 写具体判据。若所选对象带 `numeric_predicate`，省略 `action` 和 `target`，程序按源码渲染比较方向及数值。对于 `source_write`，检查 `write_value`、原始门控和实例实参。
+   证据提供 `subjects` 时，从符合当前分支的同一证据项选择 `symbol`。引用 `step_condition` 时填写 `condition_use` 为 `wait` 或 `check`。`subject` 写对象，`action` 写具体判据。若所选对象带 `numeric_predicate`，省略 `action` 和 `target`，程序按源码渲染比较方向及数值。若证据为 `branch_selector`，该信号在不同源码出口要求相反取值。绑定该信号，填写 `condition_use=check`，省略 `action` 和 `target`。对于 `source_write`，检查 `write_value`、原始门控和实例实参。
 3. 目标可省略。目标取自本步注释或同一调用的实参。引用实参时填 `target_parameter`。已由锚点覆盖的指令直接使用 `action_ref`。补充分句须有独立本步证据。核对指令、条件和反馈的区别，结合源逻辑解释工程术语。
 4. 批次原样回传 `run_id` 和 `batch_id`。各行保留当前 `basis`、`kind` 和 `reasoning`。使用中文工艺术语，保留已证实的细节。工作流从通过的分句合成交付描述。
 5. 若证据不足，回传 `ok=false` 及具体原因。只写已证实的对象、具体动作和已知目标。孤立的对象名或通用过渡词不能充当完整描述。

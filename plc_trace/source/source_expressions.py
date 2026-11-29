@@ -13,10 +13,13 @@ from operator import add, mul, sub
 from plc_trace.analysis.boundary_logic import (parse, Expr, BoundarySyntaxError, IDENT, combine,
                             integer, negate, symbol)
 
-SCALAR = re.compile(rf'(?:{IDENT}|(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|[+*/()\-])', re.I)
+DECIMAL = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?'
+_TYPED_REAL = rf'L?REAL\s*#\s*{DECIMAL}'
+SCALAR = re.compile(rf'(?:{_TYPED_REAL}|{IDENT}|(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|[+*/()\-])', re.I)
 
 
 def scalar_reads(text: str) -> list[str]:
+    text = re.sub(rf'(?<![\w.]){_TYPED_REAL}(?![\w.])', ' ', text, flags=re.I)
     return sorted(set(re.sub(r'\s+', '', m.group()) for m in re.finditer(IDENT, text)
                       if m.group().upper() not in {'INT', 'DINT', 'REAL', 'TRUE', 'FALSE'}))
 
@@ -74,7 +77,6 @@ class SourceConditions:
 
 # The Trace source view can retain a partially understood guard. These helpers
 # leave the boundary parser and its proof grammar intact.
-DECIMAL = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?'
 _REAL = rf'(?:(?:REAL|LREAL)\s*#\s*)?{DECIMAL}'
 _RELATIONS = {'=': 'veq', '==': 'veq', '<>': 'vne', '!=': 'vne',
               '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge'}

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.boundary_logic import IDENT, symbol as normalize_symbol
+from plc_trace.source.source_expressions import required_atoms, source_condition
 from plc_trace.trace.trace_call_evidence import action_details, action_specs, named_arguments
 from plc_trace.trace.trace_source_evidence import _comment_text
 
@@ -71,7 +72,7 @@ def _compact_command(command):
 
 
 def _subject_symbols(category, data):
-    if category == 'step_condition':
+    if category in ('step_condition', 'branch_selector'):
         return data['condition_symbols']
     if category in ('bound_write', 'timer_alarm'):
         return [name for name in (data.get('actual'), data['target']) if name]
@@ -87,6 +88,29 @@ def _subject_symbols(category, data):
 def _numeric_predicate(data, symbol):
     return next((terms for name, terms in data.get('numeric_conditions', {}).items()
                  if name.casefold() == normalize_symbol(symbol).casefold()), [])
+
+
+def _branch_selectors(writes):
+    """Only signals with a required polarity at every known exit can identify a branch choice."""
+    if len(writes) < 2 or not all(w['guard_complete'] for w in writes):
+        return
+    alternatives = []
+    for w in writes:
+        terms = {}
+        for atom in required_atoms(source_condition(w['guard']), {'signal', 'not'}).values():
+            positive = atom.kind == 'signal'
+            signal = atom if positive else atom.args[0]
+            if signal.kind == 'signal':
+                name = signal.args[0]
+                terms[name.casefold()] = (name, positive)
+        alternatives.append(terms)
+    for key in sorted(set.intersection(*(set(terms) for terms in alternatives))):
+        polarities = [terms[key][1] for terms in alternatives]
+        if any(polarities) and not all(polarities):
+            yield {'condition_symbols': [alternatives[0][key][0]], 'scope': writes[0]['scope'],
+                   'from': writes[0]['from'],
+                   'exits': [{'to': w['to'], 'source_id': w['source_id'], 'source_line': w['source_line'],
+                              'required_value': pol} for w, pol in zip(writes, polarities)]}
 
 
 class DescriptionContext:
@@ -180,13 +204,15 @@ class DescriptionContext:
                   'naming_examples': entries, 'annotated_commands': annotated}
         (self.run / MEMORY_FILE).write_text(json.dumps(memory, ensure_ascii=False, indent=1), encoding='utf-8')
 
-    def packet(self, start, end, relation, direct, path, commands, notes, issues=(), *, writes=(), blockers=(), branch=None):
+    def packet(self, start, end, relation, direct, path, commands, notes, issues=(), *, writes=(), blockers=(), branch=None, alternatives=()):
         variable, number = start
+        step_only = end is None
+        scoped = self.control or branch or step_only
         evidence, seen = [], set()
 
         def add(kind, data, *, local=False, **extra):
             item = {'category': kind, 'local': local, 'data': data, **extra}
-            if (self.control or branch) and local:
+            if scoped and local:
                 subjects = []
                 for name in _subject_symbols(kind, data):
                     if name.casefold() in _EXPRESSION_WORDS or name.casefold() == variable:
@@ -210,7 +236,11 @@ class DescriptionContext:
                 seen.add(item['id']); evidence.append(item)
             return item['id']
 
-        if branch:
+        if step_only:
+            add('source_step', {'variable': variable, 'from': number}, local=True)
+            for decision in _branch_selectors(alternatives):
+                add('branch_selector', decision, local=True)
+        elif branch:
             add('source_branch', {**branch, 'variable': variable, 'from': number, 'to': end[1]}, local=True)
         else:
             add('observed_pair', {'variable': variable, 'from': number, 'to': end[1]}, local=True)
@@ -236,7 +266,7 @@ class DescriptionContext:
                 effect_refs[effect['target'], effect['callee_node']] = add(
                     'bound_write', {'call_ref': ref, **effect}, local=True,
                     caveat='实参代入后的源码条件写入，保留门控，不能证明现场输出或到位')
-            for actual, mechanism, operation, target, writes in specs:
+            for actual, mechanism, operation, target, request_writes in specs:
                 binding = self.index.call_evidence.binding(c['scope'], actual)
                 doc = self.docs.get(actual.casefold(), ('', ''))[1]
                 label, operation, phrase = action_details(actual, mechanism, operation, target, doc, binding)
@@ -251,7 +281,7 @@ class DescriptionContext:
                     'call_ref': ref, 'actual': actual, 'object': label, 'operation': operation,
                     'target': target, 'phrase': phrase, 'object_documentation': doc or (binding or {}).get('text', ''),
                     'label_ref': label_ref,
-                    'write_refs': [effect_refs[e['target'], e['callee_node']] for e in writes],
+                    'write_refs': [effect_refs[e['target'], e['callee_node']] for e in request_writes],
                 }, local=True))
         # A timer that drives an alarm coil is evidence of monitoring. Its
         # preset must not become the observed dwell or a normal branch delay.
@@ -276,10 +306,10 @@ class DescriptionContext:
             add('candidate_path', edge, local=edge['from'] == number,
                 caveat='静态候选路径，不证明本次采样间实际逐条执行')
         neighbors = []
-        for graph in (() if branch else self.index.graphs.get(variable, {}).values()):
+        for graph in (() if branch or step_only else self.index.graphs.get(variable, {}).values()):
             neighbors.extend(graph.get(number, []))
             neighbors.extend(edge for edges in graph.values() for edge in edges if edge['to'] == number)
-        if (self.control or branch) and local:
+        if scoped and local:
             # A real outgoing source guard belongs to this step even when the
             # next sample spans multiple source transitions. Later path edges
             # cannot authorize a clause about the observed starting step.
@@ -295,7 +325,7 @@ class DescriptionContext:
             neighbor = edge['to'] if edge['from'] == number else edge['from']
             for note in self.index.notes.get((variable, neighbor), [])[:2]:
                 add('neighbor_comment', note, caveat='相邻源码状态的注释，不能当成本步注释')
-        for call in (() if branch else self.calls.get(start, [])[:12]):
+        for call in (() if branch or step_only else self.calls.get(start, [])[:12]):
             add('guarded_call', call, local=True,
                 caveat='保留原始门控和调用实参，门控中的否定和分支必须由LLM检查')
 
@@ -355,6 +385,9 @@ class DescriptionContext:
                   'limitations': ['描述起始步；结束步注释和静态路径只作上下文',
                                  '调用实参、门控和映射可共同支持推断；机构同类命名只支持类别推断',
                                  '不得仅按步号大小、0值、工位名或相邻展示行猜动作']}
+        if step_only:
+            packet['limitations'].append('只描述该起始步本身。出口未唯一确认，保留命令的适用条件。')
+            packet['source_issues'] = list(issues)
         if self.control:
             packet['source_policy'] = self.index.control.policy
             packet['source_issues'] = list(issues)
@@ -405,6 +438,9 @@ def _ground_clause(clause, subject, action, target, catalog, reserved, observed)
         parent = catalog[data['call_ref']] if category == 'bound_write' else None
     elif category == 'direct_control' and data.get('guard_complete'):
         pass
+    elif category == 'branch_selector':
+        if clause.get('condition_use') != 'check' or action or target:
+            return '分支选择信号仅支持判断，省略action和target以保留未知出口', []
     elif category == 'step_condition':
         use = clause.get('condition_use')
         if not isinstance(use, str) or use not in _CONDITION_USES:
@@ -424,7 +460,7 @@ def _ground_clause(clause, subject, action, target, catalog, reserved, observed)
     if numeric:
         if action or target:
             return '该条件的数值判据由源码渲染，请省略action和target', []
-    elif not action or subject == action:
+    elif category != 'branch_selector' and (not action or subject == action):
         return '分句须分别填写具体对象和动作', []
     if not subject:
         return '分句须填写具体对象', []
@@ -454,7 +490,7 @@ def _validate_action_clauses(result, context):
         if kind not in _KINDS:
             return None, '须回传行性质和基于引用的推断说明reasoning'
 
-    observed = next(item['data'] for item in catalog.values() if item['category'] in ('observed_pair', 'source_branch'))
+    observed = next(item['data'] for item in catalog.values() if item['category'] in ('observed_pair', 'source_branch', 'source_step'))
     # A free clause may describe another source effect, but may not rewrite
     # the instruction already covered by a deterministic anchor.
     anchored = {(catalog[ref]['data']['call_ref'], catalog[ref]['data']['actual'].casefold())
@@ -492,6 +528,8 @@ def _validate_action_clauses(result, context):
                 refs.extend(grounding)
             if issue:
                 return None, issue
+            if not legacy and catalog[clause['source_ref']]['category'] == 'branch_selector':
+                subject = f'根据{subject}状态选择分支'
             if not legacy and catalog[clause['source_ref']]['category'] == 'step_condition':
                 fact = catalog[clause['source_ref']]
                 if terms := _numeric_predicate(fact['data'], clause.get('subject_symbol', '')):
