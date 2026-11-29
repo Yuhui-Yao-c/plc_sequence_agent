@@ -1,5 +1,5 @@
 ---
-description: 执行 PLC Trace 分析与采集配置，依据本轮源码证据生成中文动作描述和采集工作簿。
+description: 执行 PLC 等待步识别、Trace 分析与采集配置，依据本轮源码证据生成中文动作描述和采集工作簿。
 mode: primary
 ---
 
@@ -11,7 +11,13 @@ mode: primary
 
 源码准备和采集记录均属于本轮证据。入口一仅处理 `batches_desc/*.input.json` 对应的动作描述任务。每批回传 `run_id`、`batch_id`，每行保留当前 `basis`。
 
-## 两个入口
+## 等待步识别
+
+用户要求识别等待步、解释某步在等什么或核对实际放行信号时，执行 `python plc_cli.py wait-steps --source "源码" --step "完整变量=步号" --out "运行目录"`。指定多个步时重复 `--step`，全工程分析时省略。已有采集时加 `--trace "文件或目录"`。按用户明确给出的周期传 `--sample-interval-ms`。
+
+先读 `wait_steps.csv`，再查 `wait_steps.json` 中该步的出口、必需条件、入口检查、对应写入点与替代通路。有采集记录时，用 `wait_observations.jsonl` 回查每一次停留、信号的实际覆盖与时间顺序。回答应明确是哪条出口在等、谁提供许可、到步时是否已有依据，以及本次采样见到了什么。只采步号时保留实际放行原因待核。直接过渡和防呆检查都以已有证据为限。
+
+## 采集工作流的两个入口
 
 ### 入口一　Trace 步序采集
 

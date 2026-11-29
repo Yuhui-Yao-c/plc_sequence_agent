@@ -1,0 +1,369 @@
+"""Branch-resolved wait intent, entry checks and communicating signal writers."""
+from collections import defaultdict
+from dataclasses import dataclass
+import re
+
+from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
+from plc_trace.analysis.wait_conditions import bind, factor, leaves, operands, required, wire_tree
+from plc_trace.capture.extract_step_variables import _SourceScan
+from plc_trace.capture.step_discovery import fixed_path
+from plc_trace.source.plcopen_trace_control import step_comment_text
+from plc_trace.source.source_expressions import source_condition
+from plc_trace.source.source_format import detect_source_format
+from plc_trace.trace.action_branches import BranchIndex, Write
+from plc_trace.trace.trace_source_evidence import _command_role
+
+WAIT_NOTE = re.compile(r'等待(?!位(?:置)?|点位)|待料|堵料|(?<![a-z])(?:await|wait(?:ing)?)(?!\s*(?:position|pose|point)\b)\b', re.I)
+POSITION = re.compile(r'等待位(?:置)?|等待点位|\bwait(?:ing)?\s+(?:position|pose|point)\b', re.I)
+LOC_FIELDS = ('program', 'scope', 'network', 'source_line', 'st_line', 'node', 'offset', 'binding')
+
+
+def wait_note(text):
+    text = re.sub(r'(?:无需|不必|不用|取消|结束)等待|\b(?:no|skip)\s+wait\b', '', text, flags=re.I)
+    return bool(WAIT_NOTE.search(text))
+
+
+def gate_known(edge):
+    return bool(edge.site.get('guard_complete')) and not any(
+        token in edge.site['guard'] for token in ('@wired_output(', '@condition(', '__source_predicate_'))
+
+
+def location(site):
+    return {k: site[k] for k in LOC_FIELDS if k in site}
+
+
+def context(site):
+    return (site.get('program'), site['scope'],
+            tuple((c['scope'], c['instance'], c['source_line'], c.get('node'), c.get('offset'))
+                  for c in site.get('binding', ())))
+
+
+def asserted(effect):
+    kind = effect['kind'].casefold()
+    if kind in ('coil_set', 'coil_reset'):
+        return kind == 'coil_set'
+    value = str(effect.get('value', '')).strip().upper()
+    if value in ('TRUE', 'FALSE', 'BOOL#TRUE', 'BOOL#FALSE'):
+        return value.endswith('TRUE')
+    return None
+
+
+def bool_test(atom):
+    if atom.kind == 'signal':
+        return atom.args[0], True
+    if atom.kind == 'not' and atom.args[0].kind == 'signal':
+        return atom.args[0].args[0], False
+    return None
+
+
+def contact_paths(expr):
+    """Only conjunction/disjunction retain a contact's literal polarity along a path."""
+    if expr.kind in ('and', 'or'):
+        for child in expr.args:
+            yield from contact_paths(child)
+    elif test := bool_test(expr):
+        yield (test[0].casefold(), test[1])
+
+
+@dataclass
+class Exit:
+    write: Write
+    condition: Expr
+    report: dict
+
+
+@dataclass
+class Step:
+    channel: str
+    value: int
+    exits: list[Exit]
+    report: dict
+
+
+class WaitIndex:
+    def __init__(self, source):
+        self.dialect = detect_source_format(source)
+        self.scan = _SourceScan(None, self.dialect, False)
+        self.scan.read(source)
+        self.timers = {((unit[1]+'.') if unit else '').casefold()+name
+                       for (unit, name), types in self.scan.declarations.items()
+                       if types == {'TON'} and (unit is None or unit[0] == 'program')}
+        options = {}
+        if self.dialect == 'plcopen':
+            from plc_trace.capture.plcopen_discovery import discover
+            options['on_symbols'] = self.set_symbols
+        else:
+            from plc_trace.capture.sysmac_discovery import discover
+            options['include_scalar_writes'] = True
+        writes, unknown, entries = [], defaultdict(list), defaultdict(list)
+        def unresolved(name, start, site):
+            unknown[name.casefold(), start].append(site)
+        def entry(name, end, site):
+            entries[name.casefold(), end].append(site)
+        discovery = discover(source, self.scan, on_transition=lambda *row: writes.append(Write(*row)),
+                             on_unresolved=unresolved, on_entry=entry, **options)
+        self.index = BranchIndex(writes, unknown, entries)
+        self.issues = discovery.issues
+        self.channels = {k: c.name for k, c in discovery.candidates.items() if c.edges}
+        # Mode/register writes selected by a production step do not make the register a peer sequencer.
+        self.independent_cursors = {edge.channel for edge in self.index.writes.values() if gate_known(edge) and
+            (edge.dispatch or (not edge.site.get('co_cursors') and any(next_edge.body == edge.body
+             and gate_known(next_edge) for next_edge in self.index.outgoing.get((edge.channel, edge.end), ()))))}
+        self.guards = {}
+        self.writers = defaultdict(list)
+        self.effects = defaultdict(list)
+        self.readers = defaultdict(list)
+        self.possible_readers = defaultdict(list)
+        self.protocols = {}
+        for edge in self.index.writes.values():
+            gate = self.bound(edge.site, edge.channel, use_selector=True)
+            gate = factor(substitute(gate, self.channels.get(edge.channel, edge.channel), edge.start))
+            self.guards[edge.id] = gate
+            if gate_known(edge):
+                for test in set(contact_paths(gate)):
+                    self.possible_readers[test].append(edge)
+            for atom in required(gate).values():
+                test = bool_test(atom)
+                if test and gate_known(edge):
+                    self.readers[test[0].casefold(), test[1]].append(edge)
+        for key, candidate in discovery.candidates.items():
+            for site in candidate.effects.values():
+                gate = self.bound(site, key)
+                command = site['kind']
+                role = _command_role(command)[0]
+                level = asserted(site)
+                is_write = level is not None or role == 'signal_write' or command in ('move_write', 'expression_write', 'st_write', 'st_assignment', 'native_structured_st')
+                target = site['target']
+                if is_write:
+                    role = 'signal_write'
+                if is_write and fixed_path(target):
+                    target = self.address(target, site)
+                    self.writers[target.casefold()].append(dict(controller=candidate.name, step=site['step'],
+                        operation=command, value=site.get('value', level), level=level,
+                        source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
+                self.effects[key, site['step']].append((site, gate, dict(kind=command, role=role, target=target,
+                    guard=gate.text(), source=location(site))))
+
+    def set_symbols(self, globals_, units, timers):
+        self.timers = timers
+        self.globals = globals_
+        self.units = units
+        self.program_names = {name.casefold() for name, _ in units.values()}
+
+    def address(self, name, site):
+        program = site.get('program') or site['scope'].split('::')[0]
+        root = re.split(r'[.\[]', name, 1)[0].casefold()
+        unit = self.scan.programs.get(program.casefold())
+        if self.dialect == 'plcopen':
+            owner, locals_ = self.units.get(program, (program.rsplit('::', 1)[-1], ()))
+            if root in locals_:
+                return owner + '.' + name
+            if root in self.globals or root in self.program_names:
+                return name
+            return '.'.join([owner, *(c['instance'] for c in site.get('binding', ())), name])
+        if self.dialect == 'smc2':
+            return site['scope'] + '::' + name
+        if (unit, root) in self.scan.declarations and unit is not None:
+            return program + '.' + name
+        if (None, root) in self.scan.declarations or root in self.scan.programs:
+            return name
+        # Unresolved locals cannot connect unrelated POUs or FB instances.
+        prefix = '.'.join([program, *(c['instance'] for c in site.get('binding', ()))])
+        return prefix + '.' + name
+
+    def bound(self, site, controller, *, use_selector=False):
+        channel = self.channels.get(controller, controller)
+        selector = (site.get('selector') or '').casefold() if use_selector else ''
+        def resolve(name):
+            if name.casefold() in (selector, controller) and selector:
+                return channel
+            address = self.address(name, site)
+            if address.casefold() == controller or name.casefold() == controller:
+                return channel
+            return address
+        return bind(source_condition(site.get('guard') or '@unknown'), resolve)
+
+    def targets(self, requests):
+        starts = self.index.outgoing
+        if not requests:
+            return sorted(starts)
+        selected = set()
+        for request in requests:
+            name, sep, raw = request.rpartition('=')
+            value = integer(raw)
+            if not sep or not name.strip() or value is None:
+                raise ValueError(f'步序格式应为 完整变量=整数，收到 {request}')
+            name = re.sub(r'\s+', '', name).casefold()
+            exact = (name, value)
+            matches = [key for key, edges in starts.items() if key[1] == value and
+                       any(e.site.get('selector', '').casefold() == name for e in edges)]
+            if exact in starts:
+                selected.add(exact)
+            elif len(matches) == 1:
+                selected.add(matches[0])
+            else:
+                raise ValueError(f'找不到唯一的源码步序 {request}。匹配 {matches}')
+        return sorted(selected)
+
+    def entry_checks(self, channel, step):
+        entries = []
+        for edge in self.index.incoming[channel, step]:
+            gate = self.guards[edge.id]
+            atoms = required(gate) if edge.complete else {}
+            entries.append((atoms, dict(id=edge.id, from_step=edge.start, source=location(edge.site),
+                                         guard=edge.site['guard'], complete=edge.complete,
+                                         required_at_write=[a.text() for a in atoms.values()])))
+        for site in self.index.entries.get((channel, step), ()):
+            gate = self.bound(site, channel)
+            atoms = required(gate) if site.get('guard_complete') else {}
+            entries.append((atoms, dict(from_step=None, source=location(site), guard=site.get('guard',''),
+                                       complete=bool(site.get('guard_complete')), required_at_write=[a.text() for a in atoms.values()])))
+        common = set.intersection(*(set(a) for a, _ in entries)) if entries else set()
+        return common, [r for _, r in entries]
+
+    def downstream(self, edge, targets):
+        frontier, seen = [edge.end], {edge.start}
+        while frontier:
+            current = frontier.pop()
+            if current in seen:
+                continue
+            if current in targets:
+                return True
+            seen.add(current)
+            frontier.extend(e.end for e in self.index.outgoing.get((edge.channel, current), ()) if gate_known(e))
+        return False
+
+    def handshake(self, edge, signal, level):
+        """Find a grant/ack pair across distinct state machines, in either direction."""
+        key = edge.id, signal.casefold(), level
+        if key in self.protocols:
+            return self.protocols[key]
+        channel, tag = edge.channel, signal.casefold()
+        writes = self.writers.get(tag, ())
+        local = {w['step'] for w in writes if w['controller'].casefold() == channel and w['level'] is not level
+                 and w['level'] is not None and w['guard_complete']}
+        granting_steps = {p.start for p in self.index.incoming[channel, edge.start] if gate_known(p)} & local
+        peers = set()
+        for w in writes:
+            peer, out_step = w['controller'].casefold(), w['step']
+            if peer == channel or w['level'] is not level or not w['guard_complete']:
+                continue
+            peer_reads = [r for r in self.readers[tag, not level] if r.channel == peer]
+            after_write = {e.end for e in self.index.outgoing.get((peer, out_step), ()) if gate_known(e)}
+            # Consumer awaits a grant; producer next awaits its revocation.
+            grant = any(r.start in after_write for r in peer_reads) and self.downstream(edge, local)
+            # Producer just granted; consumer can revoke after reading the grant.
+            ack = granting_steps and any(r.channel == peer and (r.start == out_step or self.downstream(r, {out_step}))
+                                         for r in self.possible_readers[tag, not level])
+            if grant or ack:
+                peers.add(w['controller'])
+        self.protocols[key] = sorted(peers)
+        return self.protocols[key]
+
+    def analyze(self, channel, step):
+        edges = self.index.outgoing[channel, step]
+        common, entries = self.entry_checks(channel, step)
+        effects = self.effects[channel, step]
+        name = self.channels[channel]
+        exits = []
+        notes = set()
+        signals = {}
+        peers = set()
+        documented_exits = []
+        for edge in edges:
+            gate = self.guards[edge.id]
+            necessary = required(gate)
+            operating = required(self.bound({**edge.site, 'guard': edge.site.get('operating_guard') or 'TRUE'}, channel))
+            note = step_comment_text(edge.site.get('comment') or '', step, single_step=True)
+            if note:
+                notes.add(note)
+            local_effects = [data for site, control, data in effects if context(site)==context(edge.site)
+                and compatible(combine('and', gate, control), name, step, check_remaining=True)]
+            has_action = any(e['role']=='actuator_command' for e in local_effects)
+            has_unknown_call = any(e['role']=='source_call' for e in local_effects)
+            roles = []
+            contacts = set(contact_paths(gate))
+            for atom in {a.key(): a for a in leaves(gate)}.values():
+                test = bool_test(atom)
+                at_entry = atom.key() in common
+                producers = self.handshake(edge, *test) if test and not at_entry and (test[0].casefold(), test[1]) in contacts else []
+                peer_ch = atom.args[0].casefold() if atom.kind == 'eq' else None
+                peer_state = (self.channels.get(peer_ch) if atom.kind == 'eq' and peer_ch in self.independent_cursors and peer_ch != channel
+                              and self.index.incoming.get((peer_ch, atom.args[1])) and not at_entry
+                              and atom.key() not in operating else None)
+                if peer_state:
+                    peers.add(peer_state)
+                peers.update(producers)
+                roles.append(dict(condition=atom.text(), required=atom.key() in necessary,
+                                  at_known_entry=at_entry, handshake_peers=producers, peer_step_controller=peer_state,
+                                  role=('entry_check' if at_entry else 'handshake' if producers else
+                                        'peer_step' if peer_state else 'guard')))
+                for var in operands(atom):
+                    if var not in signals:
+                        signals[var] = self.writers.get(var.casefold(), [])
+            protocol = any(r['handshake_peers'] for r in roles)
+            entry_contacts = {test for atom in necessary.values() if atom.key() in common
+                              for test in contact_paths(atom)}
+            timed = (any(d.get('kind') == 'timer_return' for d in edge.site.get('dependencies', ())) or
+                     any(level and name.endswith('.q') and name[:-2] in self.timers
+                         for name, level in contacts - entry_contacts))
+            new_condition = any(a.key() not in common for a in leaves(gate))
+            note_wait = wait_note(note)
+            distinct_gate = timed or any(a.key() not in common and a.key() not in operating and
+                                         any(operands(a)) for a in leaves(gate))
+            if note_wait and distinct_gate and not has_unknown_call and gate != TRUE:
+                documented_exits.append(edge.id)
+            sync = len(edges) == 1 and any(r['peer_step_controller'] and r['required'] for r in roles)
+            intentional = protocol or timed or sync or (note_wait and len(edges) == 1 and new_condition and gate != TRUE)
+            if not gate_known(edge):
+                status = 'review'
+            elif has_action:
+                status = 'mixed' if intentional else 'action'
+            elif intentional and not has_unknown_call:
+                status = 'wait'
+            elif gate == TRUE:
+                status = 'transition' if not has_unknown_call else 'review'
+            else:
+                status = 'review'
+            review_reasons = []
+            if not gate_known(edge):
+                review_reasons.append('incomplete_guard')
+            if has_unknown_call:
+                review_reasons.append('unclassified_call')
+            if edge.site.get('write_conflict'):
+                review_reasons.append('competing_write')
+            if status == 'review' and not review_reasons:
+                review_reasons.append('wait_or_entry_check_undetermined')
+            report = dict(id=edge.id, review_reasons=review_reasons, to=edge.end, source=location(edge.site), classification=status,
+                          guard=edge.site['guard'], guard_complete=gate_known(edge),
+                          competing_write=edge.site.get('write_conflict'), condition=wire_tree(gate),
+                          other_entry_writes=[location(s) for s in self.index.entries.get((channel, edge.end), ())],
+                          conditions=roles, compatible_effects=local_effects, comment=note,
+                          evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
+                                    ('wait_comment',note_wait),('position_name',bool(POSITION.search(note))),
+                                    ('actuator_command',has_action)] if ok])
+            exits.append(Exit(edge, gate, report))
+        classes = {e.report['classification'] for e in exits}
+        # A scoped wait heading plus a gated outlet establishes the step's design even if
+        # the export cannot distinguish its normal release, timeout and manual bypass.
+        annotated_wait = bool(documented_exits) and all(e.condition != TRUE for e in exits)
+        if 'mixed' in classes:
+            intent = 'mixed'
+        elif 'wait' in classes:
+            intent = 'wait' if annotated_wait or classes <= {'wait','transition'} else 'mixed'
+        elif annotated_wait:
+            intent = 'mixed' if 'action' in classes else 'wait'
+        elif 'action' in classes:
+            intent = 'action'
+        elif classes == {'transition'}:
+            intent = 'transition'
+        else:
+            intent = 'review'
+        return Step(name, step, exits, dict(channel=name, step=step, classification=intent,
+            documented_wait_exits=documented_exits, design_evidence=[
+                reason for reason, present in (('classified_wait_exit', bool(classes & {'wait','mixed'})),
+                ('scoped_wait_comment_and_guard', annotated_wait), ('actuator_command', bool(classes & {'action','mixed'})))
+                if present], comments=sorted(notes), entries=entries, exits=[e.report for e in exits],
+            effects=[e for _,_,e in effects], signal_writers=signals, peer_controllers=sorted(peers),
+            unresolved_exits=[*self.index.unresolved.get((channel, step), ()),
+                              *self.index.unresolved.get((channel, None), ())]))

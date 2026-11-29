@@ -161,7 +161,7 @@ def trace_input_digest(path):
     return digest.hexdigest()
 
 
-def _read_header(reader, path, is_real_step=None):
+def _read_header(reader, path, is_real_step=None, *, auxiliary=False):
     metadata = {}
     for row in reader:
         fields = [cell.strip().casefold() for cell in row]
@@ -173,8 +173,11 @@ def _read_header(reader, path, is_real_step=None):
                 name, data_type = name.strip(), data_type.strip().upper()
                 if name and data_type:
                     recorded_columns.append(column)
-                if not name or (data_type not in INTEGER_TYPES and not
-                                (data_type in REAL_TYPES and is_real_step and is_real_step(name))):
+                if not name:
+                    continue
+                selected = (data_type in INTEGER_TYPES or (auxiliary and data_type == 'BOOL') or
+                            (data_type in REAL_TYPES and (auxiliary or is_real_step and is_real_step(name))))
+                if not selected:
                     continue
                 if name in channels:
                     raise ValueError(f'{path}:{reader.line_num}: 重复变量列 {name}')
@@ -216,10 +219,10 @@ def _sample_rows(reader, path, index_column, time_column):
         yield index, raw_time, row
 
 
-def _scan_part(path, encoding, delimiter, specified_ns=None, is_real_step=None):
+def _scan_part(path, encoding, delimiter, specified_ns=None, is_real_step=None, *, auxiliary=False):
     with path.open(encoding=encoding, newline='') as stream:
         reader = csv.reader(stream, delimiter=delimiter)
-        index_column, time_column, channels, metadata, _ = _read_header(reader, path, is_real_step)
+        index_column, time_column, channels, metadata, _ = _read_header(reader, path, is_real_step, auxiliary=auxiliary)
         first_index = last_index = first_time = last_time = None
         count = 0
         precise = True
@@ -323,12 +326,12 @@ def _validate_recording(recording, duplicates):
     return Recording(recording.recording_id, recording.grouping_source, accepted)
 
 
-def _prepare_parts(tables, specified_ns=None, is_real_step=None):
+def _prepare_parts(tables, specified_ns=None, is_real_step=None, *, auxiliary=False):
     """Identify the recording before validating or ordering its sample ranges."""
     named = defaultdict(list)
     unnamed = []
     for path, fmt in tables:
-        part = _scan_part(path, *fmt, specified_ns=specified_ns, is_real_step=is_real_step)
+        part = _scan_part(path, *fmt, specified_ns=specified_ns, is_real_step=is_real_step, auxiliary=auxiliary)
         match = SYSMAC_PART_NAME.fullmatch(path.stem)
         if match:
             named[match[1]].append(part)
@@ -382,8 +385,8 @@ def _estimate_time(index, left, right, interval_ns, first_index):
     return anchor_ns + (index - anchor_idx) * interval_ns
 
 
-def _parse_one_recording(parts, channels, interval_ns, non_integer):
-    """Parse one recording in its own time and sample-index coordinate system."""
+def recording_rows(parts, interval_ns, is_real_step=None, *, auxiliary=False):
+    """Yield one recording's original Index, relative nanoseconds and discontinuities."""
     right_anchors = [None] * len(parts)
     next_anchor = None
     for pos in reversed(range(len(parts))):
@@ -396,17 +399,12 @@ def _parse_one_recording(parts, channels, interval_ns, non_integer):
     origin = parts[0].raw_range[0] if parts[0].raw_range is not None else (
         _estimate_time(first_index, None, right_anchors[0], interval_ns, first_index))
     previous_index = previous_ns = left_anchor = None
-    gaps = []
-    # The shared CSV clock is present whenever *any* recorded column has a value.
-    # This includes non-step channels and is independent of the requested pattern.
-    row_clock = ChannelSamples()
     previous_part = None
     for part, right_anchor in zip(parts, right_anchors):
         estimated = part.raw_range is None
         with part.path.open(encoding=part.encoding, newline='') as stream:
             reader = csv.reader(stream, delimiter=part.delimiter)
-            index_column, time_column, columns, _, recorded_columns = _read_header(reader, part.path, channels.__contains__)
-            selected = [(name, *columns[name], channel) for name, channel in channels.items()]
+            index_column, time_column, columns, _, recorded_columns = _read_header(reader, part.path, is_real_step, auxiliary=auxiliary)
             count = 0
             for index, raw_time, row in _sample_rows(reader, part.path, index_column, time_column):
                 if count == 0 and index != part.first_index:
@@ -418,7 +416,6 @@ def _parse_one_recording(parts, channels, interval_ns, non_integer):
                     raise ValueError(f'{part.path}:{reader.line_num}: 合并后的 Index 没有递增')
                 reason = ''
                 if previous_index is not None and index != previous_index + 1:
-                    gaps.append({'after_index': previous_index, 'before_index': index})
                     reason = 'Index 缺号'
                 elif count in part.time_cuts:
                     reason = 'RawTime 间隔'
@@ -426,24 +423,7 @@ def _parse_one_recording(parts, channels, interval_ns, non_integer):
                     period = max(previous_part.clock_period_ns or 0, part.clock_period_ns or 0)
                     if period and ns - previous_ns > GAP_FACTOR * period:
                         reason = 'RawTime 间隔'
-                ts = (ns - origin + NS_PER_MS // 2) // NS_PER_MS
-                populated = any(c < len(row) and row[c].strip() for c in recorded_columns)
-                row_clock.append(index, 1 if populated else None, ts, break_reason=reason)
-                for name, column, kind, channel in selected:
-                    try:
-                        cell = row[column].strip()
-                        if cell and kind in REAL_TYPES:
-                            real = Decimal(cell)
-                            if real.is_finite() and real.adjusted() <= 308 and real == real.to_integral_value():
-                                value = int(real)
-                            else:
-                                non_integer[name] = non_integer.get(name, 0) + 1
-                                value = None
-                        else:
-                            value = int(cell) if cell else None
-                    except (IndexError, InvalidOperation, ValueError) as exc:
-                        raise ValueError(f'{part.path}:{reader.line_num}: {name} 的整型值无效') from exc
-                    channel.append(index, value, ts, estimated, reason)
+                yield part, index, ns - origin, estimated, reason, row, columns, recorded_columns, reader.line_num
                 previous_index, previous_ns = index, ns
                 count += 1
             if count != part.row_count or previous_index != part.last_index:
@@ -451,6 +431,38 @@ def _parse_one_recording(parts, channels, interval_ns, non_integer):
         if not estimated:
             left_anchor = (part.last_index, part.raw_range[1])
         previous_part = part
+
+
+def _parse_one_recording(parts, channels, interval_ns, non_integer):
+    gaps = []
+    row_clock = ChannelSamples()
+    previous_part = previous_index = None
+    for part, index, elapsed, estimated, reason, row, columns, recorded_columns, line_num in recording_rows(
+            parts, interval_ns, channels.__contains__):
+        if part is not previous_part:
+            selected = [(name, *columns[name], channel) for name, channel in channels.items()]
+            previous_part = part
+        if reason == 'Index 缺号':
+            gaps.append({'after_index': previous_index, 'before_index': index})
+        previous_index = index
+        ts = (elapsed + NS_PER_MS // 2) // NS_PER_MS
+        populated = any(c < len(row) and row[c].strip() for c in recorded_columns)
+        row_clock.append(index, 1 if populated else None, ts, break_reason=reason)
+        for name, column, kind, channel in selected:
+            try:
+                cell = row[column].strip()
+                if cell and kind in REAL_TYPES:
+                    real = Decimal(cell)
+                    if real.is_finite() and real.adjusted() <= 308 and real == real.to_integral_value():
+                        value = int(real)
+                    else:
+                        non_integer[name] = non_integer.get(name, 0) + 1
+                        value = None
+                else:
+                    value = int(cell) if cell else None
+            except (IndexError, InvalidOperation, ValueError) as exc:
+                raise ValueError(f'{part.path}:{line_num}: {name} 的整型值无效') from exc
+            channel.append(index, value, ts, estimated, reason)
     common = [{'left_ms': g['left_ms'], 'right_ms': g['right_ms'], 'duration_ms': g['right_ms'] - g['left_ms']}
               for g in row_clock.gaps]
     return {name: channel.finish() for name, channel in channels.items()}, gaps, common, ts

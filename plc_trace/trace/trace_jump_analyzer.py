@@ -20,7 +20,7 @@ from plc_trace.trace.sample_continuity import ChannelSamples, clock_breaks, gap_
 
 # ---------- Trace parsing ----------
 
-def parse_trace(trace_path, *, audit=None, sample_interval_ms=None):
+def parse_trace(trace_path, *, audit=None, sample_interval_ms=None, on_record=None):
     """Read native XML; times are milliseconds and jumps stay within contiguous samples."""
     raw = Path(trace_path).read_bytes()
     encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
@@ -60,6 +60,8 @@ def parse_trace(trace_path, *, audit=None, sample_interval_ms=None):
                 fields = vs.strip().split(',')
                 if len(fields) == len(stamps) + 1 and not fields[-1].strip():
                     fields.pop()  # Exporters may append a comma to both vectors.
+                if on_record is not None:
+                    fields = [{'true': '1', 'false': '0'}.get(v.strip().casefold(), v) for v in fields]
                 values = [float(v) if v.strip() else None for v in fields]
             except ValueError as exc:
                 print(f'trace 变量 {name} 数值解析失败: {exc}', file=sys.stderr)
@@ -82,6 +84,8 @@ def parse_trace(trace_path, *, audit=None, sample_interval_ms=None):
             channel_gaps[name] = channel.gaps
         rid = str(ordinal) if len(records) > 1 else ''
         gaps.append(gap_record(rid, channel_gaps, periods, len(names)))
+        if on_record is not None:
+            on_record(rid or str(ordinal), variables, channel_gaps)
         if len(records) == 1:
             combined = variables
         else:

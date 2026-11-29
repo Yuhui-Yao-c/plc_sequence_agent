@@ -122,7 +122,8 @@ ASSIGN_RE=re.compile(rf'({IDENT})\s*:=\s*([^;]+);',re.I)
 COMMENT_STEP=re.compile(r'^\s*(?:步\s*)?(\d+)\s*(?:[-—:：>]|步)',re.I)
 
 
-def collect_smc2(source):
+def collect_smc2(source, *, include_effects=False):
+    commands = []
     from plc_trace.analysis.successor_graph import STParser,WireError,st_tokens
     transitions=[];blockers=[];observations=[];states=[];diagnostics=[];warnings=['SMC2 grid evidence is a local source model, not runtime/CT equivalence.'];meta={};seen_states=set();events=[];stage_rows=[];opaque_writers=[]
     def add_state(var,val,kind,loc,node,comment='',operator='='):
@@ -147,7 +148,7 @@ def collect_smc2(source):
             rel={'id':f'T{len(transitions)+1:07d}','scope':loc['entry'],'binding_scope':binding_scope(var,loc['entry']),
                 'body':f"network:{loc['network']};line:{loc['source_line']};node:{node}",
                 'variable':var,'from':value,'to':dest,'guard':guard.text(),'guard_complete':True,
-                'evidence':evidence,'path':path,'timing_proof':'local_exported_rung_model_only; scan order and external writers unresolved'}
+                'evidence':evidence,'network_comment':comment,'path':path,'timing_proof':'local_exported_rung_model_only; scan order and external writers unresolved'}
             transitions.append(rel);emitted.append(rel)
             if value!=dest:
                 start=f'{var}={value}';end=f'{var}={dest}'
@@ -211,6 +212,21 @@ def collect_smc2(source):
                 except (GridError,WireError,BoundarySyntaxError) as ex:
                     for v in vars_:block(v,loc,node.get('Ix',i),'unsupported_embedded_ST:'+str(ex))
                     if vars_:warnings.append(f"{loc['entry']}:{loc['network']}: {ex}")
+        if include_effects:
+            for i, cell in enumerate(nodes):
+                kind = cell.get('__type')
+                if kind not in ('ST', 'FB'):
+                    continue
+                target = cell.get('Var', '') or cell.get('Name', '')
+                operation = 'coil_write' if kind == 'ST' else cell.get('Name', 'FB')
+                try:
+                    gate = grid.trace_gate(i)
+                except (GridError, BoundarySyntaxError):
+                    continue
+                for variable, value in {(a.args[0], a.args[1]) for a in comparisons(gate) if a.kind == 'eq'}:
+                    commands.append(dict(scope=loc['entry'], network=str(loc['network']), source_line=loc['source_line'],
+                        node=str(cell.get('Ix', i)), start=f'{variable}={value}', command=operation, arguments=target,
+                        guard=gate.text(), guard_complete=True, comment=comment))
         heading=COMMENT_STEP.match(comment)
         if heading:
             number=int(heading.group(1))
@@ -229,7 +245,7 @@ def collect_smc2(source):
     if meta.get('parse_issues'):
         for var in sorted({r['variable'] for r in states}):
             blockers.append({'scope':'<unparsed>','binding_scope':'','variable':var,'from':None,'reason':'unparsed_JSON_may_hide_writer'})
-    return {'transitions':transitions,'blockers':blockers,'observations':observations,'warnings':warnings,
+    return {'native_commands':commands,'transitions':transitions,'blockers':blockers,'observations':observations,'warnings':warnings,
             'state_observations':states,'comment_state_diagnostics':diagnostics,
             'stage_records':stage_rows,'stage_events':events,'smc2_audit':meta,
             'summary':{'bodies':meta['networks'],'transitions':len(transitions),'blockers':len(blockers),

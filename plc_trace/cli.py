@@ -230,6 +230,10 @@ def main():
  x=sub.add_parser('trace-setup',help='从源码提取变量并生成 Trace 采集配置')
  setup_arguments(x)
  x.set_defaults(func=trace_setup)
+ from plc_trace.runtime.understanding import add_arguments as wait_arguments, run as wait_steps
+ x=sub.add_parser('wait-steps',help='分析等待步、各出口的放行条件及可选 Trace 证据')
+ wait_arguments(x)
+ x.set_defaults(func=wait_steps)
  a=p.parse_args(_expand_trace_shorthand(p, sys.argv[1:]))
  if a.mode=='trace':
   with lock_run_dir(a.out):

@@ -498,7 +498,8 @@ class Site:
 class ControlIndex:
     policy = 'plcopen_control'
 
-    def __init__(self, wanted, templates, types, recover_st=None, collect_dispatch=False):
+    def __init__(self, wanted, templates, types, recover_st=None, collect_dispatch=False, collect_calls=False):
+        self.collect_calls = collect_calls
         self.recover_st = recover_st
         self.collect_dispatch = collect_dispatch
         self.dispatches = {}
@@ -532,7 +533,7 @@ class ControlIndex:
                 })
 
     def _external_write(self, target, value, site, gate, matched):
-        if gate == FALSE or (not matched and not self.collect_dispatch) or any(name==target for name,_ in matched):
+        if gate == FALSE or (not matched and not (self.collect_dispatch or self.collect_calls)) or any(name==target for name,_ in matched):
             return
         if any(symbol(m[0]).casefold()==target for m in re.finditer(IDENT,gate.text())):
             return
@@ -679,6 +680,14 @@ class ControlIndex:
                 previous[variable].append(gate)
             else:
                 entries.append((write, rhs, located, gate, matched, condition))
+        if self.collect_calls:
+            for offset, condition in parser.call_guards.items():
+                match = _NAME.match(code, offset)
+                if match:
+                    gate = combine_wiring('and', outer, _bound_guard(condition, actuals))
+                    located = replace(site, st_line=1+code.count('\n', 0, offset), offset=offset)
+                    for state in sorted(states & set(_states(gate, self.wanted))):
+                        self._write(state, bound_expr(match[0], actuals), '', located, gate, 'st_call')
         for write, rhs, located, gate, matched, condition in entries:
             value = _bind_code(rhs, actuals)
             # An observation assignment reports a step value. The guard of an
@@ -711,6 +720,19 @@ class ControlIndex:
                         node.sourceline, raw, note_line, chain, program=program)
             operator = _ARITHMETIC_BLOCKS.get(typ) if not node.get('instanceName') else None
             if not (typ in {'MOVE', 'EXECUTE'} or operator or kind == 'coil'):
+                if self.collect_calls and kind == 'block' and node.get('instanceName'):
+                    en = pin(node, 'inputVariables', 'EN')
+                    trigger = pin(node, 'inputVariables', 'Execute')
+                    if trigger is None:
+                        trigger = pin(node, 'inputVariables', 'IN')
+                    try:
+                        control = combine_wiring('and', wire.cp(en, TRUE), wire.cp(trigger, TRUE))
+                        gate = combine_wiring('and', outer, _bound_guard(control, actuals))
+                    except ERRORS:
+                        gate = None
+                    if gate is not None:
+                        for state in _states(gate, self.wanted):
+                            self._write(state, bound_expr(node.get('instanceName'), actuals), '', site, gate, typ)
                 options = self.templates.get(typ.casefold(), ())
                 if options:
                     self._call(node, wire, site, actuals, read_only, outer, active, options)
@@ -745,7 +767,7 @@ class ControlIndex:
                         known[site.network].update(self._st(child.text, site, gate, actuals, read_only))
                 continue
             matched = set(_states(gate, self.wanted))
-            if not matched and not self.collect_dispatch:
+            if not matched and not (self.collect_dispatch or self.collect_calls):
                 continue
             if kind == 'coil':
                 storage = node.get('storage', '').casefold()
@@ -863,7 +885,7 @@ def collect(source, variables):
     return collect_root(root, variables)
 
 
-def collect_root(root, variables, *, recover_st=None, collect_dispatch=False):
+def collect_root(root, variables, *, recover_st=None, collect_dispatch=False, collect_calls=False):
     """Index controls on an already parsed project, including concrete FB actuals."""
     wanted = {symbol(name).casefold() for name in variables if re.fullmatch(IDENT, name)}
     templates = defaultdict(list)
@@ -873,7 +895,7 @@ def collect_root(root, variables, *, recover_st=None, collect_dispatch=False):
             templates[unit.get('name', '').casefold()].append((unit, interface(unit)))
         elif not any(a.get('pouType', '').casefold() == 'functionblock' for a in unit.iterancestors()):
             units.append(unit)
-    result = ControlIndex(wanted, templates, StateTypes(root, root.iter('{*}pou')), recover_st, collect_dispatch)
+    result = ControlIndex(wanted, templates, StateTypes(root, root.iter('{*}pou')), recover_st, collect_dispatch, collect_calls)
     if not wanted:
         return result
     roots = '|'.join(re.escape(value) for value in sorted({_root(v) for v in wanted}))

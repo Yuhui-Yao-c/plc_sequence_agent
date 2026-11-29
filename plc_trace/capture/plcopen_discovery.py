@@ -152,13 +152,22 @@ def _ordered_action_calls(root,pous):
     return result
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None):
     root = etree.parse(str(source), etree.XMLParser(huge_tree=True, no_network=True, resolve_entities=False)).getroot()
     names = _nominations(root)
     def recover(code, parser, error):
         return _recover_st(code, parser, error, allow_early_exit=on_transition is None)
-    ci = collect_root(root, names, recover_st=recover, collect_dispatch=on_transition is None)
+    ci = collect_root(root, names, recover_st=recover, collect_dispatch=on_transition is None, collect_calls=on_symbols is not None)
     pous = {_scope(p): p for p in root.iter('{*}pou')}
+    if on_symbols is not None:
+        def timers(declarations):
+            return {n for n, nodes in declarations.items() if len(nodes) == 1 and
+                    (nodes[0].get('name') or tag(nodes[0])).casefold() == 'ton'}
+        timer_names = timers(ci.types.globals)
+        for scope, unit in pous.items():
+            timer_names.update(unit.get('name').casefold()+'.'+n for n in timers(ci.types.locals.get(scope, {})))
+        on_symbols(set(ci.types.globals), {scope: (unit.get('name'), set(ci.types.locals.get(scope, {})))
+                                           for scope, unit in pous.items()}, timer_names)
     calls = _ordered_action_calls(root,pous) if on_transition else {}
     result = Discovery()
     result.visible.update(name for name, _, _ in scan.references.values())
@@ -203,7 +212,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
     if on_entry:
         for key,value,item in ci.external_writes:
             row=resolve(key,item)
-            if row.declared:on_entry(row.name,value,item)
+            if row.declared or on_symbols is not None:
+                on_entry(row.name,value,item)
     if on_unresolved:
         for (key, start), options in ci.state_writes.items():
             for item in options:
@@ -246,7 +256,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
         for item in commands:
             candidate = resolve(key, item)
             candidate.effect(step, {**_site(item), 'kind': item['command'], 'target': item['arguments'],
-                                    'value': item['write_value']})
+                                    'value': item['write_value'],
+                                    **({k: item[k] for k in ('program', 'node', 'offset')} if on_symbols else {})})
     for (key, step, *_), item in ci.dispatches.items():
         candidate = resolve(key, item)
         if not candidate.edges:

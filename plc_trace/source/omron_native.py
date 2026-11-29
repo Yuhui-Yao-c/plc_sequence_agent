@@ -373,7 +373,7 @@ def _coil_contracts(unit,required_atoms):
     return result
 
 
-def collect_native(source, *, instance_types=()):
+def collect_native(source, *, instance_types=(), include_scalar_writes=False):
     """One streaming pass; every rung is indexed without using a name filter."""
     from plc_trace.analysis.successor_graph import STParser, WireError, st_tokens
     source=Path(source);states=[];transitions=[];blockers=[];partial=[];events=[];stages=[]
@@ -564,6 +564,12 @@ def collect_native(source, *, instance_types=()):
                             if prev.get('typeName','').upper()=='MOVE' and any(t.casefold() in depended for t in wire.targets(prev)):
                                 raise NativeWireError('upstream_state_write_requires_scan_order')
                         emit(v,val,g,scope,network,node,n.sourceline or line,comment,bs,[wire.node_id(x) for x in upstream]+[node],selector_ports=wire.selector_ports(control))
+                        if include_scalar_writes and val is not None:
+                            for atom in comparisons(g):
+                                if atom.kind == 'eq' and atom.args[0].casefold() != v.casefold():
+                                    command_records.append(dict(scope=scope, network=str(network), node=node,
+                                        source_line=n.sourceline or line, start=atom.text(), command='move_write',
+                                        arguments=v, value=val, guard=g.text(), guard_complete=True, comment=comment))
                         stats['move_guards_complete']+=1
                     except (NativeWireError,BoundarySyntaxError) as ex:
                         stats['move_guards_incomplete']+=1;reason=str(ex)

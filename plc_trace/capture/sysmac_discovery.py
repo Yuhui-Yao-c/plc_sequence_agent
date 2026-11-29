@@ -3,6 +3,7 @@ import re
 from collections import Counter, defaultdict
 from functools import lru_cache
 
+from plc_trace.analysis.fb_transport import bound_expr
 from plc_trace.analysis.boundary_logic import FALSE, IDENT, TRUE, combine, comparisons, integer, symbol
 from plc_trace.analysis.successor_graph import STParser, _st_tokens_with_spans
 from plc_trace.capture.extract_step_variables import INSTANCE_STORAGE, _executable_text
@@ -234,9 +235,9 @@ def _numbered_network_notes(transitions):
     return {ident: note for ident, (key, note) in notes.items() if len(owners[key]) == 1}
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, include_scalar_writes=False):
     grid = scan.source_format == 'smc2'
-    model = collect_smc2(source) if grid else collect_native(source, instance_types=scan.units.keys())
+    model = collect_smc2(source, include_effects=include_scalar_writes) if grid else collect_native(source, instance_types=scan.units.keys(), include_scalar_writes=include_scalar_writes)
     slices = model.get('native_inline_slices', [])
     binding = Bindings(scan, slices, model.get('native_fb_calls', ()))
     result = Discovery()
@@ -260,6 +261,11 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                 operating = combine('and', invoke, _bound_guard(operating, aliases))
             bound.update(guard=gate.text(), operating_guard='' if operating == TRUE else operating.text(),
                          guard_complete=site.get('guard_complete', False) and all(c['guard_complete'] for c in chain))
+        if include_scalar_writes and chain and fixed_path(site.get('target', '')):
+            target = site['target']
+            for call in reversed(chain):
+                target = bound_expr(target, binding.members_at(call['type'], call['instance']) | call['reference_actuals'])
+            bound['target'] = target
         host = binding.unit(chain[0]['scope'] if chain else scope)
         if host and host[0] == 'program':
             bound['program'] = host[1]
@@ -302,7 +308,7 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
     native_st = {}
     separate_writes = {}
     wired = {operand for values in scan.wired_operands.values() for operand in values}
-    network_notes = _numbered_network_notes(model['transitions']) if on_transition is not None and not grid else {}
+    network_notes = _numbered_network_notes(model['transitions']) if on_transition is not None and (not grid or include_scalar_writes) else {}
     # Native weak connectivity can be enough for an audit but never proves an
     # input state when another arm bypasses its comparison.
     for rel in model['transitions']:
@@ -515,8 +521,19 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                     if tests:
                         result.possible_links.extend(control_links(block['scope'], site, lhs, number, tests,
                                                                    current, lhs.casefold() in anchors, condition.text()))
-            if not current and (reset_inputs or rhs.strip().upper() in ('TRUE', 'FALSE')):
+            if not current and (include_scalar_writes or reset_inputs or rhs.strip().upper() in ('TRUE', 'FALSE')):
                 entries.append((src, lhs, rhs, site))
+        if include_scalar_writes:
+            for offset, condition in parser.call_guards.items():
+                match = re.compile(IDENT).match(code, offset)
+                if match:
+                    gate = combine('and', outer, condition)
+                    for var, step in _states(gate, states.keys()):
+                        if step in states[var.casefold()]:
+                            site = dict(kind='st_call', source_line=block['source_line'], st_line=1+code.count('\n', 0, offset),
+                                        offset=offset, network=str(block['network']), node=block['node'], guard=gate.text())
+                            for row, bound in records(var, block['scope'], site):
+                                row.effect(step, {**bound, 'target': match[0]})
         for src, lhs, rhs, site in entries:
             for var, step in src:
                 local_edge = step in states.get(var, ())
@@ -524,16 +541,19 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                     # Preserve the source spelling, especially a program-local reference.
                     key = next((a.args[0] for a in comparisons(source_condition(site['guard']))
                                 if a.args[0].casefold() == var), var)
-                    for row, bound in records(key, block['scope'], site):
+                    for row, bound in records(key, block['scope'], dict(site, target=lhs) if include_scalar_writes else site):
+                        target = bound.get('target', lhs)
                         port = binding.global_port(lhs, unit, bound.get('binding', ())) if on_transition is None else None
                         if rhs.strip().upper() not in ('TRUE', 'FALSE'):
+                            if include_scalar_writes and local_edge and integer(rhs) is not None:
+                                row.effect(step, {**bound, 'target': target, 'value': rhs})
                             if port:
                                 row.other_outputs.add(port)
                             continue
                         if not local_edge:
                             row.dispatch(step, {**bound, 'target': lhs}, var, site)
                             continue
-                        row.effect(step, {**bound, 'target': lhs, 'value': rhs,
+                        row.effect(step, {**bound, 'target': target, 'value': rhs,
                                           **({'global_target': port} if port else {})})
 
     if separate_writes:
@@ -585,8 +605,10 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
         if (var.casefold(), step) not in _states(source_condition(item['guard']), {var.casefold()}):
             continue
         for row, site in records(var, item['scope'], {'source_line': item['source_line'],
-                                  'guard': item['guard'], 'kind': item['command'], 'comment': item['comment']}):
-            row.effect(step, {**site, 'target': item['arguments']})
+                                  'guard': item['guard'], 'kind': item['command'], 'comment': item['comment'],
+                                  **({'network': item['network'], 'node': item['node'], 'guard_complete': True, 'target': item['arguments']}
+                                     if include_scalar_writes else {})}):
+            row.effect(step, {**site, 'target': site.get('target', item['arguments']), **({'value': item['value']} if 'value' in item else {})})
     result.issues = {'unsupported': dict(limits), 'binding': dict(binding.limits),
                      'unbound_references': [{'scope': scope, 'reference': name, 'reason': reason}
                                             for scope, name, reason in sorted(binding.unbound)],
