@@ -15,7 +15,7 @@ from plc_trace.capture.station_scope import required_cursors
 from plc_trace.source.omron_native import collect_native
 from plc_trace.source.plcopen_trace_control import ERRORS, _bound_guard, _conditions, _states, step_comment_text
 from plc_trace.source.smc2_controlflow import collect_smc2
-from plc_trace.source.source_expressions import INTEGER_BOUNDS, source_condition, state_write_value
+from plc_trace.source.source_expressions import INTEGER_BOUNDS, call_arguments, source_condition, state_write_value
 
 
 _CALL = re.compile(r'(?<![\w.#])([^\W\d]\w*(?:\s*\[[^\[\]]+\])?)\s*\(')
@@ -24,27 +24,6 @@ _PIN = re.compile(rf'([^\W\d]\w*)\s*(:=|=>)\s*({IDENT})')
 
 def _root(path):
     return re.split(r'[.\[]', path, 1)[0].casefold()
-
-
-def _args(code, start):
-    closing = [')']
-    args = []
-    for token in _PUNCT.finditer(code, start):
-        mark = token[0]
-        if mark in '([':
-            closing.append(')' if mark == '(' else ']')
-        elif mark in ')]':
-            if closing.pop() != mark:
-                return []
-            if not closing:
-                return [*args, code[start:token.start()].strip()]
-        elif len(closing) == 1:
-            args.append(code[start:token.start()].strip())
-            start = token.end()
-    return []
-
-
-_PUNCT = re.compile(r'[()\[\],]')
 
 
 class Bindings:
@@ -81,7 +60,7 @@ class Bindings:
                 callee, = options
                 if callee[0] != 'functionblock':
                     continue
-                pins = [(m[1], symbol(m[3])) for arg in _args(code, match.end())
+                pins = [(m[1], symbol(m[3])) for arg in call_arguments(code, match.end())
                         if (m := _PIN.fullmatch(arg)) and m[2] == ':=']
                 if gates is None:
                     parser = STParser(block['code'], condition_parser=source_condition, strict=False, retain_source=True)
@@ -235,9 +214,11 @@ def _numbered_network_notes(transitions):
     return {ident: note for ident, (key, note) in notes.items() if len(owners[key]) == 1}
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, include_scalar_writes=False):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, include_scalar_writes=False, on_commands=None):
     grid = scan.source_format == 'smc2'
     model = collect_smc2(source, include_effects=include_scalar_writes) if grid else collect_native(source, instance_types=scan.units.keys(), include_scalar_writes=include_scalar_writes)
+    if on_commands is not None:
+        on_commands(model)
     slices = model.get('native_inline_slices', [])
     binding = Bindings(scan, slices, model.get('native_fb_calls', ()))
     result = Discovery()

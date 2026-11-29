@@ -10,6 +10,14 @@ COMPARE = {'eq': eq, 'ne': ne, 'veq': eq, 'vne': ne, 'gt': gt, 'lt': lt, 'ge': g
 COMPOSITE = {'and', 'or', 'xor', 'not'}
 
 
+def bool_test(atom):
+    if atom.kind == 'signal':
+        return atom.args[0], True
+    if atom.kind == 'not' and atom.args[0].kind == 'signal':
+        return atom.args[0].args[0], False
+    return None
+
+
 def variable_rhs(expr):
     return expr.kind in ('veq', 'vne') and not re.fullmatch(DECIMAL, str(expr.args[1]))
 

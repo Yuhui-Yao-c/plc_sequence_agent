@@ -241,3 +241,24 @@ def state_write_value(raw, variable, value, bounds):
         return result if pos == len(tokens) else None
     except (IndexError, ValueError, RecursionError):
         return None
+
+
+def call_arguments(code, start):
+    closing = [')']
+    args = []
+    for token in _PUNCT.finditer(code, start):
+        mark = token[0]
+        if mark in '([':
+            closing.append(')' if mark == '(' else ']')
+        elif mark in ')]':
+            if closing.pop() != mark:
+                return []
+            if not closing:
+                return [*args, code[start:token.start()].strip()]
+        elif len(closing) == 1:
+            args.append(code[start:token.start()].strip())
+            start = token.end()
+    return []
+
+
+_PUNCT = re.compile(r'[()\[\],]')

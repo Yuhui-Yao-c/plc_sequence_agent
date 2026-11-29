@@ -12,6 +12,7 @@ from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.runtime.workflow import _check_output_location, _fresh_output, fingerprint, lock_run_dir, pipeline_fingerprint
 from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
 from plc_trace.trace.wait_observations import Observations
+from plc_trace.trace.phase_replay import build_phase_report
 
 LABELS = {'wait': '等待', 'action': '动作', 'mixed': '动作与等待并存', 'transition': '直接过渡', 'review': '待核'}
 
@@ -80,6 +81,13 @@ def run(args):
                     replay = Observations(steps, lambda event: stream.write(json.dumps(event, ensure_ascii=False,
                                           allow_nan=False, separators=(',', ':')) + '\n'), index.trace_aliases())
                     recordings = replay.run(trace, args.sample_interval_ms)
+            plans = {edge.write.id: edge.report['phase_plan'] for step in steps for edge in step.exits
+                     if edge.report.get('phase_plan')}
+            observations = {(s.channel.casefold(), s.value, to) for s in steps
+                            for to in s.report.get('trace', {}).get('exit_counts', {})}
+            _, outcomes = index.index.project(observations) if plans and observations else ({}, {})
+            phase_counts = build_phase_report(stage, plans, plans, outcomes, index.trace_aliases(),
+                                              trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
             csv_summary(stage/'wait_steps.csv', steps)
             write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v1', dialect=index.dialect,
@@ -88,8 +96,8 @@ def run(args):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')
             status = dict(mode='wait-steps', version=__version__, out=str(out), source=str(source),
                           trace=str(trace) if trace else None, **inputs, pipeline_sha256=pipeline_fingerprint(),
-                          source_steps=len(steps), classifications=counts, recordings=len(recordings),
-                          status='done_with_review' if any(v for k,v in index.issues.items() if k != 'adapter_counts') or counts['review'] or any(
+                          source_steps=len(steps), classifications=counts, recordings=len(recordings), step_phases=phase_counts,
+                          status='done_with_review' if any(v for k,v in index.issues.items() if k != 'adapter_counts') or counts['review'] or phase_counts['review_exits'] or any(
                               s.report['unresolved_exits'] or any(e['competing_write'] or e['classification']=='review'
                               for e in s.report['exits']) or (trace and not s.report['trace']['observed_exits'])
                               for s in steps) else 'done')

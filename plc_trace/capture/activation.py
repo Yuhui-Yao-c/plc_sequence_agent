@@ -117,7 +117,7 @@ def _read_use(parsed, dispatches, previous, identity, clean, pos, end, locator, 
 def _block_facts(code, block, origin, wanted, types, facts, calls, flags, cited_lines, controlled):
     from plc_trace.capture.dispatch_operations import dispatch_operations
     from plc_trace.capture.extract_step_variables import _executable_text
-    from plc_trace.capture.sysmac_discovery import _args
+    from plc_trace.source.source_expressions import call_arguments
 
     clean = ''.join(_executable_text(code, keep_positions=True))
     safe_code = ''.join(_executable_text(code, keep_positions=True, keep_strings=True))
@@ -170,7 +170,7 @@ def _block_facts(code, block, origin, wanted, types, facts, calls, flags, cited_
         evidence = None
         if opening and parser.call_guards.get(match.start()) == TRUE:
             pin = 'IN' if clocks[instance] == 'TON' else 'CLK'
-            args = [arg.split(':=', 1)[1] for arg in _args(clean, match.end() + opening.end())
+            args = [arg.split(':=', 1)[1] for arg in call_arguments(clean, match.end() + opening.end())
                     if re.match(pin + r'\s*:=', arg, re.I)]
             if len(args) == 1:
                 evidence = (source_condition(args[0]), source_line(match.start()), block, match.start())

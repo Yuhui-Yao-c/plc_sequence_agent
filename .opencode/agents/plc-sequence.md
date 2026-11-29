@@ -11,6 +11,8 @@ mode: primary
 
 源码准备和采集记录均属于本轮证据。入口一仅处理 `batches_desc/*.input.json` 对应的动作描述任务。每批回传 `run_id`、`batch_id`，每行保留当前 `basis`。
 
+入口一需要解释步内动作与等待时，以 `trace_step_phases.json` 的具体出口、写点和阶段为准；逐次计时检查 `trace_phase_visits.jsonl`。交付工作簿含“步内拆解”。区分直接出口与跨过中间步的父记录，保留缺采、同窗和中断状态。动作描述写设备在做什么或在等哪一个许可。
+
 ## 等待步识别
 
 用户要求识别等待步、解释某步在等什么或核对实际放行信号时，执行 `python plc_cli.py wait-steps --source "源码" --step "完整变量=步号" --out "运行目录"`。指定多个步时重复 `--step`，全工程分析时省略。已有采集时加 `--trace "文件或目录"`。按用户明确给出的周期传 `--sample-interval-ms`。

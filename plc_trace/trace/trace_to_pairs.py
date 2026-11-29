@@ -717,6 +717,23 @@ def generate(trace_path, run, source=None, proc_name=None,
             real_steps = set(source_writes['real_step_channels'])
         return name.casefold() in real_steps
 
+    if action_branches and source:
+        from plc_trace.capture.write_index import write_index
+        from plc_trace.trace.phase_replay import PhaseTiming
+        run.mkdir(parents=True, exist_ok=True)
+        source_writes = write_index(source, run, branch_index)
+        real_steps = set(source_writes['real_step_channels'])
+        state_channels = {name.casefold() for name, *_ in source_writes['writes']}
+        auxiliary = set()
+        for plan in source_writes.get('phase_plans', {}).values():
+            if plan['phases']:
+                timing = PhaseTiming(plan)
+                auxiliary.update(n.casefold() for n in timing.required | timing.optional)
+        auxiliary -= state_channels
+        if auxiliary:
+            pattern_match = matches
+            matches = lambda name: name.casefold() not in auxiliary and (not pattern_match or pattern_match(name))
+
     if is_omron_trace_input(trace_path):
         variables, trace_input = parse_omron_trace(
             trace_path, sample_interval_ms=sample_interval_ms, matches=matches,
@@ -1024,7 +1041,8 @@ def generate(trace_path, run, source=None, proc_name=None,
     }
     if action_branches:
         from plc_trace.trace.branch_report import prepare
-        summary['action_branches'] = prepare(run, source, rows, jump_rows, source_index, variables, branch_index, source_writes)
+        summary['action_branches'] = prepare(run, source, rows, jump_rows, source_index, variables, branch_index, source_writes,
+                                             trace_path=trace_path, sample_interval_ms=sample_interval_ms)
     (run / 'trace_pairs_summary.json').write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
 

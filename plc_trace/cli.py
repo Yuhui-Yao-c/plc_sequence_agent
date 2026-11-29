@@ -56,7 +56,7 @@ def _trace_inputs(src, trace, args):
 
 
 def _trace_prepared_files(out):
- files = sorted(p for suffix in ('csv', 'json') for p in out.glob(f'trace_*.{suffix}')
+ files = sorted(p for suffix in ('csv', 'json', 'jsonl') for p in out.glob(f'trace_*.{suffix}')
                 if p.name != _TRACE_PREPARED)
  files += [out/'action_desc_a.csv', out/'workflow_manifest.json']
  for name in ('variable_documentation.json', 'step_comments.json', 'station_identity.json',

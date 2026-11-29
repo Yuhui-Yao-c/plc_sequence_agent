@@ -4,7 +4,9 @@ from dataclasses import dataclass
 import re
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
-from plc_trace.analysis.wait_conditions import bind, factor, leaves, operands, required, wire_tree
+from plc_trace.analysis.phase_contracts import CompletionContracts
+from plc_trace.analysis.step_phases import source_plan
+from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.plcopen_trace_control import step_comment_text
@@ -48,14 +50,6 @@ def asserted(effect):
     return None
 
 
-def bool_test(atom):
-    if atom.kind == 'signal':
-        return atom.args[0], True
-    if atom.kind == 'not' and atom.args[0].kind == 'signal':
-        return atom.args[0].args[0], False
-    return None
-
-
 def contact_paths(expr):
     """Only conjunction/disjunction retain a contact's literal polarity along a path."""
     if expr.kind in ('and', 'or'):
@@ -88,6 +82,7 @@ class WaitIndex:
         self.timers = {((unit[1]+'.') if unit else '').casefold()+name
                        for (unit, name), types in self.scan.declarations.items()
                        if types == {'TON'} and (unit is None or unit[0] == 'program')}
+        self.contracts = CompletionContracts(self.scan)
         options = {}
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
@@ -95,6 +90,7 @@ class WaitIndex:
         else:
             from plc_trace.capture.sysmac_discovery import discover
             options['include_scalar_writes'] = True
+            options['on_commands'] = self.contracts.read
         writes, unknown, entries = [], defaultdict(list), defaultdict(list)
         def unresolved(name, start, site):
             unknown[name.casefold(), start].append(site)
@@ -139,10 +135,24 @@ class WaitIndex:
                 if is_write and fixed_path(target):
                     target = self.address(target, site)
                     self.writers[target.casefold()].append(dict(controller=candidate.name, step=site['step'],
-                        operation=command, value=site.get('value', level), level=level,
+                        operation=command, value=site.get('value', level), level=level, comment=site.get('comment', ''),
                         source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
                 self.effects[key, site['step']].append((site, gate, dict(kind=command, role=role, target=target,
                     guard=gate.text(), source=location(site))))
+
+        self.feedback_writers = defaultdict(dict)
+        def register(site, gate):
+            source = location(site)
+            key = (site['scope'], site.get('node'), site.get('offset'), repr(site.get('binding', ())))
+            for name in self.contracts.possible_writes(site):
+                if fixed_path(name):
+                    address = self.address(name, site).casefold()
+                    self.feedback_writers[address][key] = (source, gate, bool(site.get('guard_complete')))
+        for site in self.contracts.program_sites:
+            register(site, self.bound(site, ''))
+        for items in self.effects.values():
+            for site, gate, _ in items:
+                register(site, gate)
 
     def set_symbols(self, globals_, units, timers):
         self.timers = timers
@@ -220,12 +230,14 @@ class WaitIndex:
                 result[next(iter(channels))].add(name)
         return result
 
-    def delivery_kinds(self):
+    def delivery_kinds(self, phase_plans=None):
         """Compact source verdicts by complete starting label for a Trace workbook."""
         aliases = self.trace_aliases()
         result = {}
         for channel, step in self.targets(None):
             report = self.analyze(channel, step).report
+            if phase_plans is not None:
+                phase_plans.update((e['id'], e['phase_plan']) for e in report['exits'] if e.get('phase_plan'))
             signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
                                     if c['handshake_peers'] or c['peer_step_controller'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.
@@ -309,8 +321,9 @@ class WaitIndex:
             note = step_comment_text(edge.site.get('comment') or '', step, single_step=True)
             if note:
                 notes.add(note)
-            local_effects = [data for site, control, data in effects if context(site)==context(edge.site)
+            matched = [(site, control, data) for site, control, data in effects if context(site)==context(edge.site)
                 and compatible(combine('and', gate, control), name, step, check_remaining=True)]
+            local_effects = [data for _, _, data in matched]
             has_action = any(e['role']=='actuator_command' for e in local_effects)
             has_unknown_call = any(e['role']=='source_call' for e in local_effects)
             roles = []
@@ -374,6 +387,14 @@ class WaitIndex:
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('wait_comment',note_wait),('position_name',bool(POSITION.search(note))),
                                     ('actuator_command',has_action)] if ok])
+            plan = source_plan(self, edge, gate, report, matched)
+            if plan is not None:
+                report['phase_plan'] = plan
+                if plan['phases']:
+                    report['classification'] = 'mixed' if any(p['kind']=='等待' for p in plan['phases']) else 'action'
+                    report['review_reasons'] = [r for r in report['review_reasons']
+                                                if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
+                    report['evidence'].append('source_bound_completion')
             exits.append(Exit(edge, gate, report))
         classes = {e.report['classification'] for e in exits}
         # A scoped wait heading plus a gated outlet establishes the step's design even if

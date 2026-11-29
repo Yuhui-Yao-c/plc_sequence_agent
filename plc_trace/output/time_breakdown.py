@@ -493,6 +493,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     kinds = _step_kinds(run, station_blocks, descriptions)
     waits, kind_counts = Counter(), Counter()
     kind_review_rows = 0
+    phase_links = {}
     r = 3
     for station, blocks in station_blocks:
         total = None
@@ -546,6 +547,8 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                 for col, (heading, width) in enumerate(columns, 1):
                     value = values.get(heading)
                     cell = _cell(sheet, r, col, value)
+                    if branch_mode and heading == '动作' and pair.get('分支ID'):
+                        phase_links[pair['分支ID']] = cell
                     if col >= 4 and role in ('待料', '堵料'):
                         cell.fill = FILLS[role]
                     if heading in ('动作时间', '完成时间', '时长（ms）', '目标时长'):
@@ -591,6 +594,8 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         sheet.row_dimensions[r].height = 13.8
         r += 1
     if branch_mode:
+        from plc_trace.output.step_phases import write_phase_sheet
+        write_phase_sheet(book, run, phase_links)
         _observation_sheets(book, run, observations)
     _write_sampling_gaps(book, run)
     book.save(out)

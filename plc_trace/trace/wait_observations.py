@@ -34,6 +34,7 @@ class Timeline:
     cuts: set
     columns: dict
     peer_runs: dict = field(default_factory=dict)
+    signal_cuts: dict = field(default_factory=dict)
 
     def peer_at(self, name, pos):
         if name not in self.peer_runs:
@@ -158,7 +159,71 @@ def signal_evidence(branch, frame, a, b):
                 release_fully_sampled=release_complete, changed_at_release=changed, necessary_sampled_changes=necessary_changes)
 
 
-class Observations:
+class RecordingReader:
+    """Decode recording-local samples once for each consumer's selected channels."""
+
+    def sysmac(self, path, period):
+        tables, _ = _find_tables(path)
+        specified = _specified_period(period)
+        recordings, _ = _prepare_parts(tables, specified, auxiliary=True)
+        for rec in recordings:
+            parts = rec.parts
+            mapping = resolve_columns(parts[0].channels, self.wanted, self.aliases)
+            selected = self.channels & mapping.keys()
+            self.recordings.append(dict(id=rec.recording_id, files=[p.path.name for p in parts],
+                samples=sum(p.row_count for p in parts), channels=mapping))
+            if not selected:
+                continue
+            interval, _ = _sample_period(parts, specified)
+            if any(p.raw_range is None for p in parts) and (
+                    not interval or parts[0].settings[1] not in ('', 'interval', 'cyclic', 'time')):
+                raise ValueError(f'{rec.recording_id}: RawTime 精度不足，固定周期采集可指定 --sample-interval-ms')
+            frame = Timeline([], [], [], set(), {key: [] for key in mapping})
+            last_part = None
+            for part, i, ns, estimated, gap, row, cols, _, _line in recording_rows(parts, interval, auxiliary=True):
+                if last_part is not part:
+                    readers = [(cols[raw], frame.columns[key]) for key, raw in mapping.items()]
+                    last_part = part
+                if gap:
+                    frame.cuts.add(len(frame.indices))
+                frame.indices.append(i)
+                frame.times.append(round(ns / NS_PER_MS, 6))
+                frame.estimated.append(estimated)
+                for (column, kind), vector in readers:
+                    vector.append(numeric(row[column].strip(), kind) if column < len(row) else None)
+            self.replay(rec.recording_id, frame, selected)
+
+    def native(self, recording, variables, gaps):
+        mapping = resolve_columns(variables, self.wanted, self.aliases)
+        self.recordings.append(dict(id=recording, channels=mapping))
+        aligned = {}
+        for key, raw in mapping.items():
+            v = variables[raw]
+            at = {}
+            for t, value in zip(v['timestamps'], v['values']):
+                # Several samples with one timestamp have no known inter-channel order.
+                at[t] = None if t in at else value
+            aligned[key] = at
+        for channel in self.channels & mapping.keys():
+            raw = mapping[channel]
+            data = variables[raw]
+            times = data['timestamps']
+            vectors = {n: [at.get(t) for t in times] for n, at in aligned.items()}
+            cuts = {g['right_index'] for g in gaps[raw]}
+            extra = {}
+            for key, source in mapping.items():
+                extra[key] = {bisect_right(times, gap['left_ms']) for gap in gaps[source]}
+            self.replay(recording, Timeline(range(len(times)), times, [False]*len(times), cuts, vectors, signal_cuts=extra), [channel])
+
+    def run(self, path, period=None):
+        path = Path(path)
+        if path.is_file() and path.suffix.casefold() == '.trace':
+            parse_trace(path, sample_interval_ms=period, on_record=self.native)
+        else:
+            self.sysmac(path, period)
+
+
+class Observations(RecordingReader):
     def __init__(self, steps, emit, aliases=None):
         self.steps = defaultdict(dict)
         self.totals = {}
@@ -170,7 +235,8 @@ class Observations:
             self.totals[step.channel, step.value] = dict(recordings_with_channel=0, segments=0,
                 observed_exits=0, complete_dwells=0, sampled_release_events=0, observed_condition_waits=0, dwell_values=[], exit_counts=Counter(),
                 gate_samples=Counter(), peer_at_exit=defaultdict(Counter))
-        self.wanted = {step.channel for step in steps}
+        self.channels = self.steps.keys()
+        self.wanted = set(self.channels)
         for step in steps:
             self.wanted.update(step.report['signal_writers'])
             self.wanted.update(step.report['peer_controllers'])
@@ -230,62 +296,8 @@ class Observations:
             estimated_time=any(frame.estimated[start:end+(not right)]), peers=peers,
             direct_exit_candidates=gates))
 
-    def sysmac(self, path, period):
-        tables, _ = _find_tables(path)
-        specified = _specified_period(period)
-        recordings, _ = _prepare_parts(tables, specified, auxiliary=True)
-        for rec in recordings:
-            parts = rec.parts
-            mapping = resolve_columns(parts[0].channels, self.wanted, self.aliases)
-            selected = self.steps.keys() & mapping.keys()
-            self.recordings.append(dict(id=rec.recording_id, files=[p.path.name for p in parts],
-                samples=sum(p.row_count for p in parts), channels=mapping))
-            if not selected:
-                continue
-            interval, _ = _sample_period(parts, specified)
-            if any(p.raw_range is None for p in parts) and (
-                    not interval or parts[0].settings[1] not in ('', 'interval', 'cyclic', 'time')):
-                raise ValueError(f'{rec.recording_id}: RawTime 精度不足，固定周期采集可指定 --sample-interval-ms')
-            frame = Timeline([], [], [], set(), {key: [] for key in mapping})
-            last_part = None
-            for part, i, ns, estimated, gap, row, cols, _, _line in recording_rows(parts, interval, auxiliary=True):
-                if last_part is not part:
-                    readers = [(cols[raw], frame.columns[key]) for key, raw in mapping.items()]
-                    last_part = part
-                if gap:
-                    frame.cuts.add(len(frame.indices))
-                frame.indices.append(i)
-                frame.times.append(round(ns / NS_PER_MS, 6))
-                frame.estimated.append(estimated)
-                for (column, kind), vector in readers:
-                    vector.append(numeric(row[column].strip(), kind) if column < len(row) else None)
-            self.replay(rec.recording_id, frame, selected)
-
-    def native(self, recording, variables, gaps):
-        mapping = resolve_columns(variables, self.wanted, self.aliases)
-        self.recordings.append(dict(id=recording, channels=mapping))
-        aligned = {}
-        for key, raw in mapping.items():
-            v = variables[raw]
-            at = {}
-            for t, value in zip(v['timestamps'], v['values']):
-                # Several samples with one timestamp have no known inter-channel order.
-                at[t] = None if t in at else value
-            aligned[key] = at
-        for channel in self.steps.keys() & mapping.keys():
-            raw = mapping[channel]
-            data = variables[raw]
-            times = data['timestamps']
-            vectors = {n: [at.get(t) for t in times] for n, at in aligned.items()}
-            cuts = {g['right_index'] for g in gaps[raw]}
-            self.replay(recording, Timeline(range(len(times)), times, [False]*len(times), cuts, vectors), [channel])
-
     def run(self, path, period=None):
-        path = Path(path)
-        if path.is_file() and path.suffix.casefold() == '.trace':
-            parse_trace(path, sample_interval_ms=period, on_record=self.native)
-        else:
-            self.sysmac(path, period)
+        super().run(path, period)
         for key, total in self.totals.items():
             durations = total.pop('dwell_values')
             total['dwell_ms'] = (dict(min=min(durations), median=median(durations), max=max(durations))

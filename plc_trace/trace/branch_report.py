@@ -222,7 +222,7 @@ def origin_columns(origin):
             '其他写入来源':'\n'.join(alternatives)}
 
 
-def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None):
+def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None):
     from plc_trace.trace.trace_to_pairs import PAIR_FIELDS
     run = Path(run)
     observations = {}
@@ -336,7 +336,10 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 3, 'branches': evidence, 'start_steps': start_steps,
                                                 'candidates': links, 'observations': origins},
                                                ensure_ascii=False, indent=1), encoding='utf-8')
-    return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations),
+    from plc_trace.trace.phase_replay import build_phase_report
+    phases = build_phase_report(run, cached.get('phase_plans', {}), admitted, outcomes,
+                                cached.get('phase_aliases', {}), trace_path, sample_interval_ms)
+    return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
             'origins':dict(Counter(o['kind'] for o in origins)),
             'observations_by_state': dict(Counter(v['state'] for v in outcomes.values())),
             'review_pairs': sum(v['state'] != '分支已观测' or bool(v['pending_exits']) for v in outcomes.values())}

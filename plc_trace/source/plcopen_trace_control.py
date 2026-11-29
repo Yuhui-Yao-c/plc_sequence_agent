@@ -13,7 +13,8 @@ from plc_trace.analysis.boundary_logic import (IDENT, FALSE, TRUE, BoundarySynta
                             comparisons, compatible, integer, negate, substitute, symbol)
 from plc_trace.analysis.fb_transport import bindings, bound_expr, interface, required_signals
 from plc_trace.source.source_expressions import (DECIMAL, INTEGER_BOUNDS, INTEGER_OPERATORS, combine_wiring,
-                                required_atoms, source_condition, state_write_value)
+                                call_arguments, required_atoms, source_condition, state_write_value)
+from plc_trace.trace.trace_call_evidence import POSITION_BLOCKS
 from plc_trace.analysis.successor_graph import STParser, WireBody, WireError, connections, own_expr, owner, pin, pins, tag, text
 
 ERRORS = (WireError, BoundarySyntaxError)
@@ -326,7 +327,9 @@ class EvidenceWire(WireBody):
         timer = kind in _TIMER_OUTPUTS and (_marked_output(node, port, 'Q') or (
             kind in {'UP', 'DOWN'} and not port))
         template = self._template_output(node, port, kind) if kind else None
-        if not (comparison or enable or timer or edge or template):
+        done = (kind.casefold() in POSITION_BLOCKS and kind.casefold() not in self.templates
+                and node.get('instanceName') and _marked_output(node, port, 'DONE'))
+        if not (comparison or enable or timer or edge or template or done):
             return super().resolve(ref, port)
         key = (ref, port.upper())
         if key in self.memo:
@@ -343,6 +346,11 @@ class EvidenceWire(WireBody):
                 polarity = ' NOT' if node.get('negated', '').casefold() == 'true' else ''
                 result = combine_wiring('and', gate, Expr('opaque_cmp', (
                     f'{_ST_UNKNOWN}{name}{polarity} {_UNKNOWN}{edge}#{ref}))',)))
+            elif done:
+                # Read the published output. Execute may already have dropped.
+                result = Expr('signal', (node.get('instanceName')+'.Done',))
+                if pin(node, 'outputVariables', 'DONE').get('negated','').casefold() == 'true':
+                    result = negate(result)
             elif comparison:
                 data = [self.value(p) for p in pins(node, 'inputVariables')
                         if p.get('formalParameter', '').upper() != 'EN']
@@ -579,12 +587,14 @@ class ControlIndex:
                 self.notes[state].append(note)
         return item['source_id']
 
-    def _write(self, state, target, value, site, gate, command, branch=None):
+    def _write(self, state, target, value, site, gate, command, branch=None, phase=None):
         evidence = site.evidence(gate)
         item = {**evidence, 'start': f'{state[0]}={state[1]}',
                 'command': command, 'arguments': target, 'write_value': value,
                 'role': 'source_write', 'kind': '', 'operation': '',
                 'issue': '' if evidence['guard_complete'] else '控制输出或条件待核', 'path': ''}
+        if phase:
+            item.update(phase)
         item['id'] = stable_id('TW', item)
         if item not in self.commands[state]:
             self.commands[state].append(item)
@@ -608,6 +618,34 @@ class ControlIndex:
                 branches.append(origin[1])
         return not branches or any(compatible(combine_wiring('and', condition, guard), *state, check_remaining=True)
                                    for guard in branches)
+
+    def _st_motion(self, code, match, site, actuals):
+        instance = match[0]
+        name = instance.casefold()
+        types = self.types.locals.get(site.scope, {}).get(name, self.types.globals.get(name, ()))
+        if len(types) != 1:
+            return None
+        kind = types[0].get('name', '').casefold()
+        if kind not in POSITION_BLOCKS or kind in self.templates:
+            return None
+        opening = re.match(r'\s*\(', code[match.end():])
+        if not opening:
+            return None
+        params = {}
+        for arg in call_arguments(code, match.end()+opening.end()):
+            pin = re.fullmatch(r'([^\W\d]\w*)\s*(:=|=>)\s*(.+)', arg, re.S)
+            if not pin or pin[1].casefold() in params:
+                return None
+            params[pin[1].casefold()] = (pin[2], pin[3].strip())
+        if 'execute' not in params or params['execute'][0] != ':=':
+            return None
+        output = params.get('done', ('=>', instance+'.Done'))
+        if output[0] != '=>' or not re.fullmatch(IDENT, output[1]):
+            return None
+        return (kind, _bound_guard(source_condition(params['execute'][1]), actuals),
+                {'phase_output': bound_expr(instance+'.Done', actuals),
+                 'phase_aliases': [bound_expr(output[1], actuals)] if 'done' in params else [],
+                 'phase_target': bound_expr(params.get('position', ('', ''))[1], actuals)})
 
     def _st(self, code, site, outer, actuals, read_only):
         def target(lhs):
@@ -686,8 +724,11 @@ class ControlIndex:
                 if match:
                     gate = combine_wiring('and', outer, _bound_guard(condition, actuals))
                     located = replace(site, st_line=1+code.count('\n', 0, offset), offset=offset)
+                    motion = self._st_motion(code, match, site, actuals)
+                    kind, trigger, phase = motion or ('st_call', TRUE, None)
+                    gate = combine_wiring('and', gate, trigger)
                     for state in sorted(states & set(_states(gate, self.wanted))):
-                        self._write(state, bound_expr(match[0], actuals), '', located, gate, 'st_call')
+                        self._write(state, bound_expr(match[0], actuals), '', located, gate, kind, phase=phase)
         for write, rhs, located, gate, matched, condition in entries:
             value = _bind_code(rhs, actuals)
             # An observation assignment reports a step value. The guard of an
@@ -731,8 +772,25 @@ class ControlIndex:
                     except ERRORS:
                         gate = None
                     if gate is not None:
+                        phase = None
+                        instance = bound_expr(node.get('instanceName'), actuals)
+                        if (typ.casefold() in POSITION_BLOCKS and typ.casefold() not in self.templates
+                                and trigger is not None and trigger.get('formalParameter','').casefold() == 'execute'
+                                and (connections(trigger) or own_expr(trigger))):
+                            phase = {'phase_output': instance+'.Done'}
+                            output = pin(node, 'outputVariables', 'Done')
+                            if output is not None and output.get('negated','').casefold() != 'true':
+                                aliases = [own_expr(output)]
+                                aliases.extend(own_expr(sink) for sink in body if tag(sink) in ('outVariable','inOutVariable')
+                                               and connections(sink) == [(node.get('localId'), output.get('formalParameter'))])
+                                phase['phase_aliases'] = [bound_expr(name, actuals) for name in aliases
+                                                         if re.fullmatch(IDENT, name)]
+                            try:
+                                phase['phase_target'] = bound_expr(wire.value(pin(node, 'inputVariables', 'Position')), actuals)
+                            except ERRORS:
+                                pass
                         for state in _states(gate, self.wanted):
-                            self._write(state, bound_expr(node.get('instanceName'), actuals), '', site, gate, typ)
+                            self._write(state, instance, '', site, gate, typ, phase=phase)
                 options = self.templates.get(typ.casefold(), ())
                 if options:
                     self._call(node, wire, site, actuals, read_only, outer, active, options)

@@ -643,6 +643,21 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             if kind(n)=='Coil':
                 cmd='coil_'+n.get('latch','write');args=n.get('operand','')
             else:cmd=n.get('typeName','');args=wire.args(n)
+            definition = {}
+            if (include_scalar_writes and kind(n) == 'Coil' and pou is not None
+                    and local(pou) in ('Function', 'FunctionBlock') and not anchors):
+                # Preserve the expression on the actual pin of a function-local coil.
+                # The normal instruction ledger keeps its original guard quality.
+                if g is not None:
+                    definition['definition_guard'] = g.text()
+                else:
+                    try:
+                        symbolic = NativeRung(rung, symbolic=True, contracts=wire.contracts)
+                        expr = symbolic.gate(wire.input_gate(n))
+                        if all(v['kind'] == 'scalar_relation' for v in symbolic.source_conditions.definitions.values()):
+                            definition['definition_guard'] = symbolic.source_conditions.expand(expr.text())
+                    except (NativeWireError, BoundarySyntaxError):
+                        pass
             for anchor in anchors or ['']:
                 ev=['omron_iec61131_10',scope,str(network),anchor,cmd,args,'','',
                     'wired_command_gate' if g is not None else 'connected_command_gate_unverified',
@@ -651,7 +666,7 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                 command_records.append({'scope':scope,'network':str(network),'source_line':n.sourceline or line,
                     'node':node,'start':anchor,'command':cmd,'arguments':args,
                     'guard':g.text() if g is not None else '', 'guard_complete':g is not None,
-                    'issue':issue,'path':[wire.node_id(x) for x in up],'comment':comment})
+                    'issue':issue,'path':[wire.node_id(x) for x in up],'comment':comment, **definition})
         hd=HEAD_STEP.match(comment)
         if hd:
             for v,vals in compared.items():

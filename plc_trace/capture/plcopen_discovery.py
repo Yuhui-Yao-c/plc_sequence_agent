@@ -257,7 +257,7 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             candidate = resolve(key, item)
             candidate.effect(step, {**_site(item), 'kind': item['command'], 'target': item['arguments'],
                                     'value': item['write_value'],
-                                    **({k: item[k] for k in ('program', 'node', 'offset')} if on_symbols else {})})
+                                    **({k: item[k] for k in ('program', 'node', 'offset', 'phase_output', 'phase_target', 'phase_aliases') if k in item} if on_symbols else {})})
     for (key, step, *_), item in ci.dispatches.items():
         candidate = resolve(key, item)
         if not candidate.edges:

@@ -9,7 +9,8 @@ from plc_trace.analysis.boundary_logic import (FALSE, TRUE, IDENT, BoundarySynta
 from plc_trace.analysis.fb_transport import bound_expr
 
 _WRITE = {'coil_set', 'coil_reset', 'coil_write'}
-_AXIS = {'axismove', 'mc_moveabsolute', 'mc_moverelative', 'mc_movevelocity'}
+POSITION_BLOCKS = {'mc_moveabsolute', 'mc_moverelative'}
+_AXIS = {'axismove', 'mc_movevelocity', *POSITION_BLOCKS}
 _REQUEST = {
     'autoanastole': '原位侧请求', 'hmianastole': '原位侧请求',
     'autostrout': '工位侧请求', 'hmistrout': '工位侧请求',
@@ -62,10 +63,10 @@ class CallEvidence:
         self.bodies = defaultdict(list)
         self.labels = defaultdict(list)
 
-    def add(self, row):
+    def add(self, row, *, definition=False):
         scope = row['scope']
         name, _, body = scope.partition('::')
-        if body == 'body' and row['command'].casefold() in _WRITE and row['guard_complete'] == 'True':
+        if (definition or body == 'body') and row['command'].casefold() in _WRITE and row['guard_complete'] in (True, 'True'):
             self.bodies[name.casefold()].append(row)
         # A device declaration/configuration call can name one actual object.
         # State-specific rung comments describe operations and are handled separately.
