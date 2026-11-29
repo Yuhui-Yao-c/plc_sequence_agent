@@ -145,7 +145,7 @@ def _run_trace_mode(src,out,args):
   if stats['b_tier_pending_rows']:
    stats['status'] = 'prepared_b_tier_pending'
   elif (stats['action_branches']['review_pairs'] or stats['review_count'] or stats['description_review_count'] or stats['channel_gap_count']
-        or stats['pairs_without_valid_duration'] or stats['common_gap_count']):
+        or stats['pairs_without_valid_duration'] or stats['common_gap_count'] or stats['workstation_xlsx']['action_kind_review_rows']):
    stats['status'] = 'done_with_review'
   else:
    stats['status'] = 'done'

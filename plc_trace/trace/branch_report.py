@@ -11,6 +11,7 @@ from plc_trace.trace.action_branches import BranchIndex, Write
 
 BRANCH_FILE = 'trace_action_branches.csv'
 EVIDENCE_FILE = 'trace_branch_evidence.json'
+STEP_KINDS_FILE = 'trace_step_kinds.json'
 OBSERVATIONS_FILE = 'trace_branch_observations.csv'
 EVENTS_FILE = 'trace_branch_events.csv'
 BRANCH_FIELDS = ['分支ID', '本次状态', '关联实测', '收录依据', '源码位置', '适用工况']
@@ -45,6 +46,13 @@ def delivery_evidence(run):
         return json.loads(path.read_text(encoding='utf-8'))['branches']
     from plc_trace.trace.trace_source_evidence import read_trace_evidence
     return read_trace_evidence(run)
+
+
+def save_step_kinds(run, source_kinds, rows):
+    """Snapshot only the source verdicts used by this delivery, including observation-only starts."""
+    labels = {r['开始标签'].casefold() for r in rows}
+    selected = {key: source_kinds[key] for key in sorted(labels) if key in source_kinds}
+    (Path(run) / STEP_KINDS_FILE).write_text(json.dumps(selected, ensure_ascii=False), encoding='utf-8')
 
 
 def location(site):
@@ -222,6 +230,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                            '候选写点': '、'.join(outcome['candidates'])})
     dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号',
               '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
+    save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
     (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 2, 'branches': evidence, 'candidates': links,'observations':origins},
                                                ensure_ascii=False, indent=1), encoding='utf-8')
     return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations),

@@ -183,13 +183,13 @@ class ActionBranchTests(unittest.TestCase):
             main()
         book = load_workbook(next(out.glob('*.xlsx')))
         sheet = book['时序拆解']
-        rows = {(r[7],r[8]):r for r in sheet.values if r[7] and r[8]}
-        self.assertEqual(rows['Phase=99','Phase=100'][15], '实测跳变')
-        self.assertEqual(rows['Phase=99','Phase=100'][20:22], (1, 0))
-        self.assertIsNone(rows['Phase=99','Phase=100'][5])
-        self.assertEqual(rows['Phase=100','Phase=110'][5],20)
-        self.assertIsNone(rows['Phase=100','Phase=120'][5])
-        self.assertEqual(rows['Phase=200','Phase=205'][15],'本次未观测')
+        rows = {(r[8],r[9]):r for r in sheet.values if r[8] and r[9]}
+        self.assertEqual(rows['Phase=99','Phase=100'][16], '实测跳变')
+        self.assertEqual(rows['Phase=99','Phase=100'][21:23], (1, 0))
+        self.assertIsNone(rows['Phase=99','Phase=100'][6])
+        self.assertEqual(rows['Phase=100','Phase=110'][6],20)
+        self.assertIsNone(rows['Phase=100','Phase=120'][6])
+        self.assertEqual(rows['Phase=200','Phase=205'][16],'本次未观测')
         self.assertNotIn(('Phase=300','Phase=310'),rows)
         self.assertEqual(book['实测跳变'].max_row,4)
         self.assertEqual(book['分支待核'].max_row,2)
@@ -201,13 +201,53 @@ class ActionBranchTests(unittest.TestCase):
         cached = out/'source_branch_index.json'
         copy = self.root/'second'
         copy.mkdir()
-        with patch('plc_trace.capture.write_index.discover_source_writes', side_effect=AssertionError):
+        with patch('plc_trace.capture.write_index.discover_source_writes', side_effect=AssertionError), \
+                patch('plc_trace.capture.write_index.WaitIndex', side_effect=AssertionError):
             self.assertTrue(write_index(self.source,copy,cached)['writes'])
         data = json.loads(cached.read_text())
         data['records']['writes'].clear()
         cached.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError,'校验'):
             write_index(self.source,copy,cached)
+
+    def test_workbook_uses_start_step_handshake_even_on_skipped_observation_and_resume(self):
+        from tests.test_wait_steps import CONSUMER, PRODUCER, project
+
+        self.source.write_text(project(CONSUMER, PRODUCER))
+        trace = self.root / '20260101080000_00001.csv'
+        sequence = (1, 8, 8, 9, 1, 8, 1, 8, 9)
+        trace.write_text('TraceType,Continuous\nSampleTimingType,interval\nIndex,RawTime,phase:INT\n' +
+                         ''.join(f'{i},{1700000000000000000 + i * 10000000},{step}\n'
+                                 for i, step in enumerate(sequence)))
+        out = self.root / 'run'
+        args = ['plc_cli.py', 'trace', '--source', str(self.source), '--trace', str(trace), '--out', str(out)]
+        with patch('sys.argv', args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            main()
+        with patch('plc_trace.capture.write_index.WaitIndex', side_effect=AssertionError), \
+                patch('sys.argv', args + ['--resume']), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            main()
+        run = json.loads((out/'workflow_status.json').read_bytes())
+        self.assertTrue(run['preparation_reused'])
+        book = load_workbook(next(out.glob('*.xlsx')))
+        self.addCleanup(book.close)
+        rows = list(book['时序拆解'].values)
+        self.assertEqual(rows[1][3:5], ('动作', '动作描述'))
+        data = [dict(zip(rows[1], row)) for row in rows[2:] if row[8]]
+        eights = [r for r in data if r['开始标签'] == 'phase=8']
+        self.assertEqual({r['结束标签'] for r in eights}, {'phase=9', 'phase=1'})
+        self.assertIn('实测跳变', {r['本次状态'] for r in eights})
+        for r in eights:
+            self.assertEqual((r['动作'], r['等待位标识（1：等待步）']), ('等待', 1))
+            self.assertIn('Permit', r['证据链'])
+        self.assertTrue(all(r['动作'] == '动作' for r in data if r['结束标签'] == 'phase=8'))
+        self.assertTrue(all(row[3] is None for row in rows[2:] if not row[8]))
+        self.assertEqual(sum(run['workstation_xlsx']['action_kind_rows'].values()), len(data))
+
+        snapshot = out/'trace_step_kinds.json'
+        snapshot.write_text('{}')
+        with patch('sys.argv', args + ['--resume']), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(SystemExit, '无法续跑'):
+                main()
 
     def test_main_sheet_keeps_sampled_path_and_same_endpoint_competition_once(self):
         self.st("""CASE Phase OF
@@ -231,18 +271,18 @@ class ActionBranchTests(unittest.TestCase):
             main()
         book = load_workbook(next(out.glob('*.xlsx')), read_only=True)
         self.addCleanup(book.close)
-        data = [r for r in list(book['时序拆解'].values)[2:] if r[7] and r[8]]
+        data = [r for r in list(book['时序拆解'].values)[2:] if r[8] and r[9]]
         def pair(a, b):
-            return [r for r in data if (r[7], r[8]) == (f'Phase={a}', f'Phase={b}')]
-        measured = [r for r in data if r[20]]
+            return [r for r in data if (r[8], r[9]) == (f'Phase={a}', f'Phase={b}')]
+        measured = [r for r in data if r[21]]
         self.assertEqual(len(measured), 4)
-        self.assertEqual({(r[7], r[8], r[5], r[20], r[21]) for r in measured}, {
+        self.assertEqual({(r[8], r[9], r[6], r[21], r[22]) for r in measured}, {
             ('Phase=0', 'Phase=10', None, 1, 0), ('Phase=10', 'Phase=110', 20, 1, 1),
             ('Phase=110', 'Phase=120', 10, 1, 1), ('Phase=120', 'Phase=140', 30, 1, 1)})
         self.assertEqual(len(pair(110, 120)), 1)
-        self.assertIn('10 → 20 → 100 → 110', pair(10, 110)[0][13])
-        self.assertEqual(pair(10, 110)[0][4], 'Trace')
+        self.assertIn('10 → 20 → 100 → 110', pair(10, 110)[0][14])
+        self.assertEqual(pair(10, 110)[0][5], 'Trace')
         for a, b in ((10, 20), (20, 100), (20, 200), (100, 110)):
-            self.assertEqual([r[5] for r in pair(a, b)], [None])
-        self.assertEqual([r[5] for r in pair(120, 140)], [30, None])
+            self.assertEqual([r[6] for r in pair(a, b)], [None])
+        self.assertEqual([r[6] for r in pair(120, 140)], [30, None])
         self.assertFalse(pair(300, 310))

@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.capture.step_discovery import discover_source_writes
 from plc_trace.runtime.workflow import fingerprint, pipeline_fingerprint
 from plc_trace.source.source_format import detect_source_format
@@ -12,7 +13,7 @@ INDEX_FILE = 'source_branch_index.json'
 
 def write_index(source, run, reuse=None):
     source = Path(source)
-    stamp = {'schema': 3, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
+    stamp = {'schema': 4, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
     def digest(records):
         data = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(data.encode('utf-8')).hexdigest()
@@ -35,6 +36,8 @@ def write_index(source, run, reuse=None):
         channels={row[0].casefold() for row in writes}
         records = {'writes': writes, 'unresolved': unknown, 'real_step_channels': sorted(real_steps),
                    'entries':[row for row in entries if row[0].casefold() in channels]}
+        del discovery
+        records['step_kinds'] = WaitIndex(source).delivery_kinds()
         cached = {'identity': stamp, 'sha256': digest(records), 'records': records}
     target = Path(run) / INDEX_FILE
     temporary = target.with_suffix('.tmp')

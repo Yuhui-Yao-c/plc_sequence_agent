@@ -205,6 +205,38 @@ class WaitIndex:
                 raise ValueError(f'找不到唯一的源码步序 {request}。匹配 {matches}')
         return sorted(selected)
 
+    def trace_aliases(self):
+        # The SMC2 adapter qualifies raw selectors by routine when declarations are unavailable.
+        # Only an unambiguous concrete source selector may be matched to an unqualified export.
+        owners = defaultdict(set)
+        if self.dialect == 'smc2':
+            for edge in self.index.writes.values():
+                raw = edge.site.get('selector', '').casefold()
+                if raw:
+                    owners[raw].add(self.channels[edge.channel])
+        result = defaultdict(set)
+        for name, channels in owners.items():
+            if len(channels) == 1:
+                result[next(iter(channels))].add(name)
+        return result
+
+    def delivery_kinds(self):
+        """Compact source verdicts by complete starting label for a Trace workbook."""
+        aliases = self.trace_aliases()
+        result = {}
+        for channel, step in self.targets(None):
+            report = self.analyze(channel, step).report
+            signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
+                                    if c['handshake_peers'] or c['peer_step_controller'])
+            # Retain concrete write IDs for drill-down in the independent wait-steps report.
+            record = dict(classification=report['classification'], signals=list(signals),
+                          exits=[e['id'] for e in report['exits']])
+            result[f'{channel}={step}'] = record
+            for alias in aliases.get(self.channels[channel], ()):
+                if alias not in self.channels:
+                    result[f'{alias}={step}'] = record
+        return result
+
     def entry_checks(self, channel, step):
         entries = []
         for edge in self.index.incoming[channel, step]:

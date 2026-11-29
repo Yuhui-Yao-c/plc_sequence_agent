@@ -3,7 +3,7 @@ import csv
 import json
 import os
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -49,22 +49,6 @@ def csv_summary(path, steps):
                              trace.get('observed_condition_waits')])
 
 
-def trace_aliases(index):
-    # The SMC2 adapter qualifies raw selectors by routine when declarations are unavailable.
-    # Only an unambiguous concrete source selector may be matched to an unqualified export.
-    owners = defaultdict(set)
-    if index.dialect == 'smc2':
-        for edge in index.index.writes.values():
-            raw = edge.site.get('selector', '').casefold()
-            if raw:
-                owners[raw].add(index.channels[edge.channel])
-    result = defaultdict(set)
-    for name, channels in owners.items():
-        if len(channels) == 1:
-            result[next(iter(channels))].add(name)
-    return result
-
-
 def run(args):
     source = Path(args.source).resolve()
     trace = Path(args.trace).resolve() if args.trace else None
@@ -94,7 +78,7 @@ def run(args):
                 print('逐次核对采样边界、对端步序与已采集的条件', file=sys.stderr, flush=True)
                 with (stage/'wait_observations.jsonl').open('w', encoding='utf-8') as stream:
                     replay = Observations(steps, lambda event: stream.write(json.dumps(event, ensure_ascii=False,
-                                          allow_nan=False, separators=(',', ':')) + '\n'), trace_aliases(index))
+                                          allow_nan=False, separators=(',', ':')) + '\n'), index.trace_aliases())
                     recordings = replay.run(trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
             csv_summary(stage/'wait_steps.csv', steps)

@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from plc_trace.description.action_describe import cmd_a, cmd_validate
 from plc_trace.description.trace_description_report import waiting_role
 from plc_trace.output.gen_workstation_xlsx import generate as workbook
-from plc_trace.output.time_breakdown import _row_owners
+from plc_trace.output.time_breakdown import _row_owners, _step_kinds
 from plc_trace.trace.trace_to_pairs import generate, load_trace_timing
 
 
@@ -57,17 +57,17 @@ class TimeBreakdownTests(unittest.TestCase):
                 book = load_workbook(stream)
             self.addCleanup(book.close)
             sheet = book.active
-            blocks = [r for r in sheet.iter_rows(min_row=3) if r[7].value]
-            self.assertEqual([r[7].value for r in blocks], [p['开始标签'] for p in rows])
+            blocks = [r for r in sheet.iter_rows(min_row=3) if r[8].value]
+            self.assertEqual([r[8].value for r in blocks], [p['开始标签'] for p in rows])
             self.assertEqual([r[0].value for r in blocks[:2]], ['Zone_EM07_2-Pick\nLine.Phase[1]', 'Zone_EM07_2-Drop'])
             self.assertIn('Line.Phase[1]', blocks[2][0].value)
             self.assertNotIn('Pick', blocks[2][0].value)
             self.assertEqual(blocks[3][0].value, 'Zone_EM07_2-Pick\nLine.Phase[2]')
             self.assertIn(program + '::Drop', blocks[1][0].comment.text)
-            self.assertIn('1 次停留时长为估算值', blocks[2][13].value)
-            self.assertIn('源码迁移未对齐', blocks[2][14].value)
+            self.assertIn('1 次停留时长为估算值', blocks[2][14].value)
+            self.assertIn('源码迁移未对齐', blocks[2][15].value)
             self.assertEqual(blocks[3][0].row - blocks[2][0].row, 3)
-            self.assertEqual([r[5].value for r in sheet if r[3].value == '总时长'], [48])
+            self.assertEqual([r[6].value for r in sheet if r[4].value == '总时长'], [48])
 
     def test_template_and_row_evidence_from_xml_and_real_trace_format(self):
         comments = ('待料', '堵料', '等待夹具到位', '检查是否堵料', '气缸前往等待位', '堵料报警复位', '备料',
@@ -97,25 +97,26 @@ class TimeBreakdownTests(unittest.TestCase):
             ws = book.active
             self.assertEqual(ws.title, '时序拆解')
             self.assertEqual([c.value for c in ws[2]], [
-                '构成要素', '动作时间', '完成时间', '动作描述', '描述来源', '时长（ms）', '目标时长',
+                '构成要素', '动作时间', '完成时间', '动作', '动作描述', '描述来源', '时长（ms）', '目标时长',
                 '开始标签', '结束标签', '动作号', '同步号', '工序号', '等待位标识（1：等待步）', '备注', '证据链'])
-            self.assertEqual((ws['A1'].value, ws['H1'].value, ws.freeze_panes), ('动作分解', 'tag', 'A3'))
-            for merge in ('H1:I1', 'B1:C1'):
+            self.assertEqual((ws['A1'].value, ws['I1'].value, ws.freeze_panes), ('动作分解', 'tag', 'A3'))
+            for merge in ('I1:J1', 'B1:C1'):
                 self.assertIn(merge, ws.merged_cells)
             self.assertTrue(all(ws.column_dimensions[letter].hidden for letter in 'BC'))
-            rows = {r[7].value: r for r in ws.iter_rows(min_row=3) if r[7].value and r[7].value.endswith('=10')}
+            rows = {r[8].value: r for r in ws.iter_rows(min_row=3) if r[8].value and r[8].value.endswith('=10')}
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, expected or None)
-                self.assertEqual(row[4].value, '注释' if expected else None)
-                self.assertEqual(row[5].value, 207.974)
-                self.assertTrue(all(row[col].value is None for col in (1, 2, 6, 9, 10, 11)))
-                chain = row[14].value
+                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else '动作')
+                self.assertEqual(row[4].value, expected or None)
+                self.assertEqual(row[5].value, '注释' if expected else None)
+                self.assertEqual(row[6].value, 207.974)
+                self.assertTrue(all(row[col].value is None for col in (1, 2, 7, 10, 11, 12)))
+                chain = row[15].value
                 for part in ('样本索引 2', '207.974 ms', f'S[{i}]=10 → S[{i}]=20'):
                     self.assertIn(part, chain)
                 self.assertIn('XML行' if expected else '动作描述待核', chain)
-                self.assertEqual(row[12].value, 1 if i in (0, 1, 2, 9, 10) else None)
+                self.assertEqual(row[13].value, 1 if i in (0, 1, 2, 9, 10) else None)
                 for cell in row[3:]:
                     if i in (0, 1, 9, 10):
                         self.assertEqual(cell.fill.fgColor.rgb[-6:], 'FFFF00' if i in (0, 9) else '969696')
@@ -128,10 +129,29 @@ class TimeBreakdownTests(unittest.TestCase):
             restored = workbook(pairs, run=str(run), sheet='trace步序采集表')
             with open(restored['out'], 'rb') as stream:
                 book = load_workbook(stream)
-            cells = next(r for r in book.active.iter_rows(min_row=3) if r[7].value == 'S[0]=10')
-            self.assertEqual((cells[3].value, cells[4].value, cells[12].value), ('待料', '注释', 1))
-            self.assertIn('XML行', cells[14].value)
+            cells = next(r for r in book.active.iter_rows(min_row=3) if r[8].value == 'S[0]=10')
+            self.assertEqual((cells[4].value, cells[5].value, cells[13].value), ('待料', '注释', 1))
+            self.assertIn('XML行', cells[15].value)
             book.close()
+
+    def test_mixed_step_and_conflicting_row_evidence_keep_the_same_class_across_exits(self):
+        starts = ('Line.Phase=8', 'Line.Phase=9', 'Other.Phase=8', 'Phase=8', 'Phase=8')
+        pairs = [{'分支ID': str(i), '开始标签': label, '结束标签': label.split('=')[0] + '=' + str(50+i)}
+                 for i, label in enumerate(starts)]
+        confirmed = {'动作描述': '等待夹具', '描述来源': 'A档注释', '等待判定': '等待', '等待依据': '起始步原注 N1'}
+        descriptions = {key: confirmed for key in ('0', '1', '3')}
+        station = [('cell', [('channel', None, pairs)])]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'trace_step_kinds.json'
+            p.write_text(json.dumps({'line.phase=8': {'classification': 'mixed'},
+                                     'line.phase=9': {'classification': 'transition'},
+                                     'other.phase=8': {'classification': 'wait'}}))
+            kinds = _step_kinds(tmp, station, descriptions)
+            self.assertEqual({label: (kind, review) for label, (kind, _, review) in kinds.items()}, {
+                'line.phase=8': ('动作', False), 'line.phase=9': ('动作', False),
+                'other.phase=8': ('等待', False), 'phase=8': ('动作', True)})
+            p.unlink()
+            self.assertEqual(_step_kinds(tmp, station, descriptions)['line.phase=8'][0], '等待')
 
     def test_only_the_documented_positive_material_gate_gets_a_colour(self):
         ref = 'TX1'
