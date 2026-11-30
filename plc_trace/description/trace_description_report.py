@@ -181,7 +181,29 @@ def annotation_evidence_text(info):
             lines.append('本写点的必要条件含 ' + ' 且 '.join(note['predicates']) + _location(edge, edge.get('source_id', '')))
     for option in note.get('options', ()):
         lines.append(f"出口原注「{option['quote']}」对应写步 {option['to']}" + _location(option, option['write']))
+    lines.extend(semantic_evidence(info))
     return '\n'.join(dict.fromkeys(lines))
+
+
+def semantic_evidence(info):
+    lines = []
+    if candidates := info.get('semantic_candidates'):
+        lines.append('起始步描述对应的候选写点 ' + '、'.join(candidates))
+    p = info.get('branch_semantic')
+    if not p:
+        return lines
+    lines.append('本写点放行条件 ' + p['guard'] + _location(p['source']))
+    for c in p['commands']:
+        state = {'enabled':'使能','bypassed':'使能互斥','conditional':'有条件使能','unknown':'使能归属待核'}[c['relation']]
+        lines.append(f"{c['instruction']} {state}，指令条件 {c['enable']}，实参 {c['target']}" + _location(c['source']))
+    for t in p['timers']:
+        lines.append(f"定时输出 {t['signal']}，预置 {t['preset']}，输入 {t['input']}" + _location(t['source']))
+    for v in p['symbols'].values():
+        if v.get('declaration_line'):
+            lines.append(f"变量 {v['symbol']} 原注「{v['text']}」〔XML行{v['declaration_line']}〕")
+    if p['completion']:
+        lines.append('本步命令的完成反馈 ' + p['completion'])
+    return lines
 
 
 def action_text(text, start):

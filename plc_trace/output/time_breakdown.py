@@ -162,9 +162,11 @@ def _evidence(pair, desc, info, audits):
         audit += '，首个跳变' + (f'采集 {capture}，' if capture else '') + f'样本索引 {pair["样例跳变索引"]}'
     relation = RELATION_TEXT.get(pair.get('源码关系'), '源码关系待核')
     if pair.get('状态') == 'trace_observation':
-        details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源')
+        details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '分支核对')
                    if pair.get(field)]
         parts = list(filter(None, [obs, audit, *details]))
+        if pair.get('分支核对'):
+            parts.append('逐次首写点依据见 trace_branch_events.csv，可按采集ID、变量与样本索引核对')
         parts.append('动作描述对应开始标签 ' + start)
     else:
         loc = '，'.join(s for s in (pair.get('证据POU'), pair.get('证据节点')) if s)
@@ -299,6 +301,8 @@ def _remark(pair, desc, info, owner, role):
     observation = pair.get('状态') == 'trace_observation'
     if observation:
         notes.append(pair['分支判定'] + '。')
+        if decision := pair.get('分支核对'):
+            notes.append(decision + '。')
         if path := pair.get('源码步序路径'):
             notes.append(f'源码路径 {path}。')
     if supplement := desc.get('注释补充'):
@@ -413,7 +417,7 @@ def _observation_sheets(book, run, rows):
     fields = ('构成要素', '开始标签', '结束标签', '发生次数', '有效计时次数', '中位数时长ms',
               '分支判定', '样例采集ID', '样例跳变索引', '分支ID')
     for title, selected, headers in (
-            ('实测跳变', rows, (*fields, '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支')),
+            ('实测跳变', rows, (*fields, '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', '源码唯一次数', '采样支持次数', '首写点待辨次数', '分支核对')),
             ('分支待核', (r for r in rows if r['分支判定'] != '分支已观测' or r['待核出口']),
              (*fields[:7], '跳变来源','源码步序路径','所属程序段','候选写点及位置', '待核出口', '工况核对信号','其他写入来源'))):
         ws = book.create_sheet(title)
@@ -427,7 +431,7 @@ def _observation_sheets(book, run, rows):
                 if name == '候选写点及位置':
                     items = (candidates[ident] for ident in row['候选写点'].split('、') if ident)
                     value = '\n'.join(filter(None, [*(f"{e['from']} → {e['to']}　{e['location']}" for e in items), row.get('待核写入')]))
-                elif name in ('发生次数', '有效计时次数', '中位数时长ms', '样例跳变索引') and value:
+                elif name in ('发生次数', '有效计时次数', '中位数时长ms', '样例跳变索引', '源码唯一次数', '采样支持次数', '首写点待辨次数') and value:
                     value = float(value)
                 cell = _cell(ws, i, col, value if value != '' else None)
                 if name in ('候选写点及位置','其他写入来源','源码步序路径','所属程序段'):
@@ -439,7 +443,7 @@ def _observation_sheets(book, run, rows):
 def _origin(desc):
     text, status, source = (desc.get(k, '') for k in ('动作描述', '描述状态', '描述来源'))
     if text and (status == '源码注释' or (not status and source.startswith('A档') and '注释' in source)):
-        return '注释+逻辑' if source == 'A档(注释与分支条件)' else '注释'
+        return {'A档(注释与分支条件)': '注释+逻辑', 'A档(注释与分支采样)': '注释+采样'}.get(source, '注释')
     if text and source.startswith('B档') and status in ('', 'LLM推断待核验'):
         return 'LLM'
     return ''
@@ -476,7 +480,7 @@ def _row_duty(pair, desc, info, source):
         if info.get('description_refs') and info.get('description'):
             documented = heading_duty(info['description'], start)
         if documented is None and _wait_role(desc):
-            level = '源码注释' if _origin(desc) in ('注释', '注释+逻辑') else '暂定'
+            level = '源码注释' if _origin(desc) in ('注释', '注释+逻辑', '注释+采样') else '暂定'
             documented = Duty('等待', desc['等待依据'], level)
         # A starting-step annotation on a skipped observation cannot override
         # a known first hop with an unresolved, distinct action/wait boundary.
@@ -587,7 +591,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                     b_rows += int(origin == 'LLM')
                     main_sources[origin or '待核'] += 1
                     review_rows += int(bool(values.get('pending')) or
-                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin not in ('注释', '注释+逻辑'))))
+                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin not in ('注释', '注释+逻辑', '注释+采样'))))
                     if role:
                         waits[role] += 1
                     if ms is None:

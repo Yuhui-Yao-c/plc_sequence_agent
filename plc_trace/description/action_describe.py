@@ -18,8 +18,9 @@ from plc_trace.output.gen_workstation_xlsx import load_action_map, var_of, load_
 from plc_trace.trace.trace_source_evidence import RELATION_TEXT
 from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key
 from plc_trace.description.dispatch_annotations import annotated_description
+from plc_trace.description.branch_readings import branch_reading
 from plc_trace.description.trace_description_report import (
-    action_evidence_text, action_text, annotation_evidence_text, annotation_supplement, waiting_role,
+    action_evidence_text, action_text, annotation_evidence_text, annotation_supplement, semantic_evidence, waiting_role,
 )
 from plc_trace.description.trace_description_context import (
     LEGACY_CLAUSE_SCHEMA, SCHEMA as TRACE_CONTEXT_SCHEMA, validate_context_result,
@@ -478,6 +479,7 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
             'task': (
                 '为起始步写中文动作分句actions。每个分句说明具体机构或处理对象及动作，保留有证据的目标位和多个动作对象。'
                 '逐项核验context.required_actions，为每个锚点提交{action_ref: ID}。锚点包含对象、指令、目标及原始证据引用。'
+                '如有branch_semantic，结合本写点的指令使能、互斥旁路与放行条件组织表述。'
                 '其他动作提交{subject, action, source_ref, subject_symbol, evidence_refs}。'
                 'source_ref指向本步指令效果、控制条件或注释。证据有subjects时，从同一项选择完整symbol作为subject_symbol。'
                 '引用step_condition时填写condition_use为wait或check，action填写具体条件，程序会加上等待或判断。'
@@ -611,6 +613,13 @@ def _validate_trace(run, a, evidence, allowed, stats):
                       else RELATION_TEXT.get(relation, '缺少Trace源码证据，需重跑'))
             counts['unresolved_rows'] += 1
         wait, wait_ref = waiting_role(info, row['开始标签'], candidate, results.get(key))
+        if candidate and (profile := info.get('branch_semantic')):
+            note = branch_reading(profile, desc, inferred=True)
+            cited_subjects = {clause['subject_symbol'].casefold() for clause in (results[key].get('actions') or ())
+                              if isinstance(clause, dict) and clause.get('subject_symbol')}
+            already_described = profile['symbols'] and all(symbol.casefold() in cited_subjects for symbol in profile['symbols'])
+            if note and not (note['kind'] == 'guard' and already_described):
+                desc = note['text']
         if status == '源码注释' and '描述ID' in row:
             desc = action_text(desc, row['开始标签'])
         record = {k: row[k] for k in ('行号', '开始标签', '结束标签', '动作变量', '分支ID', '描述ID') if k in row}
@@ -620,7 +629,7 @@ def _validate_trace(run, a, evidence, allowed, stats):
             '推断依据': candidate.get('reasoning', '') if status == 'LLM推断待核验' else '',
             '证据等级': candidate.get('evidence_level', '') if status == 'LLM推断待核验' else '源码注释' if desc else '',
             '注释补充': annotation_supplement(info) if status == '源码注释' else '',
-            '证据': action_evidence_text(info, candidate) if candidate else annotation_evidence_text(info),
+            '证据': '\n'.join(filter(None, [action_evidence_text(info, candidate), *semantic_evidence(info)])) if candidate else annotation_evidence_text(info),
             '等待判定': wait, '等待依据': wait_ref, '待核原因': reason,
         })
         if reason:

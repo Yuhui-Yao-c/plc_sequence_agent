@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
+from plc_trace.analysis.branch_semantics import compare_exits
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
@@ -242,12 +243,15 @@ class WaitIndex:
                 result[next(iter(channels))].add(name)
         return result
 
-    def delivery_kinds(self, phase_plans=None, coverage=None):
+    def delivery_kinds(self, phase_plans=None, coverage=None, branch_semantics=None):
         """Compact source verdicts by complete starting label for a Trace workbook."""
         aliases = self.trace_aliases()
         result = {}
         for channel, step in self.targets(None):
-            report = self.analyze(channel, step).report
+            analysis = self.analyze(channel, step)
+            report = analysis.report
+            if branch_semantics is not None and len(analysis.exits) > 1:
+                branch_semantics.update(compare_exits(self, (channel, step), analysis))
             if phase_plans is not None:
                 phase_plans.update((e['id'], e['phase_plan']) for e in report['exits'] if e.get('phase_plan'))
             if coverage is not None:

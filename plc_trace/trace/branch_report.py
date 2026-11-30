@@ -4,6 +4,10 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from plc_trace.analysis.atomic_boundaries import stable_id
+from plc_trace.analysis.branch_semantics import audit_writes
+from plc_trace.description.branch_readings import branch_reading, common_reading
+from plc_trace.trace.branch_visits import BranchVisits, route_difference
 from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.capture.write_index import write_index
@@ -12,7 +16,7 @@ from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import _conditions, _numeric_conditions, step_comment_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.action_branches import BranchIndex, Write
-from plc_trace.trace.phase_replay import association, build_phase_report
+from plc_trace.trace.phase_replay import build_phase_report
 
 BRANCH_FILE = 'trace_action_branches.csv'
 EVIDENCE_FILE = 'trace_branch_evidence.json'
@@ -36,6 +40,10 @@ def step_id(label):
     return 'STEP:' + label.casefold()
 
 
+def observation_id(start, end):
+    return stable_id('OBS', [start.casefold(), end.casefold()])
+
+
 def row_key(row):
     return row.get('描述ID') or row.get('分支ID') or f"{row['开始标签']}|||{row['结束标签']}"
 
@@ -43,11 +51,15 @@ def row_key(row):
 def observation_display_rows(observations):
     """Keep each measured pair once. An assigned branch already carries that measurement."""
     fields = ('构成要素', '控制器', '证据POU', '开始标签', '结束标签', '分支判定', '跳变来源',
-              '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', *TIME_FIELDS)
+              '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', '分支核对', *TIME_FIELDS)
     for row in observations:
         if not row['分支ID']:
             branch = row.get('出口注释分支')
             key = branch if branch and branch == row.get('首个源码分支') else step_id(row['开始标签'])
+            if row.get('采样描述分支') and not row.get('首个源码分支'):
+                key = row['采样描述分支']
+            if row.get('观测描述ID') == observation_id(row['开始标签'], row['结束标签']):
+                key = row['观测描述ID']
             yield {**{field: row.get(field, '') for field in fields}, '描述ID': key,
                    '状态': 'trace_observation', '本次状态': '实测跳变'}
 
@@ -78,7 +90,7 @@ def delivery_evidence(run):
         return read_trace_evidence(run)
     data = json.loads(path.read_text(encoding='utf-8'))
     if 'start_steps' in data:
-        return {**data['branches'], **data['start_steps']}
+        return {**data['branches'], **data['start_steps'], **data.get('observation_descriptions', {})}
     # Re-render a saved branch run. Its exact-start notes can still support an A description.
     # Require agreement across the old branch writes too, even when only one row was measured.
     by_start = defaultdict(dict)
@@ -121,7 +133,7 @@ def location(site):
     return f"{site['scope']} · {pos}"
 
 
-def describe(index, edge, status):
+def describe(index, edge, status, profile=None):
     site = edge.site
     state = (edge.channel, edge.start)
     source_id = site.get('source_id', edge.id)
@@ -148,9 +160,18 @@ def describe(index, edge, status):
         commands = [c for c in index.commands.get(state, ()) if c['scope'] == site['scope']
                     and c['network'] == site.get('network') and c.get('guard_complete')
                 and not site.get('binding')]
+    if profile:
+        excluded = [c for c in profile['commands'] if c['relation'] != 'enabled']
+        def same_call(command, fact):
+            site = fact['source']
+            return (str(command.get('source_line')) == str(site['source_line']) and command.get('scope') == site['scope']
+                    and command.get('command','').casefold() == fact['instruction'].casefold()
+                    and (site.get('offset') is None or command.get('offset') == site['offset'])
+                    and (not site.get('node') or command.get('node') == site['node']))
+        commands = [c for c in commands if not any(same_call(c, fact) for fact in excluded)]
     context = {} if description else index.context.packet(
         state, (edge.channel, edge.end), 'direct', [direct], [], commands, notes, issues,
-        branch={'id': edge.id, 'status': status})
+        branch={'id': edge.id, 'status': status}, semantic=profile)
     return {'relation': 'direct', 'direct': [direct], 'candidate_path': [], 'start_commands': commands,
             'linked_commands': commands, 'start_notes': notes, 'start_state_writes': [direct],
             'description': description, 'description_source': 'A档(源码控制注释)' if description else '',
@@ -227,6 +248,26 @@ def origin_columns(origin):
             '其他写入来源':'\n'.join(alternatives)}
 
 
+def observation_reading(selected, supported, fact, base, label):
+    """Keep the comment and references of the actual evidence used for the observed pair."""
+    facts = [fact(ident) for ident in selected]
+    if len(selected) == 1:
+        basis = facts[0]
+        if not basis.get('description'):
+            return None
+        reading = annotated_description(basis)
+    else:
+        basis = base
+        if not basis.get('description') or basis.get('source_issues'):
+            return None
+        reading = common_reading(facts, basis['description'], label)
+    if not reading or (not supported and reading == annotated_description(base)):
+        return None
+    return {**basis, 'dispatch_annotation': dict(mode='observation', text=reading),
+            'semantic_candidates': list(selected),
+            'description_source': 'A档(注释与分支采样)' if supported else 'A档(注释与分支条件)'}
+
+
 def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None):
     from plc_trace.trace.trace_to_pairs import PAIR_FIELDS
     run = Path(run)
@@ -255,6 +296,15 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     index = BranchIndex(writes, unresolved, entries)
     admitted, outcomes = index.project(observations)
     branch_notes, start_notes = dispatch_annotations(index)
+    named_writes = defaultdict(list)
+    for ident, note in branch_notes.items():
+        edge = index.writes[ident]
+        named_writes[edge.body, edge.start, annotated_description({'dispatch_annotation': note})].append(ident)
+    repeated_notes = {ident for group in named_writes.values() if len(group) > 1 for ident in group}
+    profiles = cached.get('branch_semantics', {})
+    visits = BranchVisits(outcomes, profiles, cached.get('phase_aliases', {}), unresolved)
+    if trace_path and visits.gates:
+        visits.run(trace_path, sample_interval_ms)
     links = {}
     event_counts = Counter()
     def event_rows():
@@ -262,11 +312,26 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             key = (row['变量'].casefold(), row['from值'], row['to值'])
             outcome = outcomes[key]
             event_counts[key] += 1
-            yield {**row, '采集ID': row.get('采集ID') or '1', '分支判定': outcome['state'],
+            yield {**row, **visits.event(key, row), '采集ID': row.get('采集ID') or '1', '分支判定': outcome['state'],
                    '分支ID': outcome.get('branch', '')}
     dump_rows(run / EVENTS_FILE, ['变量', 'from值', 'to值', '采集ID', '样本索引', '时间戳ms',
-                                  '计时状态', '有效停留ms', '分支判定', '分支ID'], event_rows())
+                                  '计时状态', '有效停留ms', '分支判定', '分支ID', '首写点依据', '首写点', '判别信号'], event_rows())
     rows, evidence, states = [], {}, Counter()
+    def source_info(edge, status):
+        ident = edge.id
+        profile = profiles.get(ident)
+        info = describe(source_index, edge, status, profile)
+        if profile:
+            info['branch_semantic'] = profile
+        if info['description'] and 'conflicting_comments' not in info['source_issues']:
+            note = branch_notes.get(ident)
+            note = branch_reading(profile, info['description'], note, repeated_note=ident in repeated_notes) or note
+            if note:
+                info['dispatch_annotation'] = note
+                if note['mode'] in ('condition', 'branch'):
+                    info['description_source'] = 'A档(注释与分支条件)'
+        return info
+
     for ident, anchors in sorted(admitted.items()):
         edge = index.writes[ident]
         key = (edge.channel, edge.start, edge.end)
@@ -284,11 +349,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         else:
             status = '本次未观测'
         states[status] += 1
-        info = describe(source_index, edge, status)
-        if ident in branch_notes and info['description'] and 'conflicting_comments' not in info['source_issues']:
-            info['dispatch_annotation'] = branch_notes[ident]
-            if branch_notes[ident]['mode'] == 'condition':
-                info['description_source'] = 'A档(注释与分支条件)'
+        info = source_info(edge, status)
         basis = []
         for anchor, reason in sorted(anchors.items()):
             sample = observations[anchor]
@@ -315,7 +376,16 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     dump_rows(run / BRANCH_FILE, [*PAIR_FIELDS, *BRANCH_FIELDS], rows)
     comparison = []
     origins = []
-    start_steps = {}
+    start_steps, observation_readings = {}, {}
+    other_facts = {}
+
+    def fact(ident):
+        if ident in evidence:
+            return evidence[ident]
+        if ident not in other_facts:
+            other_facts[ident] = source_info(index.writes[ident], '源码出口')
+        return other_facts[ident]
+
     for key, row in observations.items():
         outcome = outcomes[key]
         label = row['开始标签']
@@ -324,6 +394,14 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             info = describe_start(source_index, index, key[:2], label, evidence)
             if key[:2] in start_notes and info.get('description') and not info.get('source_issues'):
                 info['dispatch_annotation'] = start_notes[key[:2]]
+            if info.get('description') and not info.get('source_issues') and key[:2] not in unresolved and (key[0], None) not in unresolved:
+                group = [fact(e.id) for e in index.outgoing.get(key[:2], ())]
+                if any(f.get('dispatch_annotation', {}).get('mode') == 'branch' for f in group):
+                    common = common_reading(group, info['description'], label)
+                    if common:
+                        info['dispatch_annotation'] = dict(mode='observation', text=common)
+                        info['description_source'] = 'A档(注释与分支条件)'
+                        info['semantic_candidates'] = [e.id for e in index.outgoing[key[:2]]]
             start_steps[ident] = info
         if event_counts[key] != row['发生次数']:
             raise ValueError(f'原始跳变与状态对计数不一致 {key}')
@@ -339,20 +417,44 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         signals = sorted({v for mode in modes if mode and len(modes) > 1
                           for v in _conditions(source_condition(mode), key[0])})
         origins.append(dict(channel=names[key[0]],start=key[1],end=key[2],**outcome['origin']))
-        first_hop = association(outcome)[0] or ''
+        first = visits.first[key]
+        first_hop = first[0] if len(first) == 1 else ''
         first_info = evidence.get(first_hop, {})
         mode = first_info.get('dispatch_annotation', {}).get('mode')
-        use_exit_note = mode == 'exit' or (mode == 'condition' and not first_info['site'].get('write_conflict'))
+        use_exit_note = mode == 'exit' or (mode in ('branch', 'condition') and not first_info['site'].get('write_conflict'))
+        counts = visits.counts[key]
+        if counts.total() != event_counts[key]:
+            raise ValueError(f'分支访问计数不守恒 {key}')
+        supported = visits.support[key]
+        audit = [f'{ident} 有 {count} 次退出窗口采样支持' for ident, count in sorted(supported.items())]
+        if len(first) > 1 and counts['分支待辨']:
+            audit.append(f"{counts['分支待辨']} 次首个写点待辨")
+        if first and (difference := route_difference(outcome['origin'])):
+            audit.append(difference)
+        reading_id, sampled_branch = '', ''
+        if len(first) > 1:
+            base = start_steps.get(step_id(label), {})
+            selected = tuple(supported) if supported and not counts['分支待辨'] else first
+            reading = observation_reading(selected, supported, fact, base, label)
+            if reading:
+                reading_id = observation_id(label, row['结束标签'])
+                observation_readings[reading_id] = reading
+            elif len(selected) == 1 and selected[0] in evidence and evidence[selected[0]].get('description_context'):
+                sampled_branch = selected[0]
         comparison.append({**row, **origin_columns(outcome['origin']), '待核写入': detail,
                            '待核出口': '、'.join(f"{e.start} → {e.end} {location(e.site)}" for e in pending),
                            '工况核对信号': '、'.join(signals), '分支判定': outcome['state'], '分支ID': outcome.get('branch', ''),
-                           '首个源码分支': first_hop,
+                           '首个源码分支': first_hop, '观测描述ID': reading_id, '采样描述分支': sampled_branch, '分支核对': '。'.join(audit),
+                           '源码唯一次数': counts['源码唯一路径首写点'], '采样支持次数': supported.total(), '首写点待辨次数': counts['分支待辨'],
                            '出口注释分支': first_hop if use_exit_note else '',
                            '候选写点': '、'.join(outcome['candidates'])})
-    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支', '出口注释分支',
+    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支', '出口注释分支', '观测描述ID', '采样描述分支', '分支核对', '源码唯一次数', '采样支持次数', '首写点待辨次数',
               '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
+    branch_audit = audit_writes(cached['writes'], profiles, evidence)
+    (run / 'trace_branch_semantics.json').write_text(json.dumps(
+        dict(schema=1, writes=branch_audit), ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
-    (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 3, 'branches': evidence, 'start_steps': start_steps,
+    (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 4, 'branches': evidence, 'start_steps': start_steps, 'observation_descriptions': observation_readings,
                                                 'candidates': links, 'observations': origins},
                                                ensure_ascii=False, indent=1), encoding='utf-8')
     phases = build_phase_report(run, cached.get('phase_plans', {}), admitted, outcomes,
@@ -372,6 +474,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             dump_rows(run / UNPAIRED_FILE, UNPAIRED_FIELDS, gaps)
             phases['coverage']['other_write_sites'] = dict(Counter(r['写点核对'] for r in gaps))
     return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
+            'visit_attribution': dict(sum((Counter(v) for v in visits.counts.values()), Counter())),
             'origins':dict(Counter(o['kind'] for o in origins)),
             'observations_by_state': dict(Counter(v['state'] for v in outcomes.values())),
             'review_pairs': sum(v['state'] != '分支已观测' or bool(v['pending_exits']) for v in outcomes.values())}

@@ -181,7 +181,7 @@ class DescriptionContext:
                   'naming_examples': entries, 'annotated_commands': annotated}
         (self.run / MEMORY_FILE).write_text(json.dumps(memory, ensure_ascii=False, indent=1), encoding='utf-8')
 
-    def packet(self, start, end, relation, direct, path, commands, notes, issues=(), *, writes=(), blockers=(), branch=None, alternatives=()):
+    def packet(self, start, end, relation, direct, path, commands, notes, issues=(), *, writes=(), blockers=(), branch=None, alternatives=(), semantic=None):
         variable, number = start
         step_only = end is None
         scoped = self.control or branch or step_only
@@ -370,6 +370,8 @@ class DescriptionContext:
             packet['source_issues'] = list(issues)
         if self.run_id:
             packet['run_id'] = self.run_id
+        if semantic:
+            packet['branch_semantic'] = semantic
         packet['basis'] = stable_id('TB4', [start, end, packet])
         return packet
 

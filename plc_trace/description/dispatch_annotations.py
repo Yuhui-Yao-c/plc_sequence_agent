@@ -191,6 +191,8 @@ def annotated_description(info):
     note = info.get('dispatch_annotation')
     if not note:
         return info.get('description', '')
+    if note['mode'] in ('branch', 'observation'):
+        return note['text']
     if note['mode'] == 'heading':
         return note['heading']
     if note['mode'] == 'condition':
