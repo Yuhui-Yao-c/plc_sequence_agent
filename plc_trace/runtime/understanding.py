@@ -37,7 +37,8 @@ def csv_summary(path, steps):
     with path.open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.writer(stream)
         writer.writerow(['步序变量', '步号', '源码判定', '步注释', '出口与判定', '握手许可条件',
-                         '对端步序', '观测停留段', '观测退出次数', '完整停留次数', '停留中位数(ms)', '采样见门控放行次数', '实测条件等待次数'])
+                         '对端步序', '观测停留段', '观测退出次数', '完整停留次数', '停留中位数(ms)', '采样见门控放行次数', '实测条件等待次数',
+                         '起始步归属', '归属来源', '归属依据', '待核事项'])
         for step in steps:
             r = step.report
             trace = r.get('trace', {})
@@ -47,7 +48,7 @@ def csv_summary(path, steps):
                              ' / '.join(handshake), ' / '.join(r['peer_controllers']), trace.get('segments'),
                              trace.get('observed_exits'), trace.get('complete_dwells'),
                              (trace.get('dwell_ms') or {}).get('median'), trace.get('sampled_release_events'),
-                             trace.get('observed_condition_waits')])
+                             trace.get('observed_condition_waits'), *(r['duty'][k] for k in ('kind', 'level', 'basis', 'review'))])
 
 
 def run(args):

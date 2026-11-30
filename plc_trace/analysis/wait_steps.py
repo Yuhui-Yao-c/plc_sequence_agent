@@ -1,12 +1,14 @@
 """Branch-resolved wait intent, entry checks and communicating signal writers."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import re
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
+from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
 from plc_trace.analysis.phase_releases import ReleaseIndex
+from plc_trace.analysis.step_duty import exit_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
@@ -254,9 +256,9 @@ class WaitIndex:
             signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
                                     if c['handshake_peers'] or c['peer_step_controller'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.
-            record = dict(classification=report['classification'], signals=list(signals),
+            record = dict(classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
-                          exit_kinds={e['id']: dict(classification=e['classification'], reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
+                          exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=[c['condition'] for c in e['conditions']
                                                             if c['handshake_peers'] or c['peer_step_controller']])
                                       for e in report['exits']})
@@ -404,6 +406,10 @@ class WaitIndex:
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('wait_comment',note_wait),('position_name',bool(POSITION.search(note))),
                                     ('actuator_command',has_action)] if ok])
+            if has_action:
+                report['command_required_on_exit'] = gate_known(edge) and any(
+                    site.get('guard_complete') and implies_at(gate, control, name, step)
+                    for site, control, data in matched if data['role'] == 'actuator_command')
             plan = source_plan(self, edge, gate, report, matched)
             if plan is not None:
                 report['phase_plan'] = plan
@@ -412,6 +418,7 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
+            report['duty'] = asdict(exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1))
             exits.append(Exit(edge, gate, report))
         classes = {e.report['classification'] for e in exits}
         # A scoped wait heading plus a gated outlet establishes the step's design even if
@@ -429,11 +436,13 @@ class WaitIndex:
             intent = 'transition'
         else:
             intent = 'review'
-        return Step(name, step, exits, dict(channel=name, step=step, classification=intent,
+        unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]
+        reports = [e.report for e in exits]
+        duty = start_duty(reports, f'{name}={step}', bool(unresolved))
+        return Step(name, step, exits, dict(channel=name, step=step, classification=intent, duty=asdict(duty),
             documented_wait_exits=documented_exits, design_evidence=[
                 reason for reason, present in (('classified_wait_exit', bool(classes & {'wait','mixed'})),
                 ('scoped_wait_comment_and_guard', annotated_wait), ('actuator_command', bool(classes & {'action','mixed'})))
-                if present], comments=sorted(notes), entries=entries, exits=[e.report for e in exits],
+                if present], comments=sorted(notes), entries=entries, exits=reports,
             effects=[e for _,_,e in effects], signal_writers=signals, peer_controllers=sorted(peers),
-            unresolved_exits=[*self.index.unresolved.get((channel, step), ()),
-                              *self.index.unresolved.get((channel, None), ())]))
+            unresolved_exits=unresolved))

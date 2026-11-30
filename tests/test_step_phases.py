@@ -275,7 +275,8 @@ class PhaseTests(unittest.TestCase):
                 self.assertEqual(raw['Phase=8','Phase=9'],(1,1,72))
                 self.assertEqual(raw['Phase=8','Phase=12'],(1,1,72))
                 unknown, = [r for r in data if r[8].value == 'Phase=8' and r[9].value == 'Phase=77']
-                self.assertIsNone(unknown[3].value)
+                self.assertEqual(unknown[3].value, '动作')
+                self.assertIn('动作分类', unknown[15].value)
                 return len(data)
             finally:
                 book.close()
@@ -303,12 +304,12 @@ class PhaseTests(unittest.TestCase):
         workbook(str(out/'trace_action_branches.csv'), out=str(output), run=str(out), sheet='trace步序采集表')
         self.assertEqual(inspect(output), size)
 
-        # A review-only phase still owns a source branch; linking a blank Excel cell
-        # would cause openpyxl to write the hyperlink address as its classification.
+        # Re-render a legacy mixed exit whose saved plan cannot establish a split.
         kinds = out/'trace_step_kinds.json'
         contents = json.loads(kinds.read_text())
         record = contents['phase=8']
         key, = saved['branches']
+        record['exit_kinds'][key].pop('duty')
         record['exit_kinds'][key]['classification'] = 'mixed'
         kinds.write_text(json.dumps(contents))
         saved['branches'][key].update(phases=[], review=['本步反馈归属待核'])
@@ -318,8 +319,9 @@ class PhaseTests(unittest.TestCase):
         try:
             source_rows = [r for r in book.active.values if r[8:10] == ('Phase=8','Phase=9')]
             self.assertTrue(source_rows)
-            self.assertTrue(all(r[3] is None and '反馈归属待核' in r[14] for r in source_rows))
-            self.assertTrue(all(r[3] in ('动作', '等待', None) for r in list(book.active.values)[2:]))
+            self.assertTrue(all(r[3] == '动作' and '反馈归属待核' in r[14] for r in source_rows),
+                            [(r[3], r[14]) for r in source_rows])
+            self.assertTrue(all(r[3] in ('动作', '等待') for r in list(book.active.values)[2:] if r[8] and r[9]))
         finally:
             book.close()
         plan_path.unlink()

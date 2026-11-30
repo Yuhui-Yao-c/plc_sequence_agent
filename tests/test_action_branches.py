@@ -252,9 +252,12 @@ class ActionBranchTests(unittest.TestCase):
             self.assertIn('Permit', r['证据链'])
         entries = [r for r in data if r['开始标签'] == 'phase=1' and r['结束标签'] == 'phase=8']
         self.assertTrue(entries)
-        self.assertTrue(all(r['动作'] is None and '分类待核' in r['备注'] for r in entries))
+        self.assertTrue(all(r['动作'] == '动作' and '暂定归属' in r['备注'] for r in entries))
         self.assertTrue(all(row[3] is None for row in rows[2:] if not row[8]))
-        self.assertEqual(sum(run['workstation_xlsx']['action_kind_rows'].values()), len(data))
+        stats = run['workstation_xlsx']
+        self.assertEqual(set(stats['action_kind_rows']), {'动作', '等待'})
+        self.assertEqual(sum(stats['action_kind_rows'].values()), len(data))
+        self.assertEqual(stats['action_kind_review_rows'], sum('暂定归属' in (r['备注'] or '') for r in data))
 
         snapshot = out/'trace_step_kinds.json'
         snapshot.write_text('{}')

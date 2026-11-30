@@ -223,7 +223,8 @@ class TraceDescriptionTests(unittest.TestCase):
         self.assertIn('这条注释指「极片厚度测量」流程。', sheet_rows['Step[2]=20'][14])
         self.assertIn(first, sheet_rows['Step[1]=0'][15])
         self.assertIn(second, sheet_rows['Step[2]=20'][15])
-        self.assertEqual(sheet_rows['Step[3]=20'][14], '分类待核。缺少可确认职责的源码证据')
+        self.assertEqual(sheet_rows['Step[3]=20'][3], '动作')
+        self.assertIn('源码注释归属', sheet_rows['Step[3]=20'][15])
 
     def test_source_station_name_is_used_for_csv_and_existing_workbook_export(self):
         from openpyxl import load_workbook

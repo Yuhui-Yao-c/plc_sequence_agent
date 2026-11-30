@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from plc_trace.description.action_describe import cmd_a, cmd_validate
 from plc_trace.description.trace_description_report import waiting_role
 from plc_trace.output.gen_workstation_xlsx import generate as workbook
-from plc_trace.output.time_breakdown import _row_owners, _step_kinds
+from plc_trace.output.time_breakdown import _row_duty, _row_owners
 from plc_trace.trace.trace_to_pairs import generate, load_trace_timing
 
 
@@ -107,7 +107,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else None)
+                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else '动作')
                 self.assertEqual(row[4].value, expected or None)
                 self.assertEqual(row[5].value, '注释' if expected else None)
                 self.assertEqual(row[6].value, 207.974)
@@ -134,24 +134,29 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertIn('XML行', cells[15].value)
             book.close()
 
-    def test_mixed_start_needs_branch_evidence_and_legacy_wait_consensus(self):
-        starts = ('Line.Phase=8', 'Line.Phase=9', 'Other.Phase=8', 'Phase=8', 'Phase=8')
-        pairs = [{'分支ID': str(i), '开始标签': label, '结束标签': label.split('=')[0] + '=' + str(50+i)}
-                 for i, label in enumerate(starts)]
-        confirmed = {'动作描述': '等待夹具', '描述来源': 'A档注释', '等待判定': '等待', '等待依据': '起始步原注 N1'}
-        descriptions = {key: confirmed for key in ('0', '1', '3')}
-        station = [('cell', [('channel', None, pairs)])]
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / 'trace_step_kinds.json'
-            p.write_text(json.dumps({'line.phase=8': {'classification': 'mixed'},
-                                     'line.phase=9': {'classification': 'transition'},
-                                     'other.phase=8': {'classification': 'wait'}}))
-            kinds = _step_kinds(tmp, station, descriptions)
-            self.assertEqual({label: (kind, review) for label, (kind, _, review) in kinds.items()}, {
-                'line.phase=8': ('', True), 'line.phase=9': ('动作', False),
-                'other.phase=8': ('等待', False), 'phase=8': ('', True)})
-            p.unlink()
-            self.assertEqual(_step_kinds(tmp, station, descriptions)['line.phase=8'][0], '等待')
+    def test_legacy_and_observation_duties_use_only_the_selected_scope(self):
+        row = {'开始标签': 'Line.Phase=8', '结束标签': 'Line.Phase=70'}
+        source = {'line.phase=8': {'classification': 'mixed', 'exit_kinds': {
+            'normal': {'classification': 'review', 'reasons': ['competing_write']},
+            'bypass': {'classification': 'transition'}}},
+            'other.phase=8': {'classification': 'wait'}}
+        wait = {'动作描述': '等待夹具', '描述来源': 'A档注释', '等待判定': '等待', '等待依据': '起始步原注 N1'}
+        get = lambda pair, desc, info: _row_duty({**row, **pair}, desc, info, source)
+        self.assertEqual(get({'分支ID': 'normal'}, wait, {}).kind, '等待')
+        self.assertIn('竞争写入', get({'分支ID': 'normal'}, wait, {}).review)
+        self.assertEqual(get({'分支ID': 'bypass'}, wait, {}).kind, '动作')
+        self.assertEqual(get({'首个源码分支': 'bypass'}, wait, {}).kind, '动作')
+        self.assertEqual(get({}, {}, {}).level, '暂定')
+        self.assertEqual(get({'开始标签': 'Other.Phase=8'}, {}, {}).kind, '等待')
+        self.assertEqual(get({}, wait, {'relation': 'ambiguous_scope'}).level, '暂定')
+        self.assertEqual(get({'分支ID': 'normal'}, {'动作描述': '等待夹具', '描述来源': 'B档'}, {}).kind, '动作')
+        supported = dict(wait, 描述来源='B档(上下文推断)', 等待依据='已校验的本步等待条件 TX1')
+        inferred = get({'分支ID': 'normal'}, supported, {})
+        self.assertEqual((inferred.kind, inferred.level), ('等待', '暂定'))
+        source['line.phase=8']['exit_kinds']['optional'] = {'duty': {
+            'kind': '动作', 'basis': '本出口有条件执行夹紧', 'level': '暂定', 'review': '旁路待核'}}
+        scoped = get({'分支ID': 'optional'}, wait, {'description': '8-等待夹具', 'description_refs': ['N1']})
+        self.assertEqual((scoped.kind, scoped.review), ('动作', '旁路待核'))
 
     def test_only_the_documented_positive_material_gate_gets_a_colour(self):
         ref = 'TX1'
