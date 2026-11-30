@@ -35,13 +35,13 @@ def owner(scope):
     return scope.split('::', 1)[0].casefold()
 
 
-def _guard(expr, actuals):
+def bind_call_guard(expr, actuals):
     if expr.kind == 'const':
         return expr
     if expr.kind == 'not':
-        return negate(_guard(expr.args[0], actuals))
+        return negate(bind_call_guard(expr.args[0], actuals))
     if expr.kind in ('and', 'or'):
-        return combine(expr.kind, *(_guard(term, actuals) for term in expr.args))
+        return combine(expr.kind, *(bind_call_guard(term, actuals) for term in expr.args))
     bound = bound_expr(expr.text(), actuals)
     if expr.kind == 'signal' and integer(bound) in (0, 1):
         return TRUE if integer(bound) == 1 else FALSE
@@ -98,7 +98,7 @@ class CallEvidence:
             if not re.fullmatch(IDENT, actual):
                 continue
             try:
-                guard = _guard(parse(write['guard']), actuals)
+                guard = bind_call_guard(parse(write['guard']), actuals)
             except BoundarySyntaxError:
                 continue
             if guard == FALSE:

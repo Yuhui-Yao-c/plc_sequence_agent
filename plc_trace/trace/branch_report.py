@@ -4,6 +4,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.capture.write_index import write_index
 from plc_trace.description.trace_description_report import action_text
@@ -339,6 +340,20 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                                                ensure_ascii=False, indent=1), encoding='utf-8')
     phases = build_phase_report(run, cached.get('phase_plans', {}), admitted, outcomes,
                                 cached.get('phase_aliases', {}), trace_path, sample_interval_ms)
+    if 'phase_coverage' in cached:
+        coverage = cached['phase_coverage']
+        if not set(index.writes).issubset(coverage):
+            raise ValueError('拆分核对没有覆盖源码索引中的每个出口')
+        audit = [dict(row, 本次主表='是' if key in admitted else '否') for key,row in coverage.items()]
+        audit.sort(key=lambda r:(r['控制器'].casefold(),r['起步'],r['目标步'],r['XML行'],r['分支ID']))
+        dump_rows(run / COVERAGE_FILE, COVERAGE_FIELDS, audit)
+        phases['coverage'] = {'source_exits': len(audit), 'delivery_exits': len(admitted),
+                              'all': dict(Counter(r['拆分核对'] for r in audit)),
+                              'delivery': dict(Counter(r['拆分核对'] for r in audit if r['本次主表'] == '是'))}
+        if 'unpaired_writes' in cached:
+            gaps = cached['unpaired_writes']
+            dump_rows(run / UNPAIRED_FILE, UNPAIRED_FIELDS, gaps)
+            phases['coverage']['other_write_sites'] = dict(Counter(r['写点核对'] for r in gaps))
     return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
             'origins':dict(Counter(o['kind'] for o in origins)),
             'observations_by_state': dict(Counter(v['state'] for v in outcomes.values())),

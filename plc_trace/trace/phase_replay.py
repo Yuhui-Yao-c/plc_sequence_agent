@@ -81,24 +81,42 @@ class PhaseTiming:
         self.gates = {k: source_condition(plan[k]) for k in ('mode', 'before', 'after', 'remaining')}
         self.feedback = [(source_condition(c['feedback']), source_condition(c['ready_when']) if c['ready_when'] else None)
                          for c in plan['commands']]
-        self.required = set(n for expr in [*self.gates.values(), *(d for d, _ in self.feedback)] for n in operands(expr))
-        self.concurrent = [source_condition(w['guard']) if w['complete'] else None
-                           for c in plan['commands'] for w in c.get('other_writers', ())]
+        self.participation = [source_condition(c.get('when','TRUE')) for c in plan['commands']]
+        self.base_required = {n for expr in [*self.gates.values(), *self.participation] for n in operands(expr)}
+        self.required = self.base_required | {n for d,_ in self.feedback for n in operands(d)}
+        self.other_writers = [[source_condition(w['guard']) if w['complete'] else None
+                               for w in c.get('other_writers', ())] for c in plan['commands']]
+        self.concurrent = [guard for group in self.other_writers for guard in group]
         self.optional = {n for expr in [*(r for _, r in self.feedback), *self.concurrent] if expr for n in operands(expr)}
 
     def measure(self, frame, a, b, relation):
         phases = {p['role']: {'status': 'boundary_not_seen'} for p in self.plan['phases']}
+        # With an unsampled mode a caller needs to know which optional feedback
+        # would be required. Refine this set after participation is resolved.
         missing = sorted(self.required-frame.columns.keys())
         def stop(status):
             for role in phases:
                 phases[role] = {'status': status}
             return phases, missing, None
         signals = VisitSignals(frame, b)
+        active = []
+        for i, predicate in enumerate(self.participation):
+            level = signals.value(predicate,a)
+            if level is None:
+                return stop('missing_signal')
+            if predicate.kind != 'const' and any(
+                    signals.value(predicate,j) is not level or
+                    any(j in frame.signal_cuts.get(n, ()) for n in operands(predicate)) for j in range(a,b)):
+                return stop('participation_changed')
+            if level:
+                active.append(i)
+        feedback = [self.feedback[i] for i in active]
+        missing = sorted((self.base_required | {n for d,_ in feedback for n in operands(d)})-frame.columns.keys())
         if relation != 'direct':
             # A sampled later state cannot date an intermediate write. A unique
             # first hop can support boundaries visible strictly inside the parent.
             if missing or relation != 'source_first_hop' or any(signals.value(expr,b-1) is not True for expr in
-                    [*self.gates.values(), *(d for d,_ in self.feedback)]):
+                    [*self.gates.values(), *(d for d,_ in feedback)]):
                 return stop('missing_signal' if missing else 'unobserved_source_exit')
         mode, status = signals.edge(self.gates['mode'], a)
         if mode != a:
@@ -111,7 +129,7 @@ class PhaseTiming:
                 phases['before'] = zero(frame, a)
             else:
                 phases['before'] = interval(frame, a, enabled)
-        for guard in self.concurrent:
+        for guard in (g for i in active for g in self.other_writers[i]):
             if guard is None:
                 return stop('owner_unverified')
             for i in range(enabled,b):
@@ -122,8 +140,8 @@ class PhaseTiming:
                     return stop('owner_unverified')
         completions = []
         terminal_completion = False
-        for feedback, ready in self.feedback:
-            pos, why = signals.edge(feedback, enabled)
+        for signal, ready in feedback:
+            pos, why = signals.edge(signal, enabled)
             if pos is None and why == 'boundary_not_seen' and relation == 'direct':
                 # The necessary contact was false at the last in-step sample.
                 # The unique write proves an intervening release, not its timestamp.
@@ -133,7 +151,7 @@ class PhaseTiming:
                 if 'after' in phases:
                     phases['after'] = {'status': why}
                 return phases, missing, None
-            if pos == enabled and signals.value(feedback, enabled-1) is not False:
+            if pos == enabled and signals.value(signal, enabled-1) is not False:
                 if ready is None or signals.value(ready, enabled) is not True:
                     phases['action'] = {'status': 'stale_feedback'}
                     if 'after' in phases:

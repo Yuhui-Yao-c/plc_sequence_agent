@@ -1,0 +1,245 @@
+"""Bind release conditions to program timers and explicit field-input readbacks."""
+from collections import defaultdict
+import re
+
+from plc_trace.analysis.boundary_logic import TRUE, compatible, negate
+from plc_trace.analysis.feedback_successor import implies_at
+from plc_trace.analysis.wait_conditions import leaves, required
+from plc_trace.capture.extract_step_variables import _executable_text
+from plc_trace.capture.step_discovery import fixed_path
+from plc_trace.source.source_expressions import call_arguments, source_condition
+from plc_trace.trace.trace_call_evidence import named_arguments
+
+_PATH = r'[^\W\d]\w*(?:(?:\s*\[\s*[^\]\n;]+\s*\])|(?:\s*\.\s*[^\W\d]\w*))*'
+_ASSIGN = re.compile(r'(?<![\w.])(' + _PATH + r')\s*:=', re.I)
+_NOTE = re.compile(r'[ \t]*//([^\r\n]{1,100})(?:\r?\n|$)')
+_EARLY_EXIT = re.compile(r'\b(?:RETURN|EXIT|JMP|GOTO|CONTINUE)\b', re.I)
+_FLOW = re.compile(r'\b(?:IF|CASE|FOR|WHILE|REPEAT|RETURN|JMP|GOTO)\b', re.I)
+_SCALAR = r'(?:BOOL|BYTE|WORD|DWORD|LWORD|U?SINT|U?INT|U?DINT|U?LINT)'
+_COPY = re.compile(r'(?:(?:'+_SCALAR+r'_TO_'+_SCALAR+r')\s*\(\s*('+_PATH+r')\s*\)|('+_PATH+r'))', re.I)
+_INPUT = re.compile(r'^%I(?:[XBWDL])?\d+(?:\.\d+)*$|^ECAT://[^/]+/[^/]*\btransmit\s+PDO\b', re.I)
+_TIME = re.compile(r'(?:T|TIME)#((?:\d+(?:\.\d+)?(?:MS|US|NS|D|H|M|S))+)', re.I)
+
+
+def positive_preset(text):
+    return bool(_TIME.fullmatch(text) and any(c in '123456789' for c in text.split('#')[-1]))
+
+
+class ReleaseIndex:
+    def __init__(self):
+        self.blocks = []
+        self.timer_sites = []
+        self.write_sites = []
+        self.calls = []
+        self.copies = defaultdict(list)
+        self.timers = defaultdict(list)
+        self.watchdogs = defaultdict(list)
+        self.unknown_roots = set()
+        self.changed = set()
+
+    def read(self, model):
+        self.blocks = model.get('native_inline_slices', ())
+        timer_nodes = set()
+        for row in model.get('native_commands', ()):
+            site = dict(scope=row['scope'], source_line=row['source_line'])
+            if instance := row.get('timer_instance'):
+                key = (row['scope'], row['network'], row['node'], row['source_line'])
+                if key not in timer_nodes:
+                    self.timer_sites.append((site, instance, row['timer_input'], named_arguments(row['arguments']).get('pt', '')))
+                    timer_nodes.add(key)
+            if '=' in row['arguments']:
+                self.calls.append((site, row['command'].casefold(), named_arguments(row['arguments'])))
+            if row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
+                self.write_sites.append((site, row['arguments']))
+        for row in model.get('range_writes', ()):
+            self.write_sites.append((row, row['base']))
+        for row in model.get('scalar_sinks', ()):
+            self.write_sites.append((row, row['target']))
+
+    def read_plcopen(self, root, address, timer_names):
+        from plc_trace.analysis.successor_graph import STParser, WireBody, WireError, own_expr, pin, tag, text
+        from plc_trace.source.plcopen_trace_control import ERRORS, _bodies, _program, _scope
+
+        for unit in root.iter('{*}pou', '{*}action', '{*}method'):
+            scope = _scope(unit)
+            program = _program(unit, scope)
+            continuous = unit.get('pouType', '').casefold() == 'program'
+            for body in _bodies(unit):
+                site = dict(scope=scope, program=program, source_line=body.sourceline)
+                if tag(body) == 'ST':
+                    code = ''.join(_executable_text(text(body), keep_positions=True))
+                    self.blocks.append(dict(site, code=code, external_guard='TRUE' if continuous else ''))
+                    calls = [m for m in re.finditer(r'(?<![\w.])('+_PATH+r')\s*\(', code)
+                             if address(m[1], site).casefold() in timer_names]
+                    if not calls:
+                        continue
+                    parser = STParser(code, condition_parser=source_condition, strict=False, retain_source=True)
+                    try:
+                        parser.seq()
+                    except ERRORS:
+                        pass  # Unparsed/conditional calls also count against unique ownership.
+                    for match in calls:
+                        inputs = defaultdict(list)
+                        for arg in call_arguments(code, match.end()):
+                            key, sep, value = arg.partition(':=')
+                            if sep:
+                                inputs[key.strip().casefold()].append(value.strip())
+                        gate = ''
+                        if (continuous and parser.call_guards.get(match.start()) == TRUE
+                                and not _EARLY_EXIT.search(code, 0, match.start())
+                                and len(inputs['in']) == len(inputs['pt']) == 1):
+                            gate = inputs['in'][0]
+                        located = dict(site, st_line=1+code.count('\n', 0, match.start()), offset=match.start())
+                        self.timer_sites.append((located, match[1], gate, next(iter(inputs['pt']), '')))
+                    continue
+                wire = WireBody(body)
+                for node in body:
+                    if tag(node) in ('coil', 'outVariable', 'inOutVariable'):
+                        self.write_sites.append((site, own_expr(node)))
+                    if tag(node) != 'block' or not (name := node.get('instanceName')):
+                        continue
+                    if address(name, site).casefold() not in timer_names:
+                        continue
+                    gate, preset = '', ''
+                    if continuous and not wire.duplicate_ids and node.get('typeName', '').upper() == 'TON':
+                        try:
+                            if wire.cp(pin(node, 'inputVariables', 'EN'), TRUE) == TRUE:
+                                gate = wire.cp(pin(node, 'inputVariables', 'IN')).text()
+                                preset = wire.value(pin(node, 'inputVariables', 'PT'))
+                        except (WireError, ValueError):
+                            gate = ''
+                    located = dict(site, source_line=node.sourceline, node=node.get('localId'))
+                    self.timer_sites.append((located, name, gate, preset))
+
+    def bind(self, index):
+        self.inputs = {key: dict(signal=n, address=a, line=line) for key,(n,a,line) in index.scan.input_addresses.items()
+                       if _INPUT.search(a)}
+        def record_target(name, site):
+            name = re.sub(r'\s+', '', name)
+            root = re.match(r'[^\W\d]\w*', name)
+            if not root:
+                return ''
+            if not fixed_path(name):
+                self.unknown_roots.add(index.address(root[0],site).casefold())
+                return ''
+            return index.address(name, site).casefold()
+
+        for site, kind, args in self.calls:
+            for unit in index.scan.units.get(kind, ()):
+                for formal, actual in args.items():
+                    directions = index.scan.directions.get((unit, formal), ())
+                    if any(d in ('outputvars', 'inoutvars') for d in directions):
+                        self.write_sites.append((site, actual))
+        self.calls.clear()
+        for site, name in self.write_sites:
+            if target := record_target(name, site):
+                self.changed.add(target)
+        for block in self.blocks:
+            code = ''.join(_executable_text(block['code'], keep_positions=True))
+            # Only top-level, continuously executed copies may carry input provenance.
+            flow = _FLOW.search(code)
+            limit = flow.start() if flow else len(code)
+            straight = block.get('external_guard') == 'TRUE' and not block.get('external_issue')
+            for match in _ASSIGN.finditer(code):
+                pos = match.start() - 1
+                while pos >= 0 and code[pos].isspace():
+                    pos -= 1
+                if pos >= 0 and code[pos] in '(,':
+                    continue  # Formal input binding in a call.
+                target = record_target(match[1], block)
+                if not target:
+                    continue
+                end = code.find(';', match.end())
+                value = (_COPY.fullmatch(code[match.end():end].strip())
+                         if end >= 0 and straight and match.start() < limit else None)
+                if not value:
+                    self.changed.add(target)
+                    continue
+                raw = re.sub(r'\s+', '', value[1] or value[2])
+                if not fixed_path(raw):
+                    self.changed.add(target)
+                    continue
+                note = _NOTE.match(block['code'], end+1)
+                self.copies[target].append(dict(signal=match[1], source=index.address(raw, block),
+                    line=block['source_line'], scope=block['scope'], st_line=1+code.count('\n',0,match.start()),
+                    label=note[1].strip() if note else ''))
+            for match in re.finditer(r'=>\s*('+_PATH+r')',code):
+                if target := record_target(match[1], block):
+                    self.changed.add(target)
+        self.blocks = self.write_sites = ()
+        destinations = set(self.copies) | self.changed
+        self.prefixes = {name[:m.start()] for name in destinations for m in re.finditer(r'[.\[]',name)}
+        self.destinations = destinations
+        for site, instance, gate, preset in self.timer_sites:
+            name = index.address(instance,site)+'.Q'
+            item = dict(kind='on_delay', signal=name, preset=preset, source=site, input='')
+            ancestors = [name[:m.start()].casefold() for m in re.finditer(r'[.\[]', name)]
+            overwritten = any(k in self.destinations or k in self.unknown_roots for k in [name.casefold(), *ancestors])
+            if gate and not overwritten:
+                expr = index.bound(dict(site,guard=gate), '')
+                item['input'] = expr.text()
+                for atom in required(expr).values():
+                    if atom.kind == 'eq' and atom.args[0].casefold() in index.channels:
+                        self.watchdogs[atom.args[0].casefold(),atom.args[1]].append((item,expr))
+            self.timers[name.casefold()].append(item)
+        self.timer_sites.clear()
+
+    def provenance(self, name):
+        proof, seen = [], set()
+        while name.casefold() not in seen:
+            key = name.casefold()
+            seen.add(key)
+            ancestors = [key[:m.start()] for m in re.finditer(r'[.\[]',key)]
+            if (key in self.changed or key in self.prefixes or key in self.unknown_roots or
+                    any(n in self.destinations or n in self.unknown_roots for n in ancestors)):
+                return []
+            if key in self.inputs:
+                return [*proof, self.inputs[key]]
+            refs = self.copies.get(key, ())
+            if len(refs) != 1:
+                return []
+            proof.append(refs[0])
+            name = refs[0]['source']
+        return []
+
+    def external(self, edge, expr, at_entry):
+        if at_entry or expr.kind != 'eq' or not isinstance(expr.args[1], int):
+            return None
+        trail = self.provenance(expr.args[0])
+        if not trail:
+            return None
+        opposite = negate(expr).key()
+        for timer, control in self.watchdogs[edge.channel,edge.start]:
+            if ((positive_preset(timer['preset']) or
+                 (fixed_path(timer['preset']) and timer['preset'].upper() not in ('TRUE', 'FALSE')))
+                    and opposite in required(control) and
+                    compatible(control, edge.channel, edge.start, check_remaining=True) and
+                    len(self.timers[timer['signal'].casefold()]) == 1):
+                return dict(kind='input_response', signal=expr.text(), mapping=trail, monitor=timer)
+        return None
+
+    def after_timer(self, residual, done, edge):
+        """A whole OR term may bypass the delay. Retain its alternatives verbatim."""
+        terms = residual.args if residual.kind=='and' else (residual,)
+        for term in terms:
+            for atom in leaves(term):
+                if atom.kind!='signal':
+                    continue
+                entries = self.timers.get(atom.args[0].casefold(), ())
+                if len(entries)!=1:
+                    continue
+                item, = entries
+                if not item['input'] or not positive_preset(item['preset']):
+                    continue
+                control = source_condition(item['input'])
+                # Tie the call to this visit and its local feedback. A watchdog or
+                # a free-running timer on the same device cannot establish this order.
+                if (('eq',edge.channel,edge.start) not in required(control) or
+                        not compatible(control, edge.channel, edge.start, check_remaining=True) or
+                        not implies_at(control, done, edge.channel, edge.start)):
+                    continue
+                alternatives = term.args if term.kind=='or' else (term,)
+                if not any(arm.key()==atom.key() for arm in alternatives):
+                    continue
+                yield term, dict(item, conditional=term.kind=='or')
+                break

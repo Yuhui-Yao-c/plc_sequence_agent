@@ -1,14 +1,16 @@
 """Render source phases and measured coverage alongside the parent workbook."""
+import csv
 import json
 from pathlib import Path
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, PatternFill
 from openpyxl.worksheet.hyperlink import Hyperlink
 
+from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
 from plc_trace.analysis.step_phases import capture_boundaries
 from plc_trace.trace.phase_replay import PLAN_FILE, association
 
-STATUS = dict(sampled='边界已采到', already_ready='无需追加等待', same_window='同采样窗，先后未辨',
+STATUS = dict(participation_changed='选用的动作在驻留内切换', sampled='边界已采到', already_ready='无需追加等待', same_window='同采样窗，先后未辨',
               exit_window='放行只定位到离步采样窗', owner_unverified='同一反馈的其他写点未排除',
               concurrent_writer='同一反馈有其他写点使能', missing_signal='缺少同步信号', boundary_not_seen='驻留内未见完整边界',
               sample_gap='采样有缺口', signal_withdrawn='信号中途撤销', enable_interrupted='使能中断或待核',
@@ -71,6 +73,14 @@ def phase_evidence(plan, phase):
         for signal, writers in plan.get('writers', {}).items():
             for w in writers:
                 lines.append(f"{signal} · {w['controller']}={w['step']} · {w['operation']} · XML {w['source']['source_line']}")
+        for expression, release in plan.get('releases', {}).items():
+            if release['kind']=='on_delay':
+                lines.append(f"{expression} · TON {release['preset']} · 输入 {release['input']} · XML {release['source']['source_line']}")
+            elif release['kind']=='input_response':
+                lines.append(f"反馈条件 {expression}。反向监视 {release['monitor']['signal']} · XML {release['monitor']['source']['source_line']}")
+                for ref in release['mapping']:
+                    lines.append(f"{ref['signal']} ← {ref.get('address') or ref['source']} · XML {ref['line']}" +
+                                 (f" · ST 第 {ref['st_line']} 行" if 'st_line' in ref else ''))
     return '\n'.join(lines)
 
 
@@ -136,3 +146,33 @@ def write_phase_sheet(book, run, parent_cells, plans=None):
                     sheet.cell(row,11).comment = Comment('本次目标的重新确认条件\n'+text, 'PLC Trace')
             sheet.row_dimensions[row].height = 64
     sheet.auto_filter.ref = sheet.dimensions
+
+
+def write_coverage_sheet(book, run):
+    write_audit_sheet(book, Path(run) / COVERAGE_FILE, '拆分核对', COVERAGE_FIELDS,
+                     (27, 32, 11, 11, 12, 24, 60, 48, 56, 40, 54, 50, 86, 46, 12))
+    write_audit_sheet(book, Path(run) / UNPAIRED_FILE, '未成对写点', UNPAIRED_FIELDS,
+                     (33, 21, 16, 25, 88, 50, 13, 32))
+
+
+def write_audit_sheet(book, path, title, fields, widths):
+    if not path.is_file():
+        return
+    from plc_trace.output.time_breakdown import FILLS, _cell
+    sheet = book.create_sheet(title)
+    for col, (field, width) in enumerate(zip(fields, widths), 1):
+        cell = _cell(sheet, 1, col, field)
+        cell.fill = FILLS['表头']
+        sheet.column_dimensions[cell.column_letter].width = width
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        for number, row in enumerate(csv.DictReader(stream), 2):
+            for col, key in enumerate(fields, 1):
+                value = row[key]
+                cell = sheet.cell(number, col)
+                if key in ('起步', '目标步', 'XML行', '写入目标值') and value.lstrip('-').isdigit():
+                    cell.value = int(value)
+                else:
+                    cell.value = value
+                    cell.data_type = 's'
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze_panes = 'F2'

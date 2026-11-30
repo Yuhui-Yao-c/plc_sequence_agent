@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from plc_trace.analysis.phase_coverage import unpaired_writes
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.capture.step_discovery import discover_source_writes
 from plc_trace.runtime.workflow import fingerprint, pipeline_fingerprint
@@ -13,7 +14,7 @@ INDEX_FILE = 'source_branch_index.json'
 
 def write_index(source, run, reuse=None):
     source = Path(source)
-    stamp = {'schema': 6, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
+    stamp = {'schema': 7, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
     def digest(records):
         data = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(data.encode('utf-8')).hexdigest()
@@ -39,8 +40,20 @@ def write_index(source, run, reuse=None):
         del discovery
         waits = WaitIndex(source)
         records['phase_plans'] = {}
+        records['phase_coverage'] = {}
         records['phase_aliases'] = {name: sorted(values) for name, values in waits.trace_aliases().items()}
-        records['step_kinds'] = waits.delivery_kinds(records['phase_plans'])
+        records['step_kinds'] = waits.delivery_kinds(records['phase_plans'], records['phase_coverage'])
+        # Discovery can recover a write even when the phase reader cannot expand
+        # its surrounding logic. It still belongs in the source-wide audit.
+        from plc_trace.trace.action_branches import Write
+        for channel, start, end, site in writes:
+            edge = Write(channel, start, end, site)
+            if edge.id not in records['phase_coverage']:
+                records['phase_coverage'][edge.id] = {
+                    '分支ID': edge.id, '控制器': channel, '起步': start, '目标步': end,
+                    '拆分核对': '出口上下文待核', '依据或待核原因': '已发现源码写步，缺少可绑定的动作与门控上下文',
+                    '完整出口条件': site['guard'], '程序段': site['scope'], 'XML行': site['source_line']}
+        records['unpaired_writes'] = unpaired_writes(waits)
         cached = {'identity': stamp, 'sha256': digest(records), 'records': records}
     target = Path(run) / INDEX_FILE
     temporary = target.with_suffix('.tmp')

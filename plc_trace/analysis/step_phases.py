@@ -1,12 +1,12 @@
 """Derive phases from the exact source exit, call instance and handshake ownership."""
 import re
 
-from plc_trace.analysis.boundary_logic import TRUE, Expr, combine, compatible, substitute
+from plc_trace.analysis.boundary_logic import TRUE, Expr, combine, compatible, negate, substitute
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, required, operands
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.source_expressions import source_condition
-from plc_trace.trace.trace_call_evidence import named_arguments
+from plc_trace.trace.trace_call_evidence import action_details, action_specs, device_label, named_arguments
 
 
 def without(expr, keys):
@@ -47,30 +47,58 @@ def source_plan(index, edge, gate, report, effects):
     review = []
     for site, control, data in calls:
         matches = list(index.contracts.resolve(site, lambda n: index.address(n, site), contacts))
-        if len(matches) != 1:
+        if len(matches) > 1 and all(c['method'] == 'selected_request_sensor' for c in matches):
+            # A ganged actuator may copy one sensor expression to several outputs.
+            # Keep every alias the exit explicitly requires for this same command.
+            expressions = {source_condition(c['ready_when']).key() for c in matches}
+            if len(expressions) == 1:
+                matches = [c for c in matches if Expr('signal', (c['feedback'],)).key() in required_gate]
+            else:
+                matches = []
+        elif len(matches) != 1:
+            matches = []
+        if not matches:
             unbound.append(data)
             continue
-        contract, = matches
         activation = factor(substitute(control, channel, step))
-        done = Expr('signal', (contract['feedback'],))
-        if done.key() not in required_gate:
-            review.append('完成反馈有并联旁路')
-        if not site.get('guard_complete') or not implies_at(gate, activation, channel, step):
-            review.append('出口无法证明本次命令已使能')
-        resolved.append(({**contract, 'call': data['kind'], 'source': data['source'],
-                          'activation': activation.text()}, activation, done))
+        if not site.get('guard_complete'):
+            review.append('命令使能条件不完整')
+        for contract in matches:
+            done = Expr('signal', (contract['feedback'],))
+            resolved.append(({**contract, 'call': data['kind'], 'source': data['source'],
+                              'activation': activation.text()}, activation, done))
     if not resolved:
         if report['classification'] == 'mixed':
             return dict(base, review=['本步命令与出口反馈的归属待核'], phases=[])
         return None
     if unbound:
         review.append('同一路径还有未绑定完成反馈的调用')
-    if not report['guard_complete'] or report['competing_write']:
+    if not (report['guard_complete'] or edge.site.get('phase_timer_guard')) or report['competing_write']:
         review.append('出口控制不完整或有竞争写入')
-    if len({a.key() for _, a, _ in resolved}) != 1 or len({d.key() for _, _, d in resolved}) != len(resolved):
+    # An optional parallel command contributes a feedback obligation only while enabled.
+    # At least one command must run on every path, with one common activation boundary.
+    enables = {a.key(): a for _,a,_ in resolved}
+    common = [a for a in enables.values() if implies_at(gate,a,channel,step)
+              and all(implies_at(other,a,channel,step) for other in enables.values())]
+    if len(common)!=1 or len({d.key() for _,_,d in resolved}) != len(resolved):
         review.append('多个命令的启动边界或反馈归属待核')
-    activation = resolved[0][1]
-    protocol, writers = {}, {}
+    activation = common[0] if common else resolved[0][1]
+    # A mode can itself be an OR. When that identical expression is a
+    # conjunct of the exit, it is already accounted for by command activation.
+    active_terms = activation.args if activation.kind == 'and' else (activation,)
+    active_keys = set(required(activation)) | {t.key() for t in active_terms} | {activation.key()}
+    completions = []
+    local_feedback = {d.args[0].casefold() for _,_,d in resolved}
+    for contract, enabled, feedback in resolved:
+        when = TRUE if enabled.key()==activation.key() else without(enabled, active_keys)
+        contract['when'] = when.text()
+        obligation = feedback if when==TRUE else combine('or',negate(when),feedback)
+        if any(n.casefold() in local_feedback for n in operands(when)):
+            review.append('命令依赖另一个动作反馈，启动顺序待核')
+        if not implies_at(gate,obligation,channel,step):
+            review.append('完成反馈有并联旁路')
+        completions.append(obligation)
+    protocol, writers, releases, bypassed = {}, {}, {}, set()
     for item in report['conditions']:
         expr = source_condition(item['condition'])
         peers = item['handshake_peers'] or ([item['peer_step_controller']] if item['peer_step_controller'] else [])
@@ -85,25 +113,34 @@ def source_plan(index, edge, gate, report, effects):
                                 or w['step'] == step) for w in writes)
                 if revocable:
                     peers = names
-        if not peers:
+        incoming = index.releases.external(edge, expr, item['at_known_entry']) if not peers else None
+        if not peers and not incoming:
             continue
         if not item['required']:
-            review.append('外部许可有并联旁路')
+            bypassed.add(expr.key())
             continue
+        if incoming:
+            releases[expr.text()] = incoming
         protocol[expr.key()] = expr
         names = list(operands(expr))
         writers[item['condition']] = [w for n in names for w in index.writers.get(n.casefold(), ())
                                       if w['guard_complete']]
-    active_keys = required(activation)
     pre = {k: v for k, v in protocol.items() if k in active_keys}
     post = {k: v for k, v in protocol.items() if k not in pre}
-    done = combine('and', *(d for _, _, d in resolved))
+    done = combine('and', *completions)
     mode = without(activation, pre)
     full_active = combine('and', selector, activation)
     boundary = combine('and', full_active, done)
-    all_keys = set(active_keys) | set(protocol) | set(required(done))
+    all_keys = set(active_keys) | set(protocol) | {d.key() for d in completions}
     residual = without(gate, all_keys)
-    if report['classification'] == 'mixed' and not protocol:
+    for term, timer in index.releases.after_timer(residual, done, edge):
+        post[term.key()] = term
+        releases[term.text()] = timer
+    supported = {a.key() for term in post.values() for a in leaves(term)}
+    if bypassed - supported:
+        review.append('外部许可有并联旁路')
+    residual = without(residual, set(post))
+    if report['classification'] == 'mixed' and not (post or pre):
         review.append('等待条件缺少独立生产方或尚有替代路径')
     if any(a.kind == 'opaque_cmp' for a in leaves(gate)):
         review.append('出口含未展开条件')
@@ -120,7 +157,7 @@ def source_plan(index, edge, gate, report, effects):
         c['other_writers'] = alternatives
     plan = dict(base, commands=contracts, mode=mode.text(), activation=activation.text(), done=done.text(),
                 before=combine('and', *pre.values()).text(), after=combine('and', *post.values()).text(),
-                remaining=residual.text(), writers=writers, review=sorted(set(review)), phases=[])
+                remaining=residual.text(), writers=writers, releases=releases, review=sorted(set(review)), phases=[])
     if review:
         return plan
 
@@ -131,6 +168,15 @@ def source_plan(index, edge, gate, report, effects):
     def permit_text(expressions):
         notes = []
         for expr in expressions.values():
+            release = releases.get(expr.text(), {})
+            if release.get('kind') == 'on_delay':
+                delay = release['preset'].split('#', 1)[-1].lower()
+                notes.append(f'旁路放行或 {delay} 延时完成' if release['conditional'] else f'{delay} 延时完成')
+                continue
+            if release.get('kind') == 'input_response':
+                label = release['mapping'][0].get('label')
+                notes.append(f'设备{label}为{expr.args[1]}' if label else '设备反馈 '+expr.text())
+                continue
             entries = writers.get(expr.text(), ())
             # The immediate consuming step may name the granting device more precisely.
             consumed = [w for w in entries if w['controller'].casefold() == edge.channel
@@ -147,9 +193,41 @@ def source_plan(index, edge, gate, report, effects):
     if pre:
         add('等待', 'before', '等待'+permit_text(pre), combine('and', selector, mode).text(), full_active.text())
     desc = action_text(report['comment'], f'{channel}={step}') if report['comment'] else ''
-    if not desc:
-        desc = '、'.join(f"{c['instance']}执行{c['call']}" for c in contracts)
-    if len(contracts) == 1 and contracts[0]['call'].casefold() == 'axismove':
+    def command_text(c):
+        obj = c['instance']
+        def object_note(name):
+            root = re.split(r'[.\[]', name, 1)[0]
+            scope = c['source']['scope'].partition('::')[0]
+            unit = index.scan.programs.get(scope.casefold())
+            owner = unit if (unit, root.casefold()) in index.scan.declarations else None
+            definition = index.scan.declaration_sites.get(('variable', owner, root.casefold()))
+            if definition:
+                suffix = name[len(root):].casefold()
+                if not suffix:
+                    return definition[0]['text']
+                notes = {v['text'] for v in definition[1].get(suffix, ()) if v['text']}
+                if len(notes) == 1:
+                    return notes.pop()
+            return ''
+        if c['method'] == 'selected_request_sensor':
+            call = {'command': c['call']}
+            actuals = named_arguments(c['target'])
+            writes = index.contracts.calls.effects(call, actuals)
+            phrases = [action_details(actual, mechanism, operation, target, object_note(actual), None)[2]
+                       for actual, mechanism, operation, target, _ in action_specs(call, actuals, writes)]
+            if phrases:
+                return '、'.join(phrases)
+        obj = device_label(object_note(obj)) or obj
+        position = named_arguments(c['target']).get('_position', '')
+        if c['call'].casefold()=='axismove' and re.fullmatch(r'\d+',position):
+            return f'{obj}定位至{position}号位'
+        if c['method']=='selected_request_sensor':
+            return f"{obj}执行换向并确认到位"
+        return f"{obj}执行{c['call']}"
+    if not desc or desc.startswith(('等待', '等待位')):
+        desc = '，'.join(dict.fromkeys((f"在{c['when']}使能时" if c['when']!='TRUE' else '')
+                                     + command_text(c) for c in contracts))
+    elif len(contracts)==1 and contracts[0]['call'].casefold()=='axismove':
         position = named_arguments(contracts[0]['target']).get('_position', '')
         if re.fullmatch(r'\d+', position) and f'{position}号位' not in desc:
             desc += f'（{position}号位）'

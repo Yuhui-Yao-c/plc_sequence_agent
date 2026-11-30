@@ -4,7 +4,9 @@ from dataclasses import dataclass
 import re
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
+from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
+from plc_trace.analysis.phase_releases import ReleaseIndex
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
@@ -83,14 +85,21 @@ class WaitIndex:
                        for (unit, name), types in self.scan.declarations.items()
                        if types == {'TON'} and (unit is None or unit[0] == 'program')}
         self.contracts = CompletionContracts(self.scan)
+        self.releases = ReleaseIndex()
+        self.raw_move_sites = []
         options = {}
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
             options['on_symbols'] = self.set_symbols
+            options['on_releases'] = lambda root: self.releases.read_plcopen(root, self.address, self.timers)
         else:
             from plc_trace.capture.sysmac_discovery import discover
             options['include_scalar_writes'] = True
-            options['on_commands'] = self.contracts.read
+            def read_commands(model):
+                self.raw_move_sites = model.get('raw_move_sites', [])
+                self.contracts.read(model)
+                self.releases.read(model)
+            options['on_commands'] = read_commands
         writes, unknown, entries = [], defaultdict(list), defaultdict(list)
         def unresolved(name, start, site):
             unknown[name.casefold(), start].append(site)
@@ -140,6 +149,7 @@ class WaitIndex:
                 self.effects[key, site['step']].append((site, gate, dict(kind=command, role=role, target=target,
                     guard=gate.text(), source=location(site))))
 
+        self.releases.bind(self)
         self.feedback_writers = defaultdict(dict)
         def register(site, gate):
             source = location(site)
@@ -230,7 +240,7 @@ class WaitIndex:
                 result[next(iter(channels))].add(name)
         return result
 
-    def delivery_kinds(self, phase_plans=None):
+    def delivery_kinds(self, phase_plans=None, coverage=None):
         """Compact source verdicts by complete starting label for a Trace workbook."""
         aliases = self.trace_aliases()
         result = {}
@@ -238,6 +248,9 @@ class WaitIndex:
             report = self.analyze(channel, step).report
             if phase_plans is not None:
                 phase_plans.update((e['id'], e['phase_plan']) for e in report['exits'] if e.get('phase_plan'))
+            if coverage is not None:
+                for e in report['exits']:
+                    coverage[e['id']] = coverage_record(self.channels[channel], step, e)
             signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
                                     if c['handshake_peers'] or c['peer_step_controller'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.

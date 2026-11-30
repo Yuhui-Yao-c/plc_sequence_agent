@@ -235,6 +235,7 @@ class _SourceScan:
         self.type_spellings = {}
         self.members = defaultdict(set)
         self.declaration_sites = {}
+        self.input_addresses = {}
         self.private_storage = set()
         self.default_instances = set()
         self.fb_fields = {}
@@ -294,6 +295,7 @@ class _SourceScan:
         declaration_node = None
         fb_definition = None
         routines = []
+        located_names = set()
         plcopen = self.source_format == 'plcopen'
         with source.open('rb') as stream:
             for event, node in etree.iterparse(stream, events=('start', 'end'), huge_tree=True,
@@ -324,6 +326,15 @@ class _SourceScan:
                         elif tag == 'variable' and parent.tag.endswith('vars') and parent.tag != 'externalvars':
                             owner = None if parent.tag == 'globalvars' else unit
                             declaration_node = (node, ('variable', owner, name.casefold()))
+                    if (plcopen and self.matcher is None and name and tag == 'variable' and not parent.body
+                            and parent.tag.endswith('vars') and parent.tag != 'externalvars'):
+                        qualified = name if parent.tag == 'globalvars' or not unit else unit[1] + '.' + name
+                        key = qualified.casefold()
+                        if key in located_names:
+                            self.input_addresses.pop(key, None)
+                        elif node.get('address'):
+                            self.input_addresses[key] = (qualified, node.get('address'), node.sourceline)
+                        located_names.add(key)
                     if (plcopen and fb_definition is not None and not parent.body and tag == 'variable'
                             and parent.tag.endswith('vars') and declaration_node is None):
                         declaration_node = (node, None)
@@ -382,6 +393,14 @@ class _SourceScan:
                         continue
                     # Conflicting declarations cannot serve as unit ownership evidence.
                     definition = declaration(node)
+                    if key and key[0] == 'variable':
+                        address = next((ch.get('address', '') for ch in node
+                                                              if _local_name(ch.tag) == 'address'), '')
+                        name = node.get('name') if key[1] is None else key[1][1] + '.' + node.get('name')
+                        if key in self.declaration_sites:
+                            self.input_addresses.pop(name.casefold(), None)
+                        elif address:
+                            self.input_addresses[name.casefold()] = (name, address, node.sourceline)
                     if key is not None:
                         self.declaration_sites[key] = definition if key not in self.declaration_sites else None
                     if fb_definition is not None and frame.tag == 'variable':

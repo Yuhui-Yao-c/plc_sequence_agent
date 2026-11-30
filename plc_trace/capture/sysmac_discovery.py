@@ -305,6 +305,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
         line = re.search(r'(?:^|;)line:(\d+)', rel['body'])
         site = {'source_line': int(line[1]) if line else 0, 'guard': rel['guard'],
                 'guard_complete': rel.get('guard_complete', False), 'kind': rel['evidence']}
+        if rel.get('phase_timer_guard'):
+            site['phase_timer_guard'] = True
         for row, bound in records(var, scope, site, required_cursors(condition)):
             if on_transition is not None:
                 network = re.match(r'network:(\d+)', rel['body']) if grid else None

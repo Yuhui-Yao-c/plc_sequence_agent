@@ -152,7 +152,7 @@ def _ordered_action_calls(root,pous):
     return result
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None, on_releases=None):
     root = etree.parse(str(source), etree.XMLParser(huge_tree=True, no_network=True, resolve_entities=False)).getroot()
     names = _nominations(root)
     def recover(code, parser, error):
@@ -168,6 +168,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             timer_names.update(unit.get('name').casefold()+'.'+n for n in timers(ci.types.locals.get(scope, {})))
         on_symbols(set(ci.types.globals), {scope: (unit.get('name'), set(ci.types.locals.get(scope, {})))
                                            for scope, unit in pous.items()}, timer_names)
+    if on_releases is not None:
+        on_releases(root)
     calls = _ordered_action_calls(root,pous) if on_transition else {}
     result = Discovery()
     result.visible.update(name for name, _, _ in scan.references.values())

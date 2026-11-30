@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
-from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_phase_sheet
+from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_coverage_sheet, write_phase_sheet
 from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
 from plc_trace.trace.sample_continuity import GAP_FILE
 from plc_trace.trace.trace_source_evidence import EVIDENCE_FILE, RELATION_TEXT
@@ -650,6 +650,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         write_phase_sheet(book, run, phase_links, plans)
         _observation_sheets(book, run, observations)
         _branch_sheet(book, run)
+        write_coverage_sheet(book, run)
     _write_sampling_gaps(book, run)
     book.save(out)
     return {'rows': sum(kind_counts.values()), 'phase_rows': sum(len(p['phases']) for p in plans.values()

@@ -380,6 +380,8 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
     contracts=_output_contracts(source)
     command_records=[];diagnostics=[];warnings=[];inline_slices=[];source_predicates={};temporal_dependencies=[];stats=Counter();types=Counter();seen_states=set()
     unsupported=[];discovery=[];units=set();state_bindings={};opaque_targets=[];range_writes=[];instance_calls=[]
+    scalar_sinks=[]
+    raw_move_sites=[]
     def observe(v,num,role,scope,network,node,line,comment,bscope='',operator='='):
         v=symbol(v);key=(v.casefold(),num,role,scope,str(network),node)
         if key in seen_states:return
@@ -507,6 +509,10 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         line=rung.sourceline or 0;stats['rungs']+=1
         comment='\n'.join(content(c) for c in rung if kind(c)=='Comment')
         wire=NativeRung(rung,contracts=contracts);cmps={};compared=defaultdict(set);commands=[]
+        if include_scalar_writes:
+            for sink in wire.nodes:
+                if kind(sink) == 'DataSink' and refs(wire.input_cp(sink)) and sink.get('identifier'):
+                    scalar_sinks.append(dict(scope=scope, source_line=sink.sourceline, target=sink.get('identifier')))
         for n in wire.nodes:
             types[kind(n)]+=1;node=wire.node_id(n)
             cmp=wire.comparison(n)
@@ -554,15 +560,25 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                 for v in targets:
                     bs=binding_of(v,scope,pou)
                     if val is not None:observe(v,val,'assignment',scope,network,node,n.sourceline or line,comment,bs)
+                    raw = None
+                    if include_scalar_writes:
+                        raw = dict(scope=scope, node=node, source_line=n.sourceline or line, variable=v,
+                                   target=val, starts=[], guard='', issue='', comment=comment)
+                        raw_move_sites.append(raw)
                     upstream=[];g=None;control=None;issues=[]
                     try:
                         control=wire.input_gate(n);upstream,issues=wire.ancestors(control)
+                        if raw is not None:
+                            raw['starts'] = sorted({atom.args[1] for x in upstream if (atom := cmps.get(wire.node_id(x)))
+                                and atom.kind == 'eq' and atom.args[0].casefold() == v.casefold()})
                         if name.startswith('@'):raise NativeWireError('edge_MOVE_instruction')
                         g=wire.gate(control)
                         depended={a.args[0].casefold() for a in comparisons(g)}|{v.casefold()}
                         for prev in upstream:
                             if prev.get('typeName','').upper()=='MOVE' and any(t.casefold() in depended for t in wire.targets(prev)):
                                 raise NativeWireError('upstream_state_write_requires_scan_order')
+                        if raw is not None:
+                            raw['guard'] = g.text()
                         emit(v,val,g,scope,network,node,n.sourceline or line,comment,bs,[wire.node_id(x) for x in upstream]+[node],selector_ports=wire.selector_ports(control))
                         if include_scalar_writes and val is not None:
                             for atom in comparisons(g):
@@ -573,6 +589,8 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                         stats['move_guards_complete']+=1
                     except (NativeWireError,BoundarySyntaxError) as ex:
                         stats['move_guards_incomplete']+=1;reason=str(ex)
+                        if raw is not None:
+                            raw['issue'] = reason
                         observed=[cmps[wire.node_id(x)] for x in upstream if wire.node_id(x) in cmps]
                         srcs=sorted({a.args[1] for a in observed if a.kind=='eq' and a.args[0].casefold()==v.casefold()})
                         block(v,scope,network,node,reason,bs)
@@ -586,8 +604,14 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                             if any(prev.get('typeName','').upper()=='MOVE' and any(t.casefold() in depended for t in wire.targets(prev)) for prev in upstream):
                                 raise NativeWireError('symbolic_path_upstream_state_write')
                             source_predicates.update(defs);temporal_dependencies.extend(tm)
+                            if raw is not None:
+                                raw['guard'] = sg.text()
+                            begin = len(transitions)
                             emit(v,val,sg,scope,network,node,n.sourceline or line,comment,bs,
                                  [wire.node_id(x) for x in upstream]+[node],'omron_native_symbolic_guard',wire.selector_ports(control))
+                            if tm and not defs:
+                                for transition in transitions[begin:]:
+                                    transition['phase_timer_guard'] = True
                         except (NativeWireError,BoundarySyntaxError) as unresolved:
                             # A predicate can be opaque while its controlling EQ
                             # and the literal wired destination are both certain.
@@ -644,6 +668,13 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                 cmd='coil_'+n.get('latch','write');args=n.get('operand','')
             else:cmd=n.get('typeName','');args=wire.args(n)
             definition = {}
+            if (include_scalar_writes and kind(n) == 'Block' and cmd.upper() == 'TON'
+                    and 'TON' not in wire.contracts and n.get('instanceName')):
+                try:
+                    timer_input = wire.gate(pin(n, 'In')).text()
+                except (NativeWireError, BoundarySyntaxError):
+                    timer_input = ''
+                definition.update(timer_instance=n.get('instanceName'), timer_input=timer_input)
             if (include_scalar_writes and kind(n) == 'Coil' and pou is not None
                     and local(pou) in ('Function', 'FunctionBlock') and not anchors):
                 # Preserve the expression on the actual pin of a function-local coil.
@@ -700,7 +731,7 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         'stage_records':stages,'stage_events':[], 'native_events':events,'native_commands':command_records,
         'native_partial_transitions':partial,'native_inline_slices':inline_slices,
         'source_predicates':source_predicates,'temporal_dependencies':temporal_dependencies,'native_rung_inventory':discovery,
-        'range_writes':range_writes, 'native_fb_calls':instance_calls,
+        'range_writes':range_writes, 'native_fb_calls':instance_calls, 'scalar_sinks':scalar_sinks, 'raw_move_sites':raw_move_sites,
         'native_parse_audit':{'format':'omron_iec61131_10','counts':dict(stats),'object_types':dict(types),
             'bodycontent_audit':body_audit,
             'health':'parsed_with_explicit_limits','no_pattern_applied_during_parse':True,

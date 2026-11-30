@@ -2,12 +2,12 @@
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import integer, negate
+from plc_trace.analysis.boundary_logic import BoundarySyntaxError, combine, integer, negate
 from plc_trace.analysis.fb_transport import bound_expr
 from plc_trace.analysis.wait_conditions import bind, leaves, operands, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.source_expressions import source_condition
-from plc_trace.trace.trace_call_evidence import POSITION_BLOCKS, CallEvidence, named_arguments
+from plc_trace.trace.trace_call_evidence import POSITION_BLOCKS, CallEvidence, bind_call_guard, named_arguments
 
 
 def constant_indices(text, actuals):
@@ -60,6 +60,72 @@ class CompletionContracts:
             if root in actuals and any(r['command'].casefold() in ('coil_set','coil_reset','coil_write','move_write') for r in rows):
                 yield bound_expr(constant_indices(rows[0]['arguments'], actuals), actuals)
 
+    def computed_completion(self, kind, unit, root, rows, actuals, address, result):
+        """Follow the callee's selected request and its corresponding sensor proof."""
+        if len(rows) != 1 or rows[0]['command'].casefold() != 'coil_write':
+            return None
+        output = rows[0]
+        definitions = self.definitions[kind]
+        proof = []
+
+        def expand(row):
+            if not row.get('definition_guard'):
+                raise ValueError('unresolved coil input')
+            proof.append(dict(scope=row['scope'], line=row['source_line'], target=row['arguments'],
+                              guard=row['definition_guard']))
+            def visit(expr):
+                if expr.kind in ('and', 'or'):
+                    return combine(expr.kind, *(visit(x) for x in expr.args))
+                if expr.kind == 'not':
+                    return negate(visit(expr.args[0]))
+                if expr.kind not in ('signal','const'):
+                    raise ValueError('unsupported control expression')
+                if expr.kind == 'signal':
+                    token = expr.args[0].casefold()
+                    base = re.split(r'[.\[]', token, 1)[0]
+                    if base not in actuals and token != 'en':
+                        sources = definitions.get(token, ())
+                        if (self.scan.directions.get((unit, token)) not in ({'localvars'}, {'tempvars'}) or
+                                len(sources)!=1 or sources[0]['command'].casefold()!='coil_write' or
+                                sources[0]['scope']!=row['scope'] or sources[0]['source_line']>=row['source_line']):
+                            raise ValueError('unbound or competing local')
+                        return expand(sources[0])
+                return expr
+            return visit(source_condition(row['definition_guard']))
+
+        try:
+            predicate = expand(output)
+            for selector in set(n.casefold() for n in operands(predicate)):
+                if self.scan.directions.get((unit,selector)) != {'inputvars'} or selector not in actuals:
+                    continue
+                def sensors(value):
+                    selected = bind_call_guard(predicate, {selector:str(value), 'en':'TRUE'})
+                    return {a.args[0].casefold() for a in required(selected).values() if a.kind=='signal'
+                            and a.args[0].casefold().startswith(root+'.') and a.args[0].casefold() not in definitions}
+                low, high = sensors(0), sensors(1)
+                if not (low-high and high-low):
+                    continue
+                requests = []
+                for field, writes in definitions.items():
+                    if not field.startswith(root+'.'):
+                        continue
+                    directions = {(w['command'].casefold(), literal.kind) for w in writes
+                                  for literal in required(source_condition(w.get('definition_guard') or w.get('guard') or 'FALSE')).values()
+                                  if literal.text().casefold() in (selector, f'not ({selector})')}
+                    if ({('coil_set','signal'),('coil_reset','not')} <= directions or
+                            {('coil_reset','signal'),('coil_set','not')} <= directions):
+                        requests.append(bound_expr(writes[0]['arguments'], actuals))
+                        proof.extend(dict(scope=w['scope'],line=w['source_line'],target=w['arguments'],write=w['command'],
+                                          guard=w.get('definition_guard') or w['guard'])
+                                     for w in writes)
+                if requests:
+                    ready = bind(bind_call_guard(predicate, {**actuals,'en':'TRUE'}), address)
+                    return dict(feedback=result, ready_when=ready.text(), method='selected_request_sensor',
+                                instance=actuals[root], requests=requests, proof=proof)
+        except (BoundarySyntaxError, ValueError):
+            return None
+        return None
+
     def resolve(self, site, address, contacts):
         kind = site['kind'].casefold()
         if kind in POSITION_BLOCKS and site.get('phase_output'):
@@ -85,6 +151,10 @@ class CompletionContracts:
                 continue
             result = address(bound_expr(constant_indices(rows[0]['arguments'], actuals), actuals))
             if not fixed_path(result) or result.casefold() not in contacts:
+                continue
+            computed = self.computed_completion(kind, unit, root, rows, actuals, address, result)
+            if computed:
+                yield dict(computed, target=site['target'])
                 continue
             marks = [e for e in effects if address(e['target']).casefold() == result.casefold()]
             # Every writer to the feedback in this definition must be accounted for.
