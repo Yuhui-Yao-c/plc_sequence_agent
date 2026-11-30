@@ -11,7 +11,7 @@ from pathlib import Path
 
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.boundary_logic import IDENT, symbol as normalize_symbol
-from plc_trace.source.source_expressions import required_atoms, source_condition
+from plc_trace.description.dispatch_annotations import branch_selectors as _branch_selectors
 from plc_trace.trace.trace_call_evidence import action_details, action_specs, named_arguments
 from plc_trace.trace.trace_source_evidence import _comment_text
 
@@ -88,29 +88,6 @@ def _subject_symbols(category, data):
 def _numeric_predicate(data, symbol):
     return next((terms for name, terms in data.get('numeric_conditions', {}).items()
                  if name.casefold() == normalize_symbol(symbol).casefold()), [])
-
-
-def _branch_selectors(writes):
-    """Only signals with a required polarity at every known exit can identify a branch choice."""
-    if len(writes) < 2 or not all(w['guard_complete'] for w in writes):
-        return
-    alternatives = []
-    for w in writes:
-        terms = {}
-        for atom in required_atoms(source_condition(w['guard']), {'signal', 'not'}).values():
-            positive = atom.kind == 'signal'
-            signal = atom if positive else atom.args[0]
-            if signal.kind == 'signal':
-                name = signal.args[0]
-                terms[name.casefold()] = (name, positive)
-        alternatives.append(terms)
-    for key in sorted(set.intersection(*(set(terms) for terms in alternatives))):
-        polarities = [terms[key][1] for terms in alternatives]
-        if any(polarities) and not all(polarities):
-            yield {'condition_symbols': [alternatives[0][key][0]], 'scope': writes[0]['scope'],
-                   'from': writes[0]['from'],
-                   'exits': [{'to': w['to'], 'source_id': w['source_id'], 'source_line': w['source_line'],
-                              'required_value': pol} for w, pol in zip(writes, polarities)]}
 
 
 class DescriptionContext:

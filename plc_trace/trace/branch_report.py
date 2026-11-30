@@ -7,6 +7,7 @@ from pathlib import Path
 from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.capture.write_index import write_index
+from plc_trace.description.dispatch_annotations import annotated_description, dispatch_annotations
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import _conditions, _numeric_conditions, step_comment_text
 from plc_trace.source.source_expressions import source_condition
@@ -45,7 +46,9 @@ def observation_display_rows(observations):
               '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', *TIME_FIELDS)
     for row in observations:
         if not row['分支ID']:
-            yield {**{key: row.get(key, '') for key in fields}, '描述ID': step_id(row['开始标签']),
+            branch = row.get('出口注释分支')
+            key = branch if branch and branch == row.get('首个源码分支') else step_id(row['开始标签'])
+            yield {**{field: row.get(field, '') for field in fields}, '描述ID': key,
                    '状态': 'trace_observation', '本次状态': '实测跳变'}
 
 
@@ -251,6 +254,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             entries[name.casefold(),value].append(site)
     index = BranchIndex(writes, unresolved, entries)
     admitted, outcomes = index.project(observations)
+    branch_notes, start_notes = dispatch_annotations(index)
     links = {}
     event_counts = Counter()
     def event_rows():
@@ -281,6 +285,10 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             status = '本次未观测'
         states[status] += 1
         info = describe(source_index, edge, status)
+        if ident in branch_notes and info['description'] and 'conflicting_comments' not in info['source_issues']:
+            info['dispatch_annotation'] = branch_notes[ident]
+            if branch_notes[ident]['mode'] == 'condition':
+                info['description_source'] = 'A档(注释与分支条件)'
         basis = []
         for anchor, reason in sorted(anchors.items()):
             sample = observations[anchor]
@@ -294,7 +302,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                '状态': 'action_branch', '本次状态': status, '源码关系': 'direct', '证据POU': edge.site['scope'],
                '证据节点': ident, '源码位置': location(edge.site), '原始条件': edge.site['guard'],
                '适用工况': edge.site.get('operating_guard', ''),
-               '动作描述': info['description'], '动作变量': '; '.join(dict.fromkeys(c['arguments'] for c in info['linked_commands'])),
+               '动作描述': annotated_description(info), '动作变量': '; '.join(dict.fromkeys(c['arguments'] for c in info['linked_commands'])),
                '关联实测': '、'.join(f"{v['start']} → {v['end']}" for v in basis),
                '收录依据': '、'.join(dict.fromkeys(v['reason'] for v in basis))}
         if measured:
@@ -313,7 +321,10 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         label = row['开始标签']
         ident = step_id(label)
         if not outcome.get('branch') and ident not in start_steps:
-            start_steps[ident] = describe_start(source_index, index, key[:2], label, evidence)
+            info = describe_start(source_index, index, key[:2], label, evidence)
+            if key[:2] in start_notes and info.get('description') and not info.get('source_issues'):
+                info['dispatch_annotation'] = start_notes[key[:2]]
+            start_steps[ident] = info
         if event_counts[key] != row['发生次数']:
             raise ValueError(f'原始跳变与状态对计数不一致 {key}')
         for ident in (*outcome['candidates'], *outcome['pending_exits']):
@@ -328,11 +339,17 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         signals = sorted({v for mode in modes if mode and len(modes) > 1
                           for v in _conditions(source_condition(mode), key[0])})
         origins.append(dict(channel=names[key[0]],start=key[1],end=key[2],**outcome['origin']))
+        first_hop = association(outcome)[0] or ''
+        first_info = evidence.get(first_hop, {})
+        mode = first_info.get('dispatch_annotation', {}).get('mode')
+        use_exit_note = mode == 'exit' or (mode == 'condition' and not first_info['site'].get('write_conflict'))
         comparison.append({**row, **origin_columns(outcome['origin']), '待核写入': detail,
                            '待核出口': '、'.join(f"{e.start} → {e.end} {location(e.site)}" for e in pending),
                            '工况核对信号': '、'.join(signals), '分支判定': outcome['state'], '分支ID': outcome.get('branch', ''),
-                           '首个源码分支': association(outcome)[0] or '', '候选写点': '、'.join(outcome['candidates'])})
-    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支',
+                           '首个源码分支': first_hop,
+                           '出口注释分支': first_hop if use_exit_note else '',
+                           '候选写点': '、'.join(outcome['candidates'])})
+    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支', '出口注释分支',
               '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
     save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
     (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 3, 'branches': evidence, 'start_steps': start_steps,

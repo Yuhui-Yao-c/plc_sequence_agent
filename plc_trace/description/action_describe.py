@@ -17,6 +17,7 @@ from plc_trace.paths import RESOURCE_ROOT
 from plc_trace.output.gen_workstation_xlsx import load_action_map, var_of, load_var_docs
 from plc_trace.trace.trace_source_evidence import RELATION_TEXT
 from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key
+from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import (
     action_evidence_text, action_text, annotation_evidence_text, annotation_supplement, waiting_role,
 )
@@ -295,7 +296,7 @@ def cmd_a(run):
         for i, r in enumerate(inputs):
             key = row_key(r)
             evidence = trace_evidence.get(key, {})
-            desc = evidence.get('description', '')
+            desc = annotated_description(evidence)
             rows.append({
                 '分支ID': r.get('分支ID', ''), '描述ID': key, '行号': i,
                 '开始标签': r['开始标签'], '结束标签': r['结束标签'],
@@ -578,7 +579,7 @@ def _validate_trace(run, a, evidence, allowed, stats):
         candidate = {}
         key = row_key(row)
         info = evidence.get(key, {})
-        desc, kind, refs = info.get('description', ''), row['行性质'], info.get('description_refs', [])
+        desc, kind, refs = annotated_description(info), row['行性质'], info.get('description_refs', [])
         source = info.get('description_source', '') or '待核验'
         status, reason = '证据待核验', ''
         if desc:

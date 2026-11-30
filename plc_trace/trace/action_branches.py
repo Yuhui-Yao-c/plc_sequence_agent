@@ -40,9 +40,13 @@ class Write:
         self.id = stable_id('BR', [location, self.start, self.end])
 
     @property
-    def complete(self):
-        return (self.site.get('guard_complete', False) and not self.site.get('write_conflict')
+    def guard_known(self):
+        return (self.site.get('guard_complete', False)
                 and not any(p in self.site['guard'] for p in ('@wired_output(', '@condition(', '__source_predicate_')))
+
+    @property
+    def complete(self):
+        return self.guard_known and not self.site.get('write_conflict')
 
     def decision(self, other):
         if self.channel != other.channel or self.start != other.start or self.body != other.body:

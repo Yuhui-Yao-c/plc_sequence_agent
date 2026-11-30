@@ -175,6 +175,12 @@ def annotation_evidence_text(info):
         record = records.get(ref, {})
         text = info['description']  # A multi-step source note can contain other branches.
         lines.append(f'起始步原注「{text}」' + _location(record, ref))
+    note = info.get('dispatch_annotation', {})
+    if note.get('mode') == 'condition':
+        for edge in info.get('direct', ()):
+            lines.append('本写点的必要条件含 ' + ' 且 '.join(note['predicates']) + _location(edge, edge.get('source_id', '')))
+    for option in note.get('options', ()):
+        lines.append(f"出口原注「{option['quote']}」对应写步 {option['to']}" + _location(option, option['write']))
     return '\n'.join(dict.fromkeys(lines))
 
 

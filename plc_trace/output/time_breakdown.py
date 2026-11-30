@@ -16,6 +16,7 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 from plc_trace.analysis.step_duty import Duty, exit_duty, heading_duty, provisional
+from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
 from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_coverage_sheet, write_phase_sheet
 from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
@@ -438,7 +439,7 @@ def _observation_sheets(book, run, rows):
 def _origin(desc):
     text, status, source = (desc.get(k, '') for k in ('动作描述', '描述状态', '描述来源'))
     if text and (status == '源码注释' or (not status and source.startswith('A档') and '注释' in source)):
-        return '注释'
+        return '注释+逻辑' if source == 'A档(注释与分支条件)' else '注释'
     if text and source.startswith('B档') and status in ('', 'LLM推断待核验'):
         return 'LLM'
     return ''
@@ -475,7 +476,7 @@ def _row_duty(pair, desc, info, source):
         if info.get('description_refs') and info.get('description'):
             documented = heading_duty(info['description'], start)
         if documented is None and _wait_role(desc):
-            level = '源码注释' if _origin(desc) == '注释' else '暂定'
+            level = '源码注释' if _origin(desc) in ('注释', '注释+逻辑') else '暂定'
             documented = Duty('等待', desc['等待依据'], level)
         # A starting-step annotation on a skipped observation cannot override
         # a known first hop with an unresolved, distinct action/wait boundary.
@@ -573,7 +574,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                 if branch_mode and info.get('description') and not desc.get('描述状态'):
                     # An A-only preparation or older export predates the resolved observation rows.
                     role, ref = waiting_role(info, start)
-                    desc = {'动作描述': action_text(info['description'], start), '描述状态': '源码注释',
+                    desc = {'动作描述': action_text(annotated_description(info), start), '描述状态': '源码注释',
                             '描述来源': info['description_source'], '证据': annotation_evidence_text(info),
                             '注释补充': annotation_supplement(info), '等待判定': role, '等待依据': ref}
                 plan = plans.get(pair.get('分支ID'))
@@ -586,7 +587,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                     b_rows += int(origin == 'LLM')
                     main_sources[origin or '待核'] += 1
                     review_rows += int(bool(values.get('pending')) or
-                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin != '注释')))
+                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin not in ('注释', '注释+逻辑'))))
                     if role:
                         waits[role] += 1
                     if ms is None:

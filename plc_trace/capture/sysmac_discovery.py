@@ -326,6 +326,9 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                 if dependencies:location['dependencies']=dependencies
                 if rel['id'] in network_notes:
                     location['comment'] = network_notes[rel['id']]
+                    raw_note = rel['network_comment']
+                    if '\n' in raw_note and raw_note != location['comment']:
+                        location['network_comment'] = raw_note
                 if network:
                     location['grid_network'] = int(network[1])
                 token = next((p for p in rel['path'] if str(p).startswith('token:')), None)
@@ -488,6 +491,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                         native = native_st.pop(identity, None)
                         if native and native[-1].get('comment') and not bound.get('comment'):
                             bound = dict(bound, comment=native[-1]['comment'])
+                            if raw_note := native[-1].get('network_comment'):
+                                bound['network_comment'] = raw_note
                         on_transition(row.name, step, destination, bound)
                     row.edge(step, destination, bound)
             if number is not None and unit and not grid:
