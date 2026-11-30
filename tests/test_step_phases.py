@@ -1,10 +1,18 @@
 """Source binding, sampling boundaries and the entry-one phase contracts."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
-from openpyxl import Workbook
+from unittest.mock import patch
+from openpyxl import Workbook, load_workbook
+
+from plc_trace.cli import main
+from plc_trace.analysis.step_phases import capture_boundaries
+from plc_trace.output.gen_workstation_xlsx import generate as workbook
 
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.analysis.phase_contracts import CompletionContracts
@@ -230,3 +238,108 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(cell.hyperlink.location,"'步内拆解'!A2")
         self.assertEqual([(r[3],r[5],r[6]) for r in list(book['步内拆解'].values)[1:]],
                          [('动作',24,1),('等待',24,1)])
+
+    def test_public_workbook_replaces_only_the_associated_parent_and_restores_old_plans(self):
+        source = self.root / 'cell.xml'
+        source.write_text(model().replace('9: Permit:=FALSE; Phase:=1;', '9: Permit:=FALSE; Phase:=12; 12: Phase:=1;'))
+        trace = self.root / '20260111000000_00001.csv'
+        # First visit reaches the source destination, the second skips it, the final one has no source route.
+        steps = [1,8,8,8,8,8,8,9,12,1,8,8,8,8,8,8,12,1,8,77]
+        done = {3,4,5,6,7,12,13,14,15}
+        grant = {5,6,7,14,15}
+        trace.write_text('TraceType,Continuous\nSampleTimingType,interval\nIndex,RawTime,Phase:INT,Present:BOOL,Travel.Done:BOOL,Permit:BOOL\n'
+                         + ''.join(f'{i},{1700000000000000000+i*12000000},{s},1,{int(i in done)},{int(i in grant)}\n'
+                                   for i,s in enumerate(steps)))
+        out = self.root / 'delivery'
+        args = ['plc_cli.py','trace','--source',str(source),'--trace',str(trace),'--out',str(out)]
+        with patch('sys.argv', args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            main()
+        def inspect(path):
+            book = load_workbook(path)
+            try:
+                sheet = book['时序拆解']
+                self.assertEqual((sheet.max_column, sheet.cell(2,16).value), (16,'证据链'))
+                data = [row for row in sheet.iter_rows(min_row=3) if row[8].value]
+                target = [(r[3].value,r[8].value,r[9].value,r[6].value) for r in data if
+                          r[8].value.startswith('Phase=8') and r[9].value != 'Phase=77']
+                self.assertEqual(target, [('动作','Phase=8','Travel.Done',24),
+                                          ('等待','Phase=8 AND Travel.Done','Phase=9',24)])
+                phases = [r for r in data if r[9].value == 'Travel.Done' or r[8].value == 'Phase=8 AND Travel.Done']
+                self.assertEqual(phases[1][3].row, phases[0][3].row+1)
+                self.assertEqual([r[13].value for r in phases],[None,1])
+                for r in phases:
+                    self.assertIn('Permit', r[15].value)
+                    link = r[3].hyperlink.location
+                    self.assertEqual(book['步内拆解'].cell(int(link.split('!A')[1]),4).value,r[3].value)
+                raw = {tuple(row[1:3]):row[3:6] for row in list(book['实测跳变'].values)[1:]}
+                self.assertEqual(raw['Phase=8','Phase=9'],(1,1,72))
+                self.assertEqual(raw['Phase=8','Phase=12'],(1,1,72))
+                unknown, = [r for r in data if r[8].value == 'Phase=8' and r[9].value == 'Phase=77']
+                self.assertIsNone(unknown[3].value)
+                return len(data)
+            finally:
+                book.close()
+        size = inspect(next(out.glob('*.xlsx')))
+        stats = json.loads((out/'workflow_status.json').read_bytes())['workstation_xlsx']
+        self.assertEqual((stats['rows'],stats['phase_rows']), (size,2))
+
+        # Old snapshots contain the same evidence, with no capture labels or first-hop column.
+        plan_path = out/'trace_step_phases.json'
+        saved = json.loads(plan_path.read_text())
+        saved['schema'] = 1
+        for plan in saved['branches'].values():
+            for phase in plan['phases']:
+                phase.pop('capture_start')
+                phase.pop('capture_end')
+        plan_path.write_text(json.dumps(saved))
+        obs = out/'trace_branch_observations.csv'
+        with obs.open(encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        with obs.open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.DictWriter(stream, [k for k in rows[0] if k!='首个源码分支'], extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        output = self.root/'restored.xlsx'
+        workbook(str(out/'trace_action_branches.csv'), out=str(output), run=str(out), sheet='trace步序采集表')
+        self.assertEqual(inspect(output), size)
+
+        # A review-only phase still owns a source branch; linking a blank Excel cell
+        # would cause openpyxl to write the hyperlink address as its classification.
+        kinds = out/'trace_step_kinds.json'
+        contents = json.loads(kinds.read_text())
+        record = contents['phase=8']
+        key, = saved['branches']
+        record['exit_kinds'][key]['classification'] = 'mixed'
+        kinds.write_text(json.dumps(contents))
+        saved['branches'][key].update(phases=[], review=['本步反馈归属待核'])
+        plan_path.write_text(json.dumps(saved))
+        workbook(str(out/'trace_action_branches.csv'), out=str(output), run=str(out), sheet='trace步序采集表')
+        book = load_workbook(output, read_only=True)
+        try:
+            source_rows = [r for r in book.active.values if r[8:10] == ('Phase=8','Phase=9')]
+            self.assertTrue(source_rows)
+            self.assertTrue(all(r[3] is None and '反馈归属待核' in r[14] for r in source_rows))
+            self.assertTrue(all(r[3] in ('动作', '等待', None) for r in list(book.active.values)[2:]))
+        finally:
+            book.close()
+        plan_path.unlink()
+        workbook(str(out/'trace_action_branches.csv'), out=str(output), run=str(out), sheet='trace步序采集表')
+        book = load_workbook(output, read_only=True)
+        try:
+            self.assertNotIn('步内拆解', book.sheetnames)
+            self.assertTrue(any(r[8:10] == ('Phase=8','Phase=12') for r in book.active.values))
+        finally:
+            book.close()
+
+    def test_capture_boundaries_keep_prelaunch_grant_and_parallel_feedback(self):
+        # Same command contract, independent permissions on either side of motion.
+        xml = model(CALL.replace('Present', 'Present AND Permit')+CALL.replace('Travel','Lift').replace('Present','Present AND Permit'),
+                    'Present AND Permit AND Travel.Done AND Lift.Done AND Escape', TYPE % 'Lift' + '<variable name="OtherPeer"><type><INT/></type></variable>',
+                    PRODUCER + PRODUCER.replace('Peer','OtherPeer').replace('Permit','Escape')).replace(
+                    '9: Permit:=FALSE;', '9: Permit:=FALSE; Escape:=FALSE;')
+        p = self.plan(xml)
+        phases = list(capture_boundaries(p, 'Phase=8', 'Phase=9'))
+        self.assertEqual([(v['role'],v['capture_start'],v['capture_end']) for v in phases], [
+            ('before','Phase=8','Permit'), ('action','Phase=8 AND Permit','Lift.Done AND Travel.Done'),
+            ('after','Phase=8 AND Lift.Done AND Permit AND Travel.Done','Phase=9')])
+        self.assertIn('Escape', phases[-1]['end'])

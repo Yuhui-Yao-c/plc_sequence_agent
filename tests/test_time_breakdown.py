@@ -107,7 +107,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else '动作')
+                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else None)
                 self.assertEqual(row[4].value, expected or None)
                 self.assertEqual(row[5].value, '注释' if expected else None)
                 self.assertEqual(row[6].value, 207.974)
@@ -134,7 +134,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertIn('XML行', cells[15].value)
             book.close()
 
-    def test_mixed_step_and_conflicting_row_evidence_keep_the_same_class_across_exits(self):
+    def test_mixed_start_needs_branch_evidence_and_legacy_wait_consensus(self):
         starts = ('Line.Phase=8', 'Line.Phase=9', 'Other.Phase=8', 'Phase=8', 'Phase=8')
         pairs = [{'分支ID': str(i), '开始标签': label, '结束标签': label.split('=')[0] + '=' + str(50+i)}
                  for i, label in enumerate(starts)]
@@ -148,8 +148,8 @@ class TimeBreakdownTests(unittest.TestCase):
                                      'other.phase=8': {'classification': 'wait'}}))
             kinds = _step_kinds(tmp, station, descriptions)
             self.assertEqual({label: (kind, review) for label, (kind, _, review) in kinds.items()}, {
-                'line.phase=8': ('动作', False), 'line.phase=9': ('动作', False),
-                'other.phase=8': ('等待', False), 'phase=8': ('动作', True)})
+                'line.phase=8': ('', True), 'line.phase=9': ('动作', False),
+                'other.phase=8': ('等待', False), 'phase=8': ('', True)})
             p.unlink()
             self.assertEqual(_step_kinds(tmp, station, descriptions)['line.phase=8'][0], '等待')
 

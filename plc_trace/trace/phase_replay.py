@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from statistics import median
 
+from plc_trace.analysis.step_phases import capture_boundaries
 from plc_trace.analysis.wait_conditions import operands, truth
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.wait_observations import RecordingReader, spans
@@ -241,14 +242,15 @@ def build_phase_report(run, plans, admitted, outcomes, aliases, path, period):
         timer = replay.timing.get(key)
         owner_tags = sorted({n for expr in timer.concurrent if expr for n in operands(expr)}) if timer else []
         plan = {**plan, 'ownership_channels': owner_tags, 'visits': dict(stat['complete']), 'excluded': dict(stat['excluded']),
-                'missing': sorted(stat['missing']), 'phases': [dict(p) for p in plan['phases']]}
+                'missing': sorted(stat['missing']), 'phases': list(capture_boundaries(plan, f"{plan['channel']}={plan['step']}",
+                                                  f"{plan['channel']}={plan['to']}"))}
         for phase in plan['phases']:
             role = phase['role']
             values = stat['values'][role]
             phase.update(timed=len(values), median_ms=median(values) if values else None,
                          status=dict(stat['status'][role]))
         selected[key] = plan
-    (run/PLAN_FILE).write_text(json.dumps(dict(schema=1, branches=selected, recordings=replay.recordings),
+    (run/PLAN_FILE).write_text(json.dumps(dict(schema=2, branches=selected, recordings=replay.recordings),
                                          ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     return dict(source_exits=len(selected), phases=sum(len(p['phases']) for p in selected.values()),
                 review_exits=sum(bool(p['review']) for p in selected.values()))

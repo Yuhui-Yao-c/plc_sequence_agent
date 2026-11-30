@@ -242,7 +242,11 @@ class WaitIndex:
                                     if c['handshake_peers'] or c['peer_step_controller'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.
             record = dict(classification=report['classification'], signals=list(signals),
-                          exits=[e['id'] for e in report['exits']])
+                          exits=[e['id'] for e in report['exits']],
+                          exit_kinds={e['id']: dict(classification=e['classification'], reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
+                                                   signals=[c['condition'] for c in e['conditions']
+                                                            if c['handshake_peers'] or c['peer_step_controller']])
+                                      for e in report['exits']})
             result[f'{channel}={step}'] = record
             for alias in aliases.get(self.channels[channel], ()):
                 if alias not in self.channels:

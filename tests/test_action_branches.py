@@ -28,6 +28,12 @@ SCENARIO = """CASE Phase OF
 END_CASE;"""
 
 
+def audit_rows(book, title):
+    rows = iter(book[title].values)
+    headers = next(rows)
+    return [dict(zip(headers, row)) for row in rows]
+
+
 class ActionBranchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -184,12 +190,16 @@ class ActionBranchTests(unittest.TestCase):
         book = load_workbook(next(out.glob('*.xlsx')))
         sheet = book['时序拆解']
         rows = {(r[8],r[9]):r for r in sheet.values if r[8] and r[9]}
-        self.assertEqual(rows['Phase=99','Phase=100'][16], '实测跳变')
-        self.assertEqual(rows['Phase=99','Phase=100'][21:23], (1, 0))
+        self.assertEqual(sheet.max_column, 16)
+        self.assertEqual(sheet.cell(2, 16).value, '证据链')
+        raw = audit_rows(book, '实测跳变')
+        item, = [r for r in raw if r['开始标签'] == 'Phase=99']
+        self.assertEqual((item['结束标签'], item['发生次数'], item['有效计时次数']), ('Phase=100', 1, 0))
         self.assertIsNone(rows['Phase=99','Phase=100'][6])
         self.assertEqual(rows['Phase=100','Phase=110'][6],20)
         self.assertIsNone(rows['Phase=100','Phase=120'][6])
-        self.assertEqual(rows['Phase=200','Phase=205'][16],'本次未观测')
+        self.assertTrue(any(r['开始标签'] == 'Phase=200' and r['结束标签'] == 'Phase=205' and r['本次状态'] == '本次未观测'
+                            for r in audit_rows(book, '源码分支')))
         self.assertNotIn(('Phase=300','Phase=310'),rows)
         self.assertEqual(book['实测跳变'].max_row,4)
         self.assertEqual(book['分支待核'].max_row,2)
@@ -235,11 +245,14 @@ class ActionBranchTests(unittest.TestCase):
         data = [dict(zip(rows[1], row)) for row in rows[2:] if row[8]]
         eights = [r for r in data if r['开始标签'] == 'phase=8']
         self.assertEqual({r['结束标签'] for r in eights}, {'phase=9', 'phase=1'})
-        self.assertIn('实测跳变', {r['本次状态'] for r in eights})
+        self.assertEqual(rows[1][-1], '证据链')
+        self.assertTrue(any(r['开始标签'] == 'phase=8' and r['结束标签'] == 'phase=1' for r in audit_rows(book, '实测跳变')))
         for r in eights:
             self.assertEqual((r['动作'], r['等待位标识（1：等待步）']), ('等待', 1))
             self.assertIn('Permit', r['证据链'])
-        self.assertTrue(all(r['动作'] == '动作' for r in data if r['结束标签'] == 'phase=8'))
+        entries = [r for r in data if r['开始标签'] == 'phase=1' and r['结束标签'] == 'phase=8']
+        self.assertTrue(entries)
+        self.assertTrue(all(r['动作'] is None and '分类待核' in r['备注'] for r in entries))
         self.assertTrue(all(row[3] is None for row in rows[2:] if not row[8]))
         self.assertEqual(sum(run['workstation_xlsx']['action_kind_rows'].values()), len(data))
 
@@ -305,10 +318,11 @@ class ActionBranchTests(unittest.TestCase):
         book = load_workbook(next(out.glob('*.xlsx')), read_only=True)
         self.addCleanup(book.close)
         rows = list(book['时序拆解'].values)
-        sampled = {(r[8], r[9]): dict(zip(rows[1], r)) for r in rows[2:] if r[16] == '实测跳变'}
+        raw = {(r['开始标签'], r['结束标签']): r for r in audit_rows(book, '实测跳变') if not r['分支ID']}
+        sampled = {(r[8], r[9]): dict(zip(rows[1], r)) for r in rows[2:] if (r[8], r[9]) in raw}
         for end in (30, 40):
             row = sampled['Phase=10', f'Phase={end}']
-            self.assertEqual((row['动作描述'], row['描述来源'], row['发生次数']), ('夹具夹紧', '注释', 1))
+            self.assertEqual((row['动作描述'], row['描述来源'], raw['Phase=10', f'Phase={end}']['发生次数']), ('夹具夹紧', '注释', 1))
             self.assertIn('10-夹具夹紧', row['证据链'])
         for end in (70, 80):
             row = sampled['Phase=50', f'Phase={end}']
@@ -371,15 +385,15 @@ class ActionBranchTests(unittest.TestCase):
         data = [r for r in list(book['时序拆解'].values)[2:] if r[8] and r[9]]
         def pair(a, b):
             return [r for r in data if (r[8], r[9]) == (f'Phase={a}', f'Phase={b}')]
-        measured = [r for r in data if r[21]]
+        measured = audit_rows(book, '实测跳变')
         self.assertEqual(len(measured), 4)
-        self.assertEqual({(r[8], r[9], r[6], r[21], r[22]) for r in measured}, {
+        self.assertEqual({(r['开始标签'], r['结束标签'], r['中位数时长ms'], r['发生次数'], r['有效计时次数']) for r in measured}, {
             ('Phase=0', 'Phase=10', None, 1, 0), ('Phase=10', 'Phase=110', 20, 1, 1),
             ('Phase=110', 'Phase=120', 10, 1, 1), ('Phase=120', 'Phase=140', 30, 1, 1)})
         self.assertEqual(len(pair(110, 120)), 1)
         self.assertIn('10 → 20 → 100 → 110', pair(10, 110)[0][14])
         self.assertEqual(pair(10, 110)[0][4:6], (None, None))
-        self.assertEqual(pair(10, 110)[0][16], '实测跳变')
+        self.assertIn('Trace 观测', pair(10, 110)[0][15])
         for a, b in ((10, 20), (20, 100), (20, 200), (100, 110)):
             self.assertEqual([r[6] for r in pair(a, b)], [None])
         self.assertEqual([r[6] for r in pair(120, 140)], [30, None])

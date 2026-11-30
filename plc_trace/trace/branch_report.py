@@ -10,6 +10,7 @@ from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import _conditions, _numeric_conditions, step_comment_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.action_branches import BranchIndex, Write
+from plc_trace.trace.phase_replay import association, build_phase_report
 
 BRANCH_FILE = 'trace_action_branches.csv'
 EVIDENCE_FILE = 'trace_branch_evidence.json'
@@ -40,7 +41,7 @@ def row_key(row):
 def observation_display_rows(observations):
     """Keep each measured pair once. An assigned branch already carries that measurement."""
     fields = ('构成要素', '控制器', '证据POU', '开始标签', '结束标签', '分支判定', '跳变来源',
-              '源码步序路径', '所属程序段', '其他写入来源', *TIME_FIELDS)
+              '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', *TIME_FIELDS)
     for row in observations:
         if not row['分支ID']:
             yield {**{key: row.get(key, '') for key in fields}, '描述ID': step_id(row['开始标签']),
@@ -329,14 +330,13 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         comparison.append({**row, **origin_columns(outcome['origin']), '待核写入': detail,
                            '待核出口': '、'.join(f"{e.start} → {e.end} {location(e.site)}" for e in pending),
                            '工况核对信号': '、'.join(signals), '分支判定': outcome['state'], '分支ID': outcome.get('branch', ''),
-                           '候选写点': '、'.join(outcome['candidates'])})
-    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号',
+                           '首个源码分支': association(outcome)[0] or '', '候选写点': '、'.join(outcome['candidates'])})
+    dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支',
               '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
     save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
     (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 3, 'branches': evidence, 'start_steps': start_steps,
                                                 'candidates': links, 'observations': origins},
                                                ensure_ascii=False, indent=1), encoding='utf-8')
-    from plc_trace.trace.phase_replay import build_phase_report
     phases = build_phase_report(run, cached.get('phase_plans', {}), admitted, outcomes,
                                 cached.get('phase_aliases', {}), trace_path, sample_interval_ms)
     return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,

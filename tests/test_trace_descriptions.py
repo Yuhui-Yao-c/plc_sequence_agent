@@ -219,11 +219,11 @@ class TraceDescriptionTests(unittest.TestCase):
             book = load_workbook(stream, read_only=True)
             sheet_rows = {r[8]: r for r in book.active.iter_rows(min_row=3, values_only=True) if r[8]}
             book.close()
-        self.assertEqual(sheet_rows['Step[1]=0'][14], '这条注释指「托盘高度测量」流程。两次采样间可能经过步 10。')
-        self.assertEqual(sheet_rows['Step[2]=20'][14], '这条注释指「极片厚度测量」流程。')
+        self.assertIn('这条注释指「托盘高度测量」流程。两次采样间可能经过步 10。', sheet_rows['Step[1]=0'][14])
+        self.assertIn('这条注释指「极片厚度测量」流程。', sheet_rows['Step[2]=20'][14])
         self.assertIn(first, sheet_rows['Step[1]=0'][15])
         self.assertIn(second, sheet_rows['Step[2]=20'][15])
-        self.assertIsNone(sheet_rows['Step[3]=20'][14])
+        self.assertEqual(sheet_rows['Step[3]=20'][14], '分类待核。缺少可确认职责的源码证据')
 
     def test_source_station_name_is_used_for_csv_and_existing_workbook_export(self):
         from openpyxl import load_workbook

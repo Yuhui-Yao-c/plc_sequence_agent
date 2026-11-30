@@ -18,6 +18,19 @@ def without(expr, keys):
     return expr
 
 
+def capture_boundaries(plan, start, end):
+    """Pair each stage with field collection labels; keep its effective scan predicates intact."""
+    active = source_condition(start)
+    phases = plan['phases']
+    for index, phase in enumerate(phases):
+        if index == len(phases) - 1:
+            yield {**phase, 'capture_start': active.text(), 'capture_end': end}
+        else:
+            milestone = source_condition(plan[{'before': 'before', 'action': 'done'}[phase['role']]])
+            yield {**phase, 'capture_start': active.text(), 'capture_end': milestone.text()}
+            active = combine('and', active, milestone)
+
+
 def source_plan(index, edge, gate, report, effects):
     channel = index.channels[edge.channel]
     step = edge.start
@@ -142,6 +155,7 @@ def source_plan(index, edge, gate, report, effects):
             desc += f'（{position}号位）'
     add('动作', 'action', desc, full_active.text(), boundary.text())
     if post:
-        add('等待', 'after', '动作完成后等待'+permit_text(post), boundary.text(),
+        prefix = '轴到位后等待' if all(c['call'].casefold() == 'axismove' for c in contracts) else '动作完成后等待'
+        add('等待', 'after', prefix+permit_text(post), boundary.text(),
             combine('and', boundary, *post.values()).text())
     return plan

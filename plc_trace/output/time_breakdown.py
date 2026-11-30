@@ -1,4 +1,5 @@
 """Render the entry-one time breakdown. All row facts are keyed by both Trace labels."""
+import csv
 import json
 import re
 from collections import Counter, defaultdict
@@ -15,7 +16,8 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
-from plc_trace.trace.branch_report import EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
+from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_phase_sheet
+from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
 from plc_trace.trace.sample_continuity import GAP_FILE
 from plc_trace.trace.trace_source_evidence import EVIDENCE_FILE, RELATION_TEXT
 
@@ -119,14 +121,13 @@ def _header(ws, proc, digest):
              '动作时间': '模板的独立动作时间。本表记录观测停留时长，见时长（ms）。',
              '完成时间': '多次采集按状态对归并，无法给出单次执行的累计完成时间。',
              '动作描述': '该开始步执行的指令、判断或等待条件。描述来源及源码引用见证据链。',
-             '动作': '按开始标签分类。等待步填「等待」。执行动作、动作与等待并存、直接过渡填「动作」。'
-                   '证据不足的步暂列「动作」，单元格批注及证据链注明待核。分类说明步序职责，实测停留另见时长列。',
-             '时长（ms）': '起始步进入和离开均在同一连续采样段内时才计时。显示完整观测的中位数，单位为毫秒。空白表示没有完整计时。',
+             '动作': '按具体出口及阶段分类。执行指令或直接过渡填「动作」，等待独立许可填「等待」。分类待核的行留空，原因见备注和证据链。',
+             '时长（ms）': '起始步进入和离开均在同一连续采样段内时才计时。显示完整观测的中位数，单位为毫秒。拆行显示阶段自身可计时访问的中位数，缺少同步边界时留空。',
              '目标时长': '目标节拍需要独立的工程定额。',
              '等待位标识（1：等待步）': '「动作」为「等待」时填 1。黄色表示待料，灰色表示堵料，方向依据见证据链。',
              '备注': '只说明本行需要理解或核对的事，例如简短注释指哪个流程、可能的中间步或时长估算。'
                    '空白表示没有额外说明。详细依据见右侧证据链。',
-             '证据链': '按起止标签追溯 Trace 跳变、源码迁移、起始步分类和描述依据。单击有下划线的单元格阅读完整文本。'}
+             '证据链': '按起止标签追溯 Trace 跳变、源码写点、阶段边界和描述依据。单击有下划线的单元格阅读完整文本。'}
     for name, note in notes.items():
         ws.cell(2, cols[name]).comment = Comment(note, 'PLC Trace')
 
@@ -157,13 +158,13 @@ def _evidence(pair, desc, info, audits):
     if 'trace_jumps.csv' in audits and pair.get('样例跳变索引') not in (None, ''):
         capture = pair.get('样例采集ID')
         audit += '，首个跳变' + (f'采集 {capture}，' if capture else '') + f'样本索引 {pair["样例跳变索引"]}'
+    relation = RELATION_TEXT.get(pair.get('源码关系'), '源码关系待核')
     if pair.get('状态') == 'trace_observation':
         details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源')
                    if pair.get(field)]
         parts = list(filter(None, [obs, audit, *details]))
         parts.append('动作描述对应开始标签 ' + start)
     else:
-        relation = RELATION_TEXT.get(pair.get('源码关系'), '源码关系待核')
         loc = '，'.join(s for s in (pair.get('证据POU'), pair.get('证据节点')) if s)
         parts = [obs, audit or '观测依据仅有状态对 CSV，跳变和稳定段台账缺失', relation + (f'〔{loc}〕' if loc else '')]
         if EVIDENCE_FILE in audits:
@@ -381,12 +382,36 @@ def _write_sampling_gaps(book, run):
     ws.auto_filter.ref = f'A2:K{ws.max_row}'
 
 
+def _branch_sheet(book, run):
+    path = Path(run) / BRANCH_FILE
+    if not path.is_file():
+        return
+    sheet = book.create_sheet('源码分支')
+    fields = ('分支ID', '开始标签', '结束标签', '本次状态', '转移条件', '关联实测跳变', '源码位置', '适用工况',
+              '发生次数', '有效计时次数', '中位数时长ms')
+    sheet.append(fields)
+    aliases = {'转移条件': '原始条件', '关联实测跳变': '关联实测'}
+    numeric = {'发生次数': int, '有效计时次数': int, '中位数时长ms': float}
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        for row_index, row in enumerate(csv.DictReader(stream), 2):
+            for col, key in enumerate(fields, 1):
+                value = row.get(aliases.get(key, key))
+                if value and key in numeric:
+                    value = numeric[key](value)
+                _cell(sheet, row_index, col, value if value != '' else None)
+    for cell in sheet[1]:
+        cell.fill = FILLS['表头']
+        sheet.column_dimensions[cell.column_letter].width = 54 if cell.value in ('源码位置', '转移条件', '适用工况') else 23
+    sheet.freeze_panes = 'D2'
+    sheet.auto_filter.ref = sheet.dimensions
+
+
 def _observation_sheets(book, run, rows):
     candidates = json.loads((Path(run) / BRANCH_EVIDENCE).read_text(encoding='utf-8'))['candidates']
     fields = ('构成要素', '开始标签', '结束标签', '发生次数', '有效计时次数', '中位数时长ms',
               '分支判定', '样例采集ID', '样例跳变索引', '分支ID')
     for title, selected, headers in (
-            ('实测跳变', rows, (*fields, '跳变来源', '源码步序路径', '所属程序段', '其他写入来源')),
+            ('实测跳变', rows, (*fields, '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支')),
             ('分支待核', (r for r in rows if r['分支判定'] != '分支已观测' or r['待核出口']),
              (*fields[:7], '跳变来源','源码步序路径','所属程序段','候选写点及位置', '待核出口', '工况核对信号','其他写入来源'))):
         ws = book.create_sheet(title)
@@ -437,29 +462,74 @@ def _step_kinds(run, station_blocks, descriptions):
                 if pair.get('状态') != 'trace_observation':
                     desc = descriptions.get(pair.get('分支ID') or (start, end), {})
                     bases.add(desc['等待依据'] if _wait_role(desc) else '')
-    reasons = {'wait': '源码判定为等待步', 'mixed': '源码判定动作与等待并存',
-               'action': '源码含执行器指令', 'transition': '源码判定为直接过渡'}
+    reasons = {'wait': ('等待', '源码判定为等待'), 'action': ('动作', '源码含执行器指令'),
+               'transition': ('动作', '源码判定为直接过渡')}
+    review_text = {'wait_or_entry_check_undetermined': '无法区分等待条件与入步确认',
+                   'unclassified_call': '调用职责待核', 'incomplete_guard': '出口条件不完整',
+                   'competing_write': '存在竞争写入'}
     result = {}
-    for label, bases in row_evidence.items():
-        verdict = source.get(label, {})
-        kind = verdict.get('classification')
+
+    def verdict(item, bases=()):
+        kind = item.get('classification')
         if kind in reasons:
-            value = '等待' if kind == 'wait' else '动作'
-            note = reasons[kind]
-        elif bases and '' not in bases:
-            value, note = '等待', '本步交付行的等待依据一致：' + ' / '.join(sorted(bases))
+            value, note = reasons[kind]
+        elif kind != 'mixed' and bases and '' not in bases:
+            value, note = '等待', '等待依据 ' + ' / '.join(sorted(bases))
         else:
-            value = '动作'
-            note = '分类待核，暂列动作。' + ('已定位的源码出口不足以区分等待与确认。' if verdict else '未取得本步唯一的源码分类。')
-        if signals := verdict.get('signals'):
+            value = ''
+            why = [review_text.get(r, r) for r in item.get('reasons', ())]
+            reason = '动作和等待的归属或边界尚待确认' if kind == 'mixed' else '缺少可确认职责的源码证据'
+            note = '分类待核。' + ('、'.join(why) or reason)
+        if signals := item.get('signals'):
             note += '。关联许可或对端步序 ' + '、'.join(signals)
-        if exits := verdict.get('exits'):
-            note = note.rstrip('。') + '。源码写点 ' + '、'.join(exits)
-        result[label] = value, note, kind not in reasons and value == '动作'
+        return value, note, not value
+
+    for label, bases in row_evidence.items():
+        item = source.get(label, {})
+        result[label] = verdict(item, bases)
+        if result[label][2] and item.get('classification') == 'mixed':
+            details = dict.fromkeys(reason for branch in item.get('exit_kinds', {}).values()
+                                    for reason in branch.get('reasons', ()))
+            if details:
+                result[label] = ('', result[label][1] + '。候选出口待核项 ' +
+                                 '、'.join(review_text.get(r, r) for r in details), True)
+        for ident, branch in item.get('exit_kinds', {}).items():
+            result[ident] = verdict(branch)
     return result
 
 
-def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, observations=None):
+def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
+    start, end = pair['开始标签'], pair['结束标签']
+    branch = pair.get('分支ID') or pair.get('首个源码分支')
+    if plan and has_split(plan):
+        for phase in plan['phases']:
+            kind = phase['kind']
+            note = timing_note(plan, phase)
+            chain = f"阶段 {phase['id']}\n{phase_evidence(plan, phase)}\n有效计时 {phase['timed']} 次。{note}"
+            yield {'动作': kind, '动作描述': phase['description'], '描述来源': '源码逻辑',
+                   '时长（ms）': phase['median_ms'], '开始标签': phase['capture_start'], '结束标签': phase['capture_end'],
+                   '等待位标识（1：等待步）': 1 if kind == '等待' else None, '证据链': chain,
+                   '备注': note, 'link': phase['id'], 'wait_role': '等待' if kind == '等待' else ''}
+        return
+
+    kind, basis, pending = kinds.get(branch, kinds[start.casefold()])
+    if plan and not plan['review'] and len(plan['phases']) == 1:
+        kind, basis, pending = plan['phases'][0]['kind'], '本出口已绑定执行指令和完成反馈', False
+    if pending and plan and plan['review']:
+        basis = '分类待核。' + '。'.join(plan['review'])
+    role = (_wait_role(desc) or '等待') if kind == '等待' else ''
+    remark = _remark(pair, desc, info, owner, role) or ''
+    if pending:
+        remark = '。'.join(filter(None, [remark.rstrip('。'), basis]))
+    duration = pair.get('中位数时长ms', '')
+    yield {'动作': kind or None, '动作描述': desc.get('动作描述') or None, '描述来源': _origin(desc) or None,
+           '时长（ms）': float(duration) if duration not in (None, '') else None,
+           '开始标签': start, '结束标签': end, '等待位标识（1：等待步）': 1 if role else None,
+           '备注': remark or None, '证据链': _evidence(pair, desc, info, audits) + f'\n动作分类 {basis}',
+           'link': pair.get('分支ID'), 'wait_role': role, 'pending': basis if pending else ''}
+
+
+def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, observations=None, plans=None):
     book = Workbook()
     sheet = book.active
     _header(sheet, proc, digest)
@@ -467,12 +537,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     columns = COLUMNS
     if branch_mode:
         sheet['A1'].comment = Comment(f'{proc}。源码分支文件 SHA256 前16位 {digest}。实测次数和时长可逐行核对「实测跳变」。', 'PLC Trace')
-        columns += (('本次状态', 27), ('转移条件', 52), ('关联实测跳变', 30), ('源码位置', 52), ('适用工况', 45),
-                    ('发生次数', 14), ('有效计时次数', 16))
-        for col, (heading, width) in enumerate(columns[len(COLUMNS):], len(COLUMNS) + 1):
-            cell = _cell(sheet, 2, col, heading)
-            cell.fill = FILLS['表头']
-            sheet.column_dimensions[cell.column_letter].width = width
+    plans = plans or {}
     audits = {name for name in ('trace_jumps.csv', 'trace_segments.csv', EVIDENCE_FILE) if (Path(run) / name).is_file()}
     manifest = Path(run) / 'workflow_manifest.json'
     native_source = False
@@ -491,7 +556,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     station_blocks, components = _component_blocks(groups, owners)
     review_rows = b_rows = measured = 0
     kinds = _step_kinds(run, station_blocks, descriptions)
-    waits, kind_counts = Counter(), Counter()
+    waits, kind_counts, main_sources = Counter(), Counter(), Counter()
     kind_review_rows = 0
     phase_links = {}
     r = 3
@@ -515,54 +580,42 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                     desc = {'动作描述': action_text(info['description'], start), '描述状态': '源码注释',
                             '描述来源': info['description_source'], '证据': annotation_evidence_text(info),
                             '注释补充': annotation_supplement(info), '等待判定': role, '等待依据': ref}
-                text = desc.get('动作描述', '')
-                status = desc.get('描述状态', '')
-                origin = _origin(desc)
-                b_rows += int(origin == 'LLM')
-                kind, basis, pending = kinds[start.casefold()]
-                kind_counts[kind] += 1
-                kind_review_rows += int(pending)
-                role = (_wait_role(desc) or '等待') if kind == '等待' else ''
-                if role:
-                    waits[role] += 1
-                review = pair.get('源码关系') != 'direct' or status != '源码注释'
-                review_rows += int(review)
-                duration = pair.get('中位数时长ms', '')
-                ms = float(duration) if duration != '' else None
-                if ms is not None:
-                    total = (total or 0) + ms
-                    measured += 1
-                else:
-                    missing_times += 1
-                chain = _evidence(pair, desc, info, audits) + f'\n起始步分类 {start}　{kind}。{basis}'
-                values = {'动作': kind, '动作描述': text or None, '描述来源': origin or None, '时长（ms）': ms,
-                          '开始标签': start, '结束标签': end, '等待位标识（1：等待步）': 1 if role else None,
-                          '备注': _remark(pair, desc, info, annotation_owners.get(key), role), '证据链': chain}
-                if branch_mode:
-                    values.update({'本次状态': pair['本次状态'], '转移条件': pair['原始条件'], '关联实测跳变': pair['关联实测'],
-                                   '源码位置': pair['源码位置'], '适用工况': pair['适用工况']})
-                    for field in ('发生次数', '有效计时次数'):
-                        if pair[field] != '':
-                            values[field] = int(pair[field])
-                for col, (heading, width) in enumerate(columns, 1):
-                    value = values.get(heading)
-                    cell = _cell(sheet, r, col, value)
-                    if branch_mode and heading == '动作' and pair.get('分支ID'):
-                        phase_links[pair['分支ID']] = cell
-                    if col >= 4 and role in ('待料', '堵料'):
-                        cell.fill = FILLS[role]
-                    if heading in ('动作时间', '完成时间', '时长（ms）', '目标时长'):
-                        cell.number_format = '0.00##'
-                    if heading in ('动作描述', '备注', '证据链', '转移条件', '关联实测跳变', '源码位置', '适用工况'):
-                        cell.alignment = LEFT
-                    if heading == '描述来源' and origin == 'LLM':
-                        cell.font = RED
-                    if heading == '动作' and pending:
-                        cell.comment = Comment(basis, 'PLC Trace')
-                    if isinstance(value, str) and ('\n' in value or _width(value) > width - 1):
-                        _details(book, cell, start, end, heading, value)
-                sheet.row_dimensions[r].height = STEP_HEIGHT
-                r += 1
+                plan = plans.get(pair.get('分支ID'))
+                for values in _delivery_rows(pair, desc, info, audits, annotation_owners.get(key), kinds, plan):
+                    start, end = values['开始标签'], values['结束标签']
+                    origin, role, ms = values['描述来源'], values['wait_role'], values['时长（ms）']
+                    kind_counts[values['动作'] or '待核'] += 1
+                    kind_review_rows += int(bool(values.get('pending')))
+                    b_rows += int(origin == 'LLM')
+                    main_sources[origin or '待核'] += 1
+                    review_rows += int(bool(values.get('pending')) or
+                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin != '注释')))
+                    if role:
+                        waits[role] += 1
+                    if ms is None:
+                        missing_times += 1
+                    else:
+                        measured += 1
+                        total = (total or 0) + ms
+                    for col, (heading, width) in enumerate(columns, 1):
+                        value = values.get(heading)
+                        cell = _cell(sheet, r, col, value)
+                        if heading == '动作' and value and values['link']:
+                            phase_links[values['link']] = cell
+                        if col >= 4 and role in ('待料', '堵料'):
+                            cell.fill = FILLS[role]
+                        if heading in ('动作时间', '完成时间', '时长（ms）', '目标时长'):
+                            cell.number_format = '0.00##'
+                        if heading in ('动作描述', '备注', '证据链'):
+                            cell.alignment = LEFT
+                        if heading == '描述来源' and origin == 'LLM':
+                            cell.font = RED
+                        if heading == '动作' and values.get('pending'):
+                            cell.comment = Comment(values['pending'], 'PLC Trace')
+                        if isinstance(value, str) and ('\n' in value or _width(value) > width - 1):
+                            _details(book, cell, start, end, heading, value)
+                    sheet.row_dimensions[r].height = STEP_HEIGHT
+                    r += 1
             # For an unsplit station the template's merged group includes its total.
             last = r if len(blocks) == 1 else r - 1
             name, scope = components[station, channel, owner]
@@ -594,11 +647,13 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         sheet.row_dimensions[r].height = 13.8
         r += 1
     if branch_mode:
-        from plc_trace.output.step_phases import write_phase_sheet
-        write_phase_sheet(book, run, phase_links)
+        write_phase_sheet(book, run, phase_links, plans)
         _observation_sheets(book, run, observations)
+        _branch_sheet(book, run)
     _write_sampling_gaps(book, run)
     book.save(out)
-    return {'trace_review_rows': review_rows, 'b_desc_rows': b_rows,
+    return {'rows': sum(kind_counts.values()), 'phase_rows': sum(len(p['phases']) for p in plans.values()
+                                                                if has_split(p) and p['phases'][0]['id'] in phase_links),
+            'main_description_sources': dict(main_sources), 'trace_review_rows': review_rows, 'b_desc_rows': b_rows,
             'trace_duration_backfilled': measured > 0, 'wait_rows': dict(waits),
             'action_kind_rows': dict(kind_counts), 'action_kind_review_rows': kind_review_rows}

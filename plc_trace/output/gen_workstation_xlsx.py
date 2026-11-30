@@ -21,6 +21,7 @@ import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
+from plc_trace.output.step_phases import has_split, read_phase_plans, restore_first_hops
 from plc_trace.output.time_breakdown import restore_annotation_details, write_breakdown
 from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations
 from plc_trace.trace.trace_source_evidence import read_trace_evidence
@@ -407,9 +408,17 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
         desc_stats = dd['描述来源'].value_counts().to_dict()
     df = pd.read_csv(prediction, dtype=str, encoding='utf-8-sig')
     observations = None
+    plans = {}
     if branch_mode:
         observations = read_observations(run)
-        measured = pd.DataFrame.from_records(observation_display_rows(observations))
+        labels = {ident: (start, end) for ident, start, end in
+                  df[['分支ID', '开始标签', '结束标签']].itertuples(index=False, name=None)}
+        plans = read_phase_plans(run, labels)
+        splits = {i for i in df['分支ID'].dropna() if i in plans and has_split(plans[i])}
+        if splits:
+            restore_first_hops(observations, run)
+        measured = pd.DataFrame.from_records(
+            row for row in observation_display_rows(observations) if row['首个源码分支'] not in splits)
         if not measured.empty:
             df = pd.concat([measured, df], ignore_index=True)
     for col in ('开始标签', '结束标签'):
@@ -469,8 +478,8 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
         if needs_annotation_details and not branch_mode:
             restore_annotation_details(evidence, desc_map)
             desc_stats = pd.Series([d.get('描述来源', '') for d in desc_map.values()], dtype=str).value_counts().to_dict()
-        rendered = write_breakdown(workstations, desc_map, out, proc_name, sha16, run, evidence, observations=observations)
-        return {'proc_name': proc_name, 'rows': len(df), 'action_variable_rows': hits,
+        rendered = write_breakdown(workstations, desc_map, out, proc_name, sha16, run, evidence, observations=observations, plans=plans)
+        return {'proc_name': proc_name, 'action_variable_rows': hits,
                 'workstation_groups': workstations.ngroups, 'group_by': group_by,
                 'desc_sources': desc_stats, 'source_sha16': sha16, 'amap_keys': 0, 'out': out,
                 'b_tier_pending': any(d.get('描述状态') in ('B档待处理', 'B档待修订') for d in desc_map.values()),

@@ -13,7 +13,7 @@ INDEX_FILE = 'source_branch_index.json'
 
 def write_index(source, run, reuse=None):
     source = Path(source)
-    stamp = {'schema': 5, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
+    stamp = {'schema': 6, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
     def digest(records):
         data = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(data.encode('utf-8')).hexdigest()
