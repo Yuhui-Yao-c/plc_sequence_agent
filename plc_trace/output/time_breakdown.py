@@ -18,6 +18,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from plc_trace.analysis.step_duty import Duty, exit_duty, heading_duty, provisional
 from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
+from plc_trace.output.process_stages import read_stages, stage_rows, write_sheets
 from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_coverage_sheet, write_phase_sheet
 from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
 from plc_trace.trace.sample_continuity import GAP_FILE
@@ -261,18 +262,29 @@ def _row_owners(info, native_source):
     return unique(next((tier for tier in tiers if tier), ())), unique(annotations)
 
 
-def _component_blocks(groups, row_owners):
+def _component_blocks(groups, row_owners, stages=None):
     """Split only at a channel or ownership change; retain the existing order of observed pairs."""
     station_blocks = []
     components = {}
+    stages, displayed = stages or {}, set()
     for station, rows in groups:
         blocks = []
         channels = sorted(rows.groupby('_步序变量', sort=False), key=lambda group: _channel_sort(group[0]))
         for channel, records in channels:
             pairs = records.fillna('').to_dict('records')
-            for owner, batch in groupby(pairs, key=lambda p: row_owners.get(p.get('分支ID') or (p['开始标签'], p['结束标签']))):
+            visible = []
+            for pair in pairs:
+                label = pair['开始标签'].casefold()
+                if label in stages:
+                    if label in displayed:
+                        continue
+                    pair['_visit_stage'] = label
+                    displayed.add(label)
+                visible.append(pair)
+            for owner, batch in groupby(visible, key=lambda p: row_owners.get(p.get('分支ID') or (p['开始标签'], p['结束标签']))):
                 blocks.append((channel, owner, list(batch)))
-        station_blocks.append((station, blocks))
+        if blocks:
+            station_blocks.append((station, blocks))
         for channel, owner, _ in blocks:
             label = station if len(blocks) == 1 else f'{station}\n{channel}'
             scope = ''
@@ -552,7 +564,8 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
             choices = {owners.get(ident) for ident in row['候选写点'].split('、')}
             if len(choices) == 1:
                 owners[row['开始标签'], row['结束标签']] = choices.pop()
-    station_blocks, components = _component_blocks(groups, owners)
+    stages = read_stages(run) if branch_mode else {}
+    station_blocks, components = _component_blocks(groups, owners, stages)
     review_rows = b_rows = measured = 0
     kind_file = Path(run) / STEP_KINDS_FILE
     kinds = json.loads(kind_file.read_text(encoding='utf-8')) if kind_file.is_file() else {}
@@ -582,7 +595,10 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                             '描述来源': info['description_source'], '证据': annotation_evidence_text(info),
                             '注释补充': annotation_supplement(info), '等待判定': role, '等待依据': ref}
                 plan = plans.get(pair.get('分支ID'))
-                for values in _delivery_rows(pair, desc, info, audits, annotation_owners.get(key), kinds, plan):
+                stage = stages.get(pair.get('_visit_stage'))
+                rendered = (stage_rows(stage) if stage else
+                            _delivery_rows(pair, desc, info, audits, annotation_owners.get(key), kinds, plan))
+                for values in rendered:
                     start, end = values['开始标签'], values['结束标签']
                     origin, role, ms = values['描述来源'], values['wait_role'], values['时长（ms）']
                     kind_counts[values['动作']] += 1
@@ -650,6 +666,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         r += 1
     if branch_mode:
         write_phase_sheet(book, run, phase_links, plans)
+        write_sheets(book, run, stages, phase_links)
         _observation_sheets(book, run, observations)
         _branch_sheet(book, run)
         write_coverage_sheet(book, run)
@@ -657,6 +674,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     book.save(out)
     return {'rows': sum(kind_counts.values()), 'phase_rows': sum(len(p['phases']) for p in plans.values()
                                                                 if has_split(p) and p['phases'][0]['id'] in phase_links),
+            'visit_groups': len(stages), 'visit_decisions': sum(bool(s['decision']) for s in stages.values()),
             'main_description_sources': dict(main_sources), 'trace_review_rows': review_rows, 'b_desc_rows': b_rows,
             'trace_duration_backfilled': measured > 0, 'wait_rows': dict(waits),
             'action_kind_rows': dict(kind_counts), 'action_kind_sources': dict(levels),

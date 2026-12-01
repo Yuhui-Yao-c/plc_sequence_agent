@@ -50,6 +50,7 @@ def _trace_inputs(src, trace, args):
      'source': str(src), 'source_sha256': fingerprint(src),
      'trace': str(trace), 'trace_sha256': trace_input_digest(trace),
      'branch_index_sha256': fingerprint(Path(args.branch_index)) if args.branch_index else None,
+     'decision_reference_sha256': fingerprint(Path(args.decision_reference)) if getattr(args, 'decision_reference', None) else None,
      'description_schema': SCHEMA, 'pipeline_sha256': pipeline_fingerprint(),
      'options': {name: getattr(args, name) for name in ('batch_size', 'pattern', 'proc_name', 'sample_interval_ms')},
  }
@@ -75,6 +76,12 @@ def _run_trace_mode(src,out,args):
   raise FileNotFoundError(f'PLC源码不存在：{src}')
  if not trace.exists():
   raise FileNotFoundError(f'Trace输入不存在：{trace}')
+ reference = getattr(args, 'decision_reference', None)
+ if reference:
+  from plc_trace.trace.process_visits import reference_targets
+  if Path(reference).resolve().is_relative_to(out):
+   raise ValueError('人工判断终点文件须位于本次输出目录之外')
+  reference_targets(reference)
  if args.branch_index and Path(args.branch_index).resolve().is_relative_to(out):
   raise ValueError('复用索引须位于本次输出目录之外')
  if any(p.is_relative_to(out) for p in (src,trace,Path(args.source).absolute(),Path(args.trace).absolute())):
@@ -113,7 +120,8 @@ def _run_trace_mode(src,out,args):
    from plc_trace.trace.trace_to_pairs import generate as gen_trace_pairs
    trace_stats = gen_trace_pairs(str(trace),str(out),source=str(src),pattern=args.pattern,
                                  proc_name=args.proc_name,
-                                 sample_interval_ms=args.sample_interval_ms, action_branches=True, branch_index=args.branch_index)
+                                 sample_interval_ms=args.sample_interval_ms, action_branches=True, branch_index=args.branch_index,
+                                 decision_reference=getattr(args, 'decision_reference', None))
    stats.update({k: trace_stats[k] for k in _TRACE_STATS})
    stage = 'description'
    print('Trace [4/4] 准备动作描述批次', file=sys.stderr, flush=True)
@@ -146,6 +154,8 @@ def _run_trace_mode(src,out,args):
    stats['status'] = 'prepared_b_tier_pending'
   elif (stats['action_branches']['review_pairs'] or stats['review_count'] or stats['description_review_count'] or stats['channel_gap_count']
         or stats['pairs_without_valid_duration'] or stats['common_gap_count']
+        or stats['action_branches'].get('process_stages', {}).get('timing_disagreements')
+        or stats['action_branches'].get('process_stages', {}).get('unmatched_references')
         or stats['workstation_xlsx']['action_kind_review_rows'] or stats['workstation_xlsx']['action_kind_route_review_rows']):
    stats['status'] = 'done_with_review'
   else:
@@ -216,6 +226,7 @@ def main():
  sub=p.add_subparsers(dest='mode',required=True)
  x=sub.add_parser('trace',help='trace步序采集模式：trace跳变→状态对→A/B档动作描述→交付表')
  x.add_argument('--source',required=True,help='PLC源码XML路径（用于动作变量映射/步注释/工位身份）')
+ x.add_argument('--decision-reference',help='可选 JSON 文件，按完整起步标签指定人工判断终值，用于逐访问对照')
  x.add_argument('--branch-index',help='可选，复用同版源码和解析程序生成的 source_branch_index.json')
  x.add_argument('--trace',required=True,help='trace输入：TwinCAT .trace文件 / Sysmac CSV表 / Sysmac采集目录')
  x.add_argument('--sample-interval-ms',type=float,help='已知固定采样周期(ms)，可用于识别异常间隔及重建精度不足的 Sysmac 时间')

@@ -21,6 +21,8 @@ mode: primary
 
 ## 采集工作流的两个入口
 
+入口一核验等待访问时，按同一采集、连续段、通道和访问 ID 对照 `trace_process_visits.jsonl`。主表归并父步的多个采样去向，并把同一次离步事件传给已验证的复核回路。通过 `trace_process_stages.json` 回查正常写点、其他写源和各流程条件。采样首个可见后续步与实际选择分别报告。若给定人工终值集合，用 `--decision-reference` 单独核对。
+
 ### 入口一　Trace 步序采集
 
 **输入**　`源码路径 Trace路径 -t [-output 输出根目录]`

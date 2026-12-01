@@ -17,6 +17,7 @@ from plc_trace.source.plcopen_trace_control import _conditions, _numeric_conditi
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.action_branches import BranchIndex, Write
 from plc_trace.trace.phase_replay import build_phase_report
+from plc_trace.trace.process_visits import build_process_report
 
 BRANCH_FILE = 'trace_action_branches.csv'
 EVIDENCE_FILE = 'trace_branch_evidence.json'
@@ -268,7 +269,7 @@ def observation_reading(selected, supported, fact, base, label):
             'description_source': 'A档(注释与分支采样)' if supported else 'A档(注释与分支条件)'}
 
 
-def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None):
+def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None, decision_reference=None):
     from plc_trace.trace.trace_to_pairs import PAIR_FIELDS
     run = Path(run)
     observations = {}
@@ -473,7 +474,9 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             gaps = cached['unpaired_writes']
             dump_rows(run / UNPAIRED_FILE, UNPAIRED_FIELDS, gaps)
             phases['coverage']['other_write_sites'] = dict(Counter(r['写点核对'] for r in gaps))
-    return {'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
+    process = build_process_report(run, index, observations, cached, names, start_notes, outcomes,
+                                   trace_path, sample_interval_ms, events_file=EVENTS_FILE, reference=decision_reference)
+    return {'process_stages': process, 'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
             'visit_attribution': dict(sum((Counter(v) for v in visits.counts.values()), Counter())),
             'origins':dict(Counter(o['kind'] for o in origins)),
             'observations_by_state': dict(Counter(v['state'] for v in outcomes.values())),

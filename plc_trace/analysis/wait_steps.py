@@ -243,7 +243,7 @@ class WaitIndex:
                 result[next(iter(channels))].add(name)
         return result
 
-    def delivery_kinds(self, phase_plans=None, coverage=None, branch_semantics=None):
+    def delivery_kinds(self, phase_plans=None, coverage=None, branch_semantics=None, process_facts=None):
         """Compact source verdicts by complete starting label for a Trace workbook."""
         aliases = self.trace_aliases()
         result = {}
@@ -260,6 +260,12 @@ class WaitIndex:
             signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
                                     if c['handshake_peers'] or c['peer_step_controller'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.
+            if process_facts is not None:
+                relay_tags = {name for signal in signals for name in operands(source_condition(signal))}
+                process_facts[f'{channel}={step}'] = dict(
+                    guards={e.write.id: e.condition.text() for e in analysis.exits},
+                    effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
+                                                       if n in relay_tags and ws})
             record = dict(classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),

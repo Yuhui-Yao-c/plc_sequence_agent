@@ -14,7 +14,7 @@ INDEX_FILE = 'source_branch_index.json'
 
 def write_index(source, run, reuse=None):
     source = Path(source)
-    stamp = {'schema': 8, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
+    stamp = {'schema': 9, 'source': fingerprint(source), 'pipeline': pipeline_fingerprint()}
     def digest(records):
         data = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(data.encode('utf-8')).hexdigest()
@@ -43,7 +43,9 @@ def write_index(source, run, reuse=None):
         records['phase_coverage'] = {}
         records['phase_aliases'] = {name: sorted(values) for name, values in waits.trace_aliases().items()}
         records['branch_semantics'] = {}
-        records['step_kinds'] = waits.delivery_kinds(records['phase_plans'], records['phase_coverage'], records['branch_semantics'])
+        records['process_facts'] = {}
+        records['step_kinds'] = waits.delivery_kinds(records['phase_plans'], records['phase_coverage'],
+                                                   records['branch_semantics'], records['process_facts'])
         # Discovery can recover a write even when the phase reader cannot expand
         # its surrounding logic. It still belongs in the source-wide audit.
         from plc_trace.trace.action_branches import Write
