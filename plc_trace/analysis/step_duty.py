@@ -81,7 +81,9 @@ def exit_duty(item, start, *, only_exit=False):
     commands = list(dict.fromkeys(e['kind'] for e in effects if e['role'] == 'actuator_command'))
     issues = [REASONS.get(r, r) for r in item.get('review_reasons', item.get('reasons', ()))]
     issues.extend(plan.get('review', ()))
-    if phases:
+    if fact := item.get('reading'):
+        duty = Duty(fact['kind'], fact['basis'])
+    elif phases:
         duty = Duty(phases[0]['kind'], '起始阶段已绑定本步命令及其边界' if len(phases) > 1 else '本出口已绑定执行指令和完成反馈')
         if plan.get('remaining') not in (None, '', 'TRUE'):
             issues.append('完成反馈之外的门控是否造成独立等待待核')

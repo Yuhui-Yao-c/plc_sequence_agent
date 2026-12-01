@@ -76,11 +76,13 @@ def branch_reading(profile, base, prior=None, *, inferred=False, repeated_note=F
             return None
         text = heading + '步骤按出口条件放行（' + qualifier + '）'
         proof_kind = 'guard'
-    elif profile['timer_differs']:
+    elif profile['timer_differs'] or profile.get('timer_qualifier'):
         text = topic + '通过定时分支放行'
         presets = list(dict.fromkeys(t['preset'] for t in profile['timers']))
         if 0 < len(presets) <= 3 and all(re.fullmatch(r'(?:TIME|T)#[0-9a-z_.]+', v, flags=re.I) for v in presets):
             text += '（预置 ' + '、'.join(presets) + '）'
+        if trigger := profile.get('timer_qualifier'):
+            text += '，定时条件含 ' + trigger
         proof_kind = 'timer'
     elif condition and profile.get('has_timer_alternative'):
         text = topic + '按放行条件判断（' + (qualifier if partial else condition) + '）'

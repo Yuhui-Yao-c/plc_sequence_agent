@@ -18,6 +18,8 @@ def coverage_record(channel, step, exit):
     calls = [e for e in exit['compatible_effects'] if e['role'] in ('actuator_command', 'source_call')]
     reasons = plan.get('review', ())
     feedback = plan.get('done', '')
+    fact = exit.get('reading') or {}
+    requests = fact.get('pairs', ())
     if len(plan.get('phases', ())) > 1:
         verdict, reason = '已拆分', '动作反馈及独立放行均已绑定'
     elif reasons:
@@ -27,6 +29,10 @@ def coverage_record(channel, step, exit):
             verdict, reason = '附加门控待核', '已绑定本步反馈，其余门控是否构成独立等待尚无证明'
         else:
             verdict, reason = '仅动作边界', '出口已由本步命令使能及完成反馈解释'
+    elif requests:
+        verdict, reason = '仅动作边界', fact['basis']
+    elif fact.get('kind') == '等待':
+        verdict, reason = '等待出口', fact['basis']
     elif calls:
         verdict, reason = '完成边界待核', '本步有调用，未证明其完成反馈构成此出口的必要边界'
     elif exit['classification'] == 'wait':
@@ -37,9 +43,13 @@ def coverage_record(channel, step, exit):
         verdict, reason = '未见本步调用', '在此出口的兼容路径上未识别本步调用'
     if feedback and not plan.get('phases') and not reasons:
         raise ValueError('已绑定完成条件的出口缺少阶段或待核原因')
+    call_sites = [f"{e['kind']} @ {e['source']['source_line']}" for e in calls]
+    if requests:
+        call_sites.extend(f"{p['request']} @ {p['source']['source_line']}" for p in requests)
+        feedback = ' AND '.join(p['feedback'] for p in requests)
     return {'分支ID': exit['id'], '控制器': channel, '起步': step, '目标步': exit['to'],
             '拆分核对': verdict, '依据或待核原因': reason,
-            '本步调用': '、'.join(f"{e['kind']} @ {e['source']['source_line']}" for e in calls),
+            '本步调用': '、'.join(call_sites),
             '动作完成条件': feedback, '动作前许可': plan.get('before', ''), '动作后许可': plan.get('after', ''),
             '其余门控': plan.get('remaining', ''), '完整出口条件': plan.get('exit_guard') or exit['guard'],
             '程序段': exit['source']['scope'], 'XML行': exit['source']['source_line']}

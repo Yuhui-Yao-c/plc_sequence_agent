@@ -234,6 +234,7 @@ class _SourceScan:
         self.type_bodies = set()
         self.type_spellings = {}
         self.members = defaultdict(set)
+        self.overlapping_types = set()
         self.declaration_sites = {}
         self.input_addresses = {}
         self.private_storage = set()
@@ -307,6 +308,9 @@ class _SourceScan:
                     frames.append(_Frame(tag, unit, parent.body or tag in {'body', 'bodycontent'},
                                          parent.comment or tag in _XML_COMMENTS,
                                          name if tag == 'datatypedecl' else parent.type_name))
+                    if (parent.type_name and tag == 'userdefinedtypespec'
+                            and node.get('overlap', '').lower() == 'true'):
+                        self.overlapping_types.add(parent.type_name.casefold())
                     if self.matcher is None and (tag == 'functionblock' or
                             tag == 'pou' and node.get('pouType', '').casefold() == 'functionblock'):
                         fb_definition = node

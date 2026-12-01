@@ -71,6 +71,9 @@ def binding_of(var,scope,pou):
     # Qualified and array globals are common; unresolved simple scalars stay scoped.
     return scope.split('::')[0] if '.' not in var and '[' not in var else ''
 
+DATA_ENO = {'ARYTOSTRING', 'LEN'}
+
+
 class NativeWireError(ValueError):
     pass
 
@@ -91,7 +94,12 @@ class NativeRung:
         self.rung=rung;self.nodes=list(rung);self.ports={};self.duplicates=set()
         self.node_ids={id(n):f'node:{i};line:{n.sourceline or 0}' for i,n in enumerate(self.nodes)}
         self.memo={};self.active=set();self.visited=set()
+        self.contact_writes=defaultdict(list)
         for n in self.nodes:
+            if kind(n) in ('Coil', 'DataSink'):
+                target = n.get('operand') or n.get('identifier')
+                if target:
+                    self.contact_writes[target.casefold()].append(n)
             for cp in n.iter():
                 if local(cp)!='ConnectionPointOut' or not cp.get('connectionPointOutId'):continue
                 key=cp.get('connectionPointOutId');par=cp.getparent()
@@ -162,6 +170,21 @@ class NativeRung:
                     e=combine('and',e,signal)
                 elif k=='Contact':
                     a=boolean_operand(n.get('operand',''))
+                    operand=n.get('operand','')
+                    writes=self.contact_writes.get(operand.casefold(), ())
+                    if writes:
+                        # Two reads separated by a possible assignment need
+                        # distinct values. Sibling power paths can write too.
+                        upstream, _ = self.ancestors(self.input_cp(n))
+                        earlier = [p for p in upstream if kind(p)=='Contact'
+                                   and p.get('operand','').casefold()==operand.casefold()]
+                        changes = [w for w in writes if earlier and
+                                   set(earlier).intersection(self.ancestors(self.input_cp(w))[0])]
+                        if changes:
+                            if not self.symbolic:
+                                raise NativeWireError('contact_may_have_changed:'+operand)
+                            a=self.runtime_predicate('contact_at_read', f'read({operand}, {self.node_id(n)})', n,
+                                [operand], {'writes': [self.node_id(p) for p in changes]})
                     if n.get('negated','').lower()=='true':a=negate(a)
                     e=combine('and',e,a)
             elif k=='Block':
@@ -186,6 +209,15 @@ class NativeRung:
                     e=combine('and',en,negate(es[0]) if name=='NOT' else combine(name.lower(),*es))
                 elif name=='MOVE' and port.upper()=='ENO':
                     e=en
+                elif (self.symbolic and name in DATA_ENO and name not in self.contracts
+                      and port.upper()=='ENO' and gate is not None and not n.get('instanceName')):
+                    # EN is necessary. Keep the actual instruction result as a
+                    # separate opaque condition, including its source location.
+                    args = {port_name(p): self.value(p) for p in params(n, 'InputVariables')
+                            if port_name(p).upper() not in ('EN', '_EN')}
+                    enable_out = self.runtime_predicate('data_eno', f"{name}({', '.join(args.values())}).ENO",
+                        n, list(args.values()), {'instruction': name, 'inputs': args})
+                    e=combine('and',en,enable_out)
                 elif self.symbolic and name in ('<','>','<=','>=','=','<>'):
                     if port.upper()=='ENO':raise NativeWireError('comparison_ENO_not_predicate')
                     data=[p for p in params(n,'InputVariables') if port_name(p).upper() not in ('EN','_EN')]
@@ -253,6 +285,8 @@ class NativeRung:
                     if selector and selector.kind=='eq':
                         found=found|{(*selector.args,self.node_id(node),port)}
                 elif op=='MOVE' and port.upper()=='ENO':found=inputs(pin(node,'EN'))
+                elif op in DATA_ENO and op not in self.contracts and port.upper()=='ENO' and not node.get('instanceName'):
+                    found=inputs(pin(node,'EN'))
                 elif op in ('TON','TIMER') and op not in self.contracts and (port.upper()=='Q' or (op=='TIMER' and port.upper() in ('','OUT'))):
                     found=inputs(pin(node,'In'))
                 elif contract:=self.contracts.get(op,{}).get(port.upper()):
@@ -320,6 +354,8 @@ def _output_contracts(source):
         if local(unit)=='FunctionBlock':
             name=unit.get('name','').upper()
             contracts[name]={} if name in contracts else _coil_contracts(unit,required_atoms)
+        elif local(unit)=='Function' and unit.get('name','').upper() in DATA_ENO:
+            contracts[unit.get('name').upper()] = {}
         unit.clear()
         while unit.getprevious() is not None:del unit.getparent()[0]
     return contracts

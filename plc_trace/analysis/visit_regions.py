@@ -166,6 +166,9 @@ def visit_plans(index, observations, cached, names, notes):
                              guard=site.get('guard', '')) for (name, dest), sites in index.entries.items()
                         if name == channel for site in sites]
         parent = write_fact(edge)
+        if reading := duty.get('reading'):
+            parent['heading'] = reading['text']
+            parent['outlet_reading'] = reading
         for site in [parent, *(region['options'] if region else ())]:
             site['sample_guard'] = facts.get(f"{channel}={site['start']}", {}).get('guards', {}).get(site['id'], site['guard'])
         result[key] = dict(id=stable_id('VG', [edge.id]), label=label, channel=names[channel], step=value,

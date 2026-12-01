@@ -420,6 +420,10 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
         measured = pd.DataFrame.from_records(
             row for row in observation_display_rows(observations) if row['首个源码分支'] not in splits)
         if not measured.empty:
+            # A candidate with the same endpoints adds evidence to the observed
+            # interval. Its source row and unassigned timing stay in the ledgers.
+            combined = set(measured['同端点候选分支']) - {''} - splits
+            df = df[~df['分支ID'].isin(combined)]
             df = pd.concat([measured, df], ignore_index=True)
     for col in ('开始标签', '结束标签'):
         if col not in df.columns:

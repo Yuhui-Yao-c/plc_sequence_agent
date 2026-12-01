@@ -8,8 +8,9 @@ from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, i
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
+from plc_trace.analysis.outlet_facts import conditional_commands, outlet_reading
 from plc_trace.analysis.phase_releases import ReleaseIndex
-from plc_trace.analysis.step_duty import exit_duty, start_duty
+from plc_trace.analysis.step_duty import exit_duty, heading_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
@@ -266,9 +267,9 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=1, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
-                          exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
+                          exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=[c['condition'] for c in e['conditions']
                                                             if c['handshake_peers'] or c['peer_step_controller']])
                                       for e in report['exits']})
@@ -333,6 +334,26 @@ class WaitIndex:
         self.protocols[key] = sorted(peers)
         return self.protocols[key]
 
+    def release_of_request(self, edge, name):
+        """A request on the predecessor is read and cleared by another cursor."""
+        key = name.casefold()
+        writes = self.writers.get(key, ())
+        entries = self.index.incoming[edge.channel, edge.start]
+        if not entries or self.index.entries.get((edge.channel, edge.start)):
+            return []
+        setters = [w for w in writes if w['level'] is True and w['guard_complete']
+                   and w['controller'].casefold() == edge.channel]
+        if not all(p.guard_known and any(w['step'] == p.start and w['source']['scope'] == p.site['scope']
+                   and implies_at(self.guards[p.id], source_condition(w['guard']), edge.channel, p.start)
+                   for w in setters) for p in entries):
+            return []
+        if any(w['level'] is None or (w['level'] is False and w['controller'].casefold() == edge.channel)
+               for w in writes):
+            return []
+        readers = {r.channel for r in self.possible_readers[key, True]}
+        return [dict(w, requests=[s for s in setters if s['step'] in {p.start for p in entries}])
+                for w in writes if w['level'] is False and w['guard_complete'] and w['controller'].casefold() in readers]
+
     def analyze(self, channel, step):
         edges = self.index.outgoing[channel, step]
         common, entries = self.entry_checks(channel, step)
@@ -361,6 +382,10 @@ class WaitIndex:
                 test = bool_test(atom)
                 at_entry = atom.key() in common
                 producers = self.handshake(edge, *test) if test and not at_entry and (test[0].casefold(), test[1]) in contacts else []
+                ack = (self.release_of_request(edge, test[0]) if test and not test[1] and not at_entry
+                       and atom.key() in necessary else [])
+                if ack:
+                    producers = sorted(set(producers) | {w['controller'] for w in ack})
                 peer_ch = atom.args[0].casefold() if atom.kind == 'eq' else None
                 peer_state = (self.channels.get(peer_ch) if atom.kind == 'eq' and peer_ch in self.independent_cursors and peer_ch != channel
                               and self.index.incoming.get((peer_ch, atom.args[1])) and not at_entry
@@ -370,6 +395,7 @@ class WaitIndex:
                 peers.update(producers)
                 roles.append(dict(condition=atom.text(), required=atom.key() in necessary,
                                   at_known_entry=at_entry, handshake_peers=producers, peer_step_controller=peer_state,
+                                  ack_release=ack,
                                   role=('entry_check' if at_entry else 'handshake' if producers else
                                         'peer_step' if peer_state else 'guard')))
                 for var in operands(atom):
@@ -428,7 +454,18 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
+            if not report.get('phase_plan', {}).get('phases'):
+                fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
+                if fact:
+                    report['reading'] = fact
+                    report['classification'] = 'wait' if fact['kind'] == '等待' else 'action'
+                    report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
             report['duty'] = asdict(exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1))
+            if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')
+                    and report.get('command_required_on_exit') is False and report['duty']['kind'] == '动作'):
+                heading = heading_duty(note, f'{name}={step}')
+                if heading and heading.kind == '等待':
+                    report['reading'] = conditional_commands(self, edge, local_effects)
             exits.append(Exit(edge, gate, report))
         classes = {e.report['classification'] for e in exits}
         # A scoped wait heading plus a gated outlet establishes the step's design even if

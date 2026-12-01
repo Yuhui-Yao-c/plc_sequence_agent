@@ -167,6 +167,13 @@ def action_evidence_text(info, candidate):
 
 def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
+    if fact := info.get('outlet_reading'):
+        lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        if fact.get('original'):
+            lines.append(f"原注「{fact['original']}」，该出口实际写入 {fact['write']}")
+        for record in info.get('direct', ()) or info.get('start_state_writes', ()):
+            lines.append('源码门控 ' + record['guard'] + _location(record))
+        return '\n'.join(lines)
     references = info.get('description_refs', ())
     records = {e.get('source_id'): e for e in (*info.get('start_state_writes', ()), *info.get('direct', ()))}
     records.update((n.get('id'), n) for n in info.get('start_notes', ()))
@@ -267,6 +274,8 @@ def _material_gate(fact, clause, start):
 
 def waiting_role(info, start, candidate=None, result=None):
     """Return a documented waiting role and its row-local reference."""
+    if fact := info.get('outlet_reading'):
+        return ('等待', fact['basis']) if fact['kind'] == '等待' else ('', '')
     if info.get('relation') == 'ambiguous_scope' or 'conflicting_comments' in info.get('source_issues', ()):
         return '', ''
     if info.get('description'):

@@ -4,7 +4,7 @@ import re
 
 from plc_trace.analysis.boundary_logic import TRUE, compatible, negate
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.wait_conditions import leaves, required
+from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.extract_step_variables import _executable_text
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.source_expressions import call_arguments, source_condition
@@ -17,7 +17,7 @@ _EARLY_EXIT = re.compile(r'\b(?:RETURN|EXIT|JMP|GOTO|CONTINUE)\b', re.I)
 _FLOW = re.compile(r'\b(?:IF|CASE|FOR|WHILE|REPEAT|RETURN|JMP|GOTO)\b', re.I)
 _SCALAR = r'(?:BOOL|BYTE|WORD|DWORD|LWORD|U?SINT|U?INT|U?DINT|U?LINT)'
 _COPY = re.compile(r'(?:(?:'+_SCALAR+r'_TO_'+_SCALAR+r')\s*\(\s*('+_PATH+r')\s*\)|('+_PATH+r'))', re.I)
-_INPUT = re.compile(r'^%I(?:[XBWDL])?\d+(?:\.\d+)*$|^ECAT://[^/]+/[^/]*\btransmit\s+PDO\b', re.I)
+_INPUT = re.compile(r'^%I(?:[XBWDL])?\d+(?:\.\d+)*$|^ECAT://[^/]+/(?:[^/]*\btransmit\s+PDO\b|IO Inputs(?:_|\b))', re.I)
 _TIME = re.compile(r'(?:T|TIME)#((?:\d+(?:\.\d+)?(?:MS|US|NS|D|H|M|S))+)', re.I)
 
 
@@ -112,6 +112,7 @@ class ReleaseIndex:
                     self.timer_sites.append((located, name, gate, preset))
 
     def bind(self, index):
+        self.scan = index.scan
         self.inputs = {key: dict(signal=n, address=a, line=line) for key,(n,a,line) in index.scan.input_addresses.items()
                        if _INPUT.search(a)}
         def record_target(name, site):
@@ -139,7 +140,8 @@ class ReleaseIndex:
             # Only top-level, continuously executed copies may carry input provenance.
             flow = _FLOW.search(code)
             limit = flow.start() if flow else len(code)
-            straight = block.get('external_guard') == 'TRUE' and not block.get('external_issue')
+            mode = index.bound(dict(block, guard=block['external_guard']), '') if block.get('external_guard') else None
+            straight = mode is not None and (mode == TRUE or bool_test(mode)) and not block.get('external_issue')
             for match in _ASSIGN.finditer(code):
                 pos = match.start() - 1
                 while pos >= 0 and code[pos].isspace():
@@ -162,7 +164,7 @@ class ReleaseIndex:
                 note = _NOTE.match(block['code'], end+1)
                 self.copies[target].append(dict(signal=match[1], source=index.address(raw, block),
                     line=block['source_line'], scope=block['scope'], st_line=1+code.count('\n',0,match.start()),
-                    label=note[1].strip() if note else ''))
+                    label=note[1].strip() if note else '', when=mode.text()))
             for match in re.finditer(r'=>\s*('+_PATH+r')',code):
                 if target := record_target(match[1], block):
                     self.changed.add(target)
@@ -170,6 +172,11 @@ class ReleaseIndex:
         destinations = set(self.copies) | self.changed
         self.prefixes = {name[:m.start()] for name in destinations for m in re.finditer(r'[.\[]',name)}
         self.destinations = destinations
+        self.member_writes = defaultdict(set)
+        for name in destinations:
+            parent, sep, _ = name.rpartition('.')
+            if sep:
+                self.member_writes[parent + '.'].add(name)
         for site, instance, gate, preset in self.timer_sites:
             name = index.address(instance,site)+'.Q'
             item = dict(kind='on_delay', signal=name, preset=preset, source=site, input='')
@@ -184,7 +191,35 @@ class ReleaseIndex:
             self.timers[name.casefold()].append(item)
         self.timer_sites.clear()
 
-    def provenance(self, name):
+    def overlay_source(self, name):
+        """Follow one zero-based BOOL view of an explicitly overlapping word."""
+        match = re.fullmatch(r'(.+)\.(\w+)\[(\d+)\]', name)
+        if not match:
+            return None
+        parent, leaf, offset = match.groups()
+        # Resolve the containing declaration, including a qualified program local.
+        member = self.scan.scalar_member(parent + '.' + leaf)
+        if not member or member[0].casefold() not in self.scan.overlapping_types:
+            return None
+        owner = member[0].casefold()
+        types = self.scan.members.get((owner, leaf.casefold()), ())
+        array = re.fullmatch(r'ARRAY\s*\[\s*0\s*\.\.\s*(\d+)\s*\]\s*OF\s+BOOL',
+                             next(iter(types)) if len(types) == 1 else '', re.I)
+        if not array or int(offset) > int(array[1]):
+            return None
+        prefix = parent.casefold() + '.'
+        # Competing writes to any overlapping view make a bit's origin ambiguous.
+        written = self.member_writes.get(prefix, ())
+        if len(written) != 1:
+            return None
+        word, = written
+        width = {'BYTE': 8, 'WORD': 16, 'DWORD': 32, 'LWORD': 64}
+        scalar = self.scan.members.get((owner, word[len(prefix):]), ())
+        if len(scalar) != 1 or width.get(next(iter(scalar)).upper()) != int(array[1])+1:
+            return None
+        return dict(signal=name, source=word, type=owner, bit=int(offset))
+
+    def provenance(self, name, mode=TRUE, *, retained=False):
         proof, seen = [], set()
         while name.casefold() not in seen:
             key = name.casefold()
@@ -196,7 +231,13 @@ class ReleaseIndex:
             if key in self.inputs:
                 return [*proof, self.inputs[key]]
             refs = self.copies.get(key, ())
+            if not refs and (overlay := self.overlay_source(name)):
+                proof.append(overlay)
+                name = overlay['source']
+                continue
             if len(refs) != 1:
+                return []
+            if not retained and refs[0].get('when', 'TRUE') not in ('TRUE', mode.text()):
                 return []
             proof.append(refs[0])
             name = refs[0]['source']

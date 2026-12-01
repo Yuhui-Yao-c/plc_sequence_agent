@@ -402,5 +402,9 @@ class ActionBranchTests(unittest.TestCase):
         self.assertIn('Trace 观测', pair(10, 110)[0][15])
         for a, b in ((10, 20), (20, 100), (20, 200), (100, 110)):
             self.assertEqual([r[6] for r in pair(a, b)], [None])
-        self.assertEqual([r[6] for r in pair(120, 140)], [30, None])
+        self.assertEqual([r[6] for r in pair(120, 140)], [30])
+        self.assertIn('同端点源码候选', pair(120, 140)[0][15])
+        candidates = [r for r in audit_rows(book, '源码分支') if r['开始标签'] == 'Phase=120']
+        self.assertEqual({(r['结束标签'], r['中位数时长ms']) for r in candidates},
+                         {('Phase=130', None), ('Phase=140', None)})
         self.assertFalse(pair(300, 310))

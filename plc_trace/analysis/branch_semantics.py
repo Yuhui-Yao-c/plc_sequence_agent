@@ -2,7 +2,7 @@
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import Expr, combine, compatible, substitute
+from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, substitute
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, operands, required
 from plc_trace.analysis.step_phases import without
@@ -208,6 +208,20 @@ def compare_exits(index, state, step):
                 competing=bool(edge.site.get('write_conflict')))
         # Distinguish a timer release only when another concrete outlet releases differently.
         known = [result[e.write.id] for e in valid]
+        by_preset = defaultdict(list)
+        for e, profile in zip(valid, known):
+            if len(profile['timers']) == 1:
+                timer, = profile['timers']
+                by_preset[e.write.end, timer['preset']].append((e, profile, timer))
+        for group in by_preset.values():
+            if len(group) < 2:
+                continue
+            inputs = [factor(source_condition(t['input'] or 'TRUE')) for _, _, t in group]
+            common_input = set.intersection(*(set(required(g)) for g in inputs))
+            for (e, profile, timer), g in zip(group, inputs):
+                distinct = without(g, common_input)
+                text, _ = display_condition(index, e.write, distinct) if distinct != TRUE else ('', {})
+                profile['timer_qualifier'] = text or timer['signal']
         participation = {tuple((c['instruction'], c['target'], c['relation']) for c in v['commands']) for v in known}
         titles = [e.report.get('comment', '').strip() for e in valid]
         for v, title in zip(known, titles):

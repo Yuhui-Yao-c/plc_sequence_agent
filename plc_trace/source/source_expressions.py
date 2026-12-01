@@ -51,12 +51,13 @@ class SourceConditions:
     def __init__(self):self.definitions={}
 
     def relational(self, left: str, op: str, right: str) -> Expr:
-        if op not in ('<','>','<=','>=','=','<>','!=','==') or not valid_scalar(left) or not valid_scalar(right):
+        if op not in ('<','>','<=','>=','=','<>','!=','==') or not all(
+                valid_scalar(value) or integer(value) is not None for value in (left, right)):
             raise BoundarySyntaxError('unsupported source scalar predicate')
         text=f'{left.strip()} {op} {right.strip()}'
         key='__source_predicate_'+hashlib.sha256(text.casefold().encode()).hexdigest()[:16]
         self.definitions[key]={'id':key,'kind':'scalar_relation','expression':text,
-            'reads':scalar_reads(left)+scalar_reads(right),'not_a_plc_tag':True,
+            'reads':[name for value in (left, right) if integer(value) is None for name in scalar_reads(value)],'not_a_plc_tag':True,
             'proof':'symbolic_source_predicate_not_numeric_or_temporal_proof'}
         return Expr('signal',(key,))
 

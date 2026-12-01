@@ -166,6 +166,10 @@ def _evidence(pair, desc, info, audits):
         details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '分支核对')
                    if pair.get(field)]
         parts = list(filter(None, [obs, audit, *details]))
+        if candidate := pair.get('同端点候选分支'):
+            first = '首个写点已定位' if pair.get('首个源码分支') else '本次首个写点待辨'
+            parts.append(f'同端点源码候选 {candidate}。{first}。时长归整段观测，详见源码分支表。')
+            parts.extend(filter(None, [pair.get('_candidate_text'), pair.get('_candidate_guard')]))
         if pair.get('分支核对'):
             parts.append('逐次首写点依据见 trace_branch_events.csv，可按采集ID、变量与样本索引核对')
         parts.append('动作描述对应开始标签 ' + start)
@@ -454,6 +458,8 @@ def _observation_sheets(book, run, rows):
 
 def _origin(desc):
     text, status, source = (desc.get(k, '') for k in ('动作描述', '描述状态', '描述来源'))
+    if text and source == 'A档(源码逻辑)':
+        return '源码逻辑'
     if text and (status == '源码注释' or (not status and source.startswith('A档') and '注释' in source)):
         return {'A档(注释与分支条件)': '注释+逻辑', 'A档(注释与分支采样)': '注释+采样'}.get(source, '注释')
     if text and source.startswith('B档') and status in ('', 'LLM推断待核验'):
@@ -491,7 +497,7 @@ def _row_duty(pair, desc, info, source):
         # snapshot may lack semantic duties or even the concrete write table.
         if info.get('description_refs') and info.get('description'):
             documented = heading_duty(info['description'], start)
-        if documented is None and _wait_role(desc):
+        if documented is None and _wait_role(desc) and (not step.get('fact_schema') or _origin(desc) != 'LLM'):
             level = '源码注释' if _origin(desc) in ('注释', '注释+逻辑', '注释+采样') else '暂定'
             documented = Duty('等待', desc['等待依据'], level)
         # A starting-step annotation on a skipped observation cannot override
@@ -527,6 +533,8 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
     kind = duty.kind
     role = (_wait_role(desc) or '等待') if kind == '等待' else ''
     remark = _remark(pair, desc, info, owner, role) or ''
+    if pair.get('同端点候选分支') and not pair.get('首个源码分支'):
+        remark = '。'.join(filter(None, [remark.rstrip('。'), '该端点的源码写点为候选，时长按两个步号采计']))
     pending = duty.text() if duty.level == '暂定' else ''
     details = '。'.join(filter(None, [pending, duty.review]))
     if details:
@@ -588,6 +596,11 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                 key = row_key(pair) if branch_mode else (start, end)
                 desc = descriptions.get(key, {})
                 info = evidence.get(key if branch_mode else f'{start}|||{end}', {})
+                if candidate := pair.get('同端点候选分支'):
+                    source = evidence.get(candidate, {})
+                    text = descriptions.get(candidate, {}).get('动作描述') or annotated_description(source)
+                    pair['_candidate_text'] = '候选分支职责 ' + text if text else ''
+                    pair['_candidate_guard'] = '候选写点门控 ' + source['site']['guard'] if source.get('site') else ''
                 if branch_mode and info.get('description') and not desc.get('描述状态'):
                     # An A-only preparation or older export predates the resolved observation rows.
                     role, ref = waiting_role(info, start)
