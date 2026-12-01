@@ -243,8 +243,8 @@ class ActionBranchTests(unittest.TestCase):
         rows = list(book['时序拆解'].values)
         self.assertEqual(rows[1][3:5], ('动作', '动作描述'))
         data = [dict(zip(rows[1], row)) for row in rows[2:] if row[8]]
-        eights = [r for r in data if r['开始标签'] == '进入(phase=8)']
-        self.assertEqual([r['结束标签'] for r in eights], ['离开(phase=8)'])
+        eights = [r for r in data if r['开始标签'] == 'phase=8']
+        self.assertEqual([r['结束标签'] for r in eights], ['NOT (phase=8)'])
         self.assertEqual(eights[0]['时长（ms）'], 10)
         visits = [json.loads(s) for s in (out/'trace_process_visits.jsonl').read_text().splitlines()]
         self.assertEqual([v['leave']['to'] for v in visits], [9, 1, 9])

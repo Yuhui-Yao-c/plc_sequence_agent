@@ -19,7 +19,7 @@ PLAN_FILE = 'trace_process_stages.json'
 VISIT_FILE = 'trace_process_visits.jsonl'
 
 
-def reference_targets(path):
+def reference_targets(path, *, preserve_order=False):
     if not path:
         return {}
     data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
@@ -33,7 +33,7 @@ def reference_targets(path):
         key = f'{channel.strip().casefold()}={int(number)}'
         if key in result or not isinstance(values, list) or not values or any(type(v) is not int for v in values):
             raise ValueError(f'{label} 的判断终点须为非空整数列表且起步唯一')
-        result[key] = sorted(set(values))
+        result[key] = list(dict.fromkeys(values)) if preserve_order else sorted(set(values))
     return result
 
 
@@ -106,7 +106,8 @@ class ProcessVisits(RecordingReader):
                 self.wanted.update(n for expr in self.selectors[key].values() for n in operands(expr))
             self.totals[key] = dict(visits=0, left_censored=0, right_censored=0, exits=Counter(),
                                     release_evidence=Counter(), timing_disagreements=0, first_outside=Counter(), windows=Counter(),
-                                    decision_status=Counter(), reference_status=Counter(), parent_times=[], decision_times=[])
+                                    decision_status=Counter(), reference_status=Counter(), parent_times=[], decision_times=[],
+                                    reference_times=[], reference_same_window=0)
         self.channels = set(self.select)
         self.wanted.update(self.channels)
         self.paths = lru_cache(maxsize=4096)(
@@ -177,8 +178,13 @@ class ProcessVisits(RecordingReader):
                     total['windows'][outcome['first_outside']['window']] += 1
                 if outcome.get('time'):
                     total['decision_times'].append(outcome['time']['ms'])
-                if outcome.get('reference'):
-                    total['reference_status'][outcome['reference']['status']] += 1
+                if ref := outcome.get('reference'):
+                    total['reference_status'][ref['status']] += 1
+                    timing = ref.get('time', {})
+                    if timing.get('ms') is not None:
+                        total['reference_times'].append(timing['ms'])
+                    elif timing.get('status') == 'same_window':
+                        total['reference_same_window'] += 1
         self.emit(row)
 
     def sampled_selector(self, key, frame, first, last):
@@ -254,12 +260,16 @@ def read_ledger(path, plans):
     return result
 
 
-def build_process_report(run, graph, observations, cached, names, notes, outcomes, path, period, *, events_file, reference=None):
+def build_process_report(run, graph, observations, cached, names, notes, outcomes, path, period, *, events_file, reference=None, manual_ends=None):
     plans = visit_plans(graph, observations, cached, names, notes) if path else {}
-    references = reference_targets(reference)
+    if reference and manual_ends:
+        raise ValueError('人工终点文件只能选择主表计时或独立对照一种用途')
+    references = reference_targets(manual_ends or reference, preserve_order=bool(manual_ends))
     for key in plans.keys() & references.keys():
         if plans[key]['decision']:
             plans[key]['reference_targets'] = references[key]
+            if manual_ends:
+                plans[key]['use_reference_end'] = True
     ledger = read_ledger(run / events_file, plans) if plans else {}
     with (run / VISIT_FILE).open('w', encoding='utf-8') as stream:
         reader = ProcessVisits(graph, plans, outcomes, cached.get('phase_aliases', {}),
@@ -270,6 +280,10 @@ def build_process_report(run, graph, observations, cached, names, notes, outcome
         total = reader.totals[key]
         plan['parent_time'] = stats(total.pop('parent_times'))
         plan['decision_time'] = stats(total.pop('decision_times'))
+        values = total.pop('reference_times')
+        same_window = total.pop('reference_same_window')
+        if plan.get('reference_targets'):
+            plan['reference_time'] = dict(**stats(values), same_window=same_window)
         plan['trace'] = total
     unused = sorted(key for key in references if not plans.get(key, {}).get('decision'))
     (run / PLAN_FILE).write_text(json.dumps(dict(schema=1, plans=plans, unmatched_references=unused,

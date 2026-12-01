@@ -269,7 +269,8 @@ def observation_reading(selected, supported, fact, base, label):
             'description_source': 'A档(注释与分支采样)' if supported else 'A档(注释与分支条件)'}
 
 
-def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None, decision_reference=None):
+def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None,
+            decision_reference=None, manual_decision_ends=None):
     from plc_trace.trace.trace_to_pairs import PAIR_FIELDS
     run = Path(run)
     observations = {}
@@ -475,7 +476,8 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             dump_rows(run / UNPAIRED_FILE, UNPAIRED_FIELDS, gaps)
             phases['coverage']['other_write_sites'] = dict(Counter(r['写点核对'] for r in gaps))
     process = build_process_report(run, index, observations, cached, names, start_notes, outcomes,
-                                   trace_path, sample_interval_ms, events_file=EVENTS_FILE, reference=decision_reference)
+                                   trace_path, sample_interval_ms, events_file=EVENTS_FILE, reference=decision_reference,
+                                   manual_ends=manual_decision_ends)
     return {'process_stages': process, 'rows': len(rows), 'states': dict(states), 'observed_pairs': len(observations), 'step_phases': phases,
             'visit_attribution': dict(sum((Counter(v) for v in visits.counts.values()), Counter())),
             'origins':dict(Counter(o['kind'] for o in origins)),

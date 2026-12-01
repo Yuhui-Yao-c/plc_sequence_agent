@@ -658,7 +658,7 @@ PAIR_FIELDS = [
 
 
 def generate(trace_path, run, source=None, proc_name=None,
-             idle_threshold_ms=5000, *, pattern=None, sample_interval_ms=None, action_branches=False, branch_index=None, decision_reference=None):
+             idle_threshold_ms=5000, *, pattern=None, sample_interval_ms=None, action_branches=False, branch_index=None, decision_reference=None, manual_decision_ends=None):
     """Run the full trace → pairs extraction.
 
     Parameters
@@ -1042,7 +1042,8 @@ def generate(trace_path, run, source=None, proc_name=None,
     if action_branches:
         from plc_trace.trace.branch_report import prepare
         summary['action_branches'] = prepare(run, source, rows, jump_rows, source_index, variables, branch_index, source_writes,
-                                             trace_path=trace_path, sample_interval_ms=sample_interval_ms, decision_reference=decision_reference)
+                                             trace_path=trace_path, sample_interval_ms=sample_interval_ms, decision_reference=decision_reference,
+                                             manual_decision_ends=manual_decision_ends)
     (run / 'trace_pairs_summary.json').write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
 

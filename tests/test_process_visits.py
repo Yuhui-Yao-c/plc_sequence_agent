@@ -7,7 +7,8 @@ from plc_trace.analysis.visit_regions import retry_decision, visit_plans
 from plc_trace.capture.step_discovery import discover_source_writes
 from plc_trace.description.dispatch_annotations import dispatch_annotations
 from plc_trace.trace.action_branches import BranchIndex, Write
-from plc_trace.trace.process_visits import ProcessVisits, read_ledger, reference_targets, source_candidates
+from plc_trace.output.process_stages import read_stages, stage_rows
+from plc_trace.trace.process_visits import ProcessVisits, build_process_report, read_ledger, reference_targets, source_candidates
 from plc_trace.trace.wait_observations import Timeline
 from tests.test_plcopen_trace_control import compare, contact, ladder, move, network, operand, program
 
@@ -183,6 +184,63 @@ class ProcessVisitTests(unittest.TestCase):
         self.assertTrue(c['left_censored'])
         self.assertNotEqual(b['recording'],c['recording'])
         self.assertNotEqual(b['id'],c['id'])
+
+    def test_manual_tags_and_clock_follow_the_selected_endpoint(self):
+        graph = self.graph(self.st(ST))
+        values = [4,76,76,7,15,35,90,96,76,96,76,7,15,35,80,96,76]
+        path = self.root/'capture.trace'
+        path.write_text('<Data><TraceVariable VarName="Carrier"><Values>'+','.join(map(str,values))+
+                        '</Values><Timestamps>'+','.join(str(i*10) for i in range(len(values)))+
+                        '</Timestamps></TraceVariable></Data>')
+        ledger = self.root/'events.csv'
+        ledger.write_text('变量,from值,to值,采集ID,样本索引,有效停留ms,时间戳ms\n'
+                          'Carrier,76,7,1,3,20,30\nCarrier,76,96,1,9,10,90\nCarrier,76,7,1,11,10,110\n')
+        ids = {e.id:e for e in graph.writes.values()}
+        outcomes = {(e.channel,e.start,e.end):dict(branch=tag,state='分支已观测') for tag,e in ids.items()}
+        cache = dict(step_kinds={'carrier=76':dict(classification='wait', exit_kinds={
+            graph.outgoing['carrier',76][0].id:dict(classification='wait')})})
+        cfg = self.root/'manual.json'
+        cfg.write_text('{"Carrier=76":[96,15,-3,15]}')
+        for manual in (False, True):
+            kwargs = {'manual_ends' if manual else 'reference': cfg}
+            build_process_report(self.root,graph,outcomes,cache,{'carrier':'Carrier'}, {},outcomes,
+                                 path,None,events_file=ledger.name,**kwargs)
+            plan = read_stages(self.root)['carrier=76']
+            self.assertEqual(plan['reference_time']['count'],2)
+            self.assertEqual(plan['reference_time']['same_window'],1)
+            first, second = list(stage_rows(plan))
+            self.assertEqual(first['开始标签'],'Carrier=76')
+            self.assertEqual(first['结束标签'], 'NOT (Carrier=76)')
+            self.assertEqual(second['开始标签'],first['结束标签'])
+            self.assertEqual(first['时长（ms）'],10)
+            if manual:
+                self.assertEqual(second['结束标签'],'Carrier=96 OR Carrier=15 OR Carrier=-3')
+                self.assertEqual(second['时长（ms）'],10)
+            else:
+                self.assertEqual(second['结束标签'],'Carrier=80 OR Carrier=90')
+                self.assertEqual(second['时长（ms）'],30)
+        cfg.write_text('{"Carrier=76":[96]}')
+        build_process_report(self.root,graph,outcomes,cache,{'carrier':'Carrier'}, {},outcomes,
+                             path,None,events_file=ledger.name,manual_ends=cfg)
+        plan = read_stages(self.root)['carrier=76']
+        _, single = stage_rows(plan)
+        self.assertEqual(single['结束标签'],'Carrier=96')
+        self.assertIsNone(single['时长（ms）'])
+        self.assertEqual(plan['reference_time']['same_window'],1)
+
+    def test_archived_report_keeps_source_clock_with_full_indexed_labels(self):
+        graph = self.graph(self.st(ST))
+        plan = self.group(graph)['carrier=76']
+        plan.update(channel='Unit[3].Phase', label='Unit[3].Phase=-5', step=-5,
+                    trace={'left_censored':0,'right_censored':0}, parent_time={'count':1,'median':28},
+                    decision_time={'count':0,'median':None}, reference_targets=[101,102])
+        # Two source writes can select the same destination.
+        plan['decision']['options'].append(plan['decision']['options'][0])
+        first, second = stage_rows(plan)
+        self.assertEqual(first['开始标签'],'Unit[3].Phase=-5')
+        self.assertEqual(second['开始标签'],'NOT (Unit[3].Phase=-5)')
+        self.assertEqual(second['结束标签'],'Unit[3].Phase=80 OR Unit[3].Phase=90')
+        self.assertIsNone(second['时长（ms）'])
 
     def test_reference_input_preserves_explicit_set_and_rejects_invalid_types(self):
         f = self.root/'manual.json'
