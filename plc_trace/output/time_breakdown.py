@@ -473,7 +473,7 @@ def _wait_role(desc):
     return ''
 
 
-def _row_duty(pair, desc, info, source):
+def _row_duty(pair, desc, info, source, plan=None):
     start = pair['开始标签']
     step = source.get(start.casefold(), {})
     branch = pair.get('分支ID') or pair.get('首个源码分支')
@@ -486,11 +486,11 @@ def _row_duty(pair, desc, info, source):
     if 'duty' in item:
         duty = Duty(**item['duty'])
     elif item:
-        duty = exit_duty(item, start)
+        duty = exit_duty({**item, 'phase_plan': plan} if plan else item, start)
     elif branch:
-        duty = provisional('按起始步的流程推进归类，缺少该写点的职责证据', flow_default=True)
+        duty = provisional('本写点的机构执行依据待核', flow_default=True)
     else:
-        duty = provisional('按观测起始步的流程推进归类，缺少可定位的职责证据', flow_default=True)
+        duty = provisional('观测起步尚未定位机构执行依据', flow_default=True)
 
     ambiguous = (info.get('relation') == 'ambiguous_scope' or
                  any(s in info.get('source_issues', ()) for s in ('ambiguous_scope', 'conflicting_comments')))
@@ -529,7 +529,7 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
                    '备注': note, 'link': phase['id'], 'level': '源码逻辑', 'wait_role': '等待' if kind == '等待' else ''}
         return
 
-    duty = _row_duty(pair, desc, info, kinds)
+    duty = _row_duty(pair, desc, info, kinds, plan)
     if plan and not plan['review'] and len(plan['phases']) == 1:
         duty = Duty(plan['phases'][0]['kind'], '本出口已绑定执行指令和完成反馈', review=duty.review)
     elif plan and plan['review']:

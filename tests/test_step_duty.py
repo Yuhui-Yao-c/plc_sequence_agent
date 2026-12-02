@@ -10,8 +10,9 @@ class StepDutyTests(unittest.TestCase):
     def test_wait_is_the_purpose_not_a_position_signal_name_or_a_subsequent_step(self):
         for title in ('73-等待前站许可', '73-Wait for carrier', '工艺延时', '判断等待前站放行', '73 ****等待放行'):
             self.assertEqual(heading_duty(title, self.start).kind, '等待')
-        for title in ('73-置位等待接料信号', '气缸前往等待位', '检查是否需要等待', '堵料报警复位',
-                      'move to waiting position', '73-判断流程\n74-等待交接'):
+        for title in ('73-置位等待接料信号', '检查是否需要等待', '堵料报警复位', '将数据移动到缓存位', '73-判断流程\n74-等待交接'):
+            self.assertEqual(heading_duty(title, self.start).kind, '等待')
+        for title in ('气缸前往等待位', 'move to waiting position'):
             self.assertEqual(heading_duty(title, self.start).kind, '动作')
         for title in ('74-等待前站许可', '无需等待', 'Waiting position', '待料或堵料'):
             self.assertIsNone(heading_duty(title, self.start))
@@ -28,16 +29,18 @@ class StepDutyTests(unittest.TestCase):
     def test_competing_same_endpoint_and_unresolved_start_are_not_majority_votes(self):
         def write(ident, note, kind):
             e = dict(id=ident, classification=kind, to=81, comment=note, review_reasons=['competing_write'])
+            if kind == 'action':
+                e['compatible_effects'] = [dict(role='actuator_command', kind='MC_MoveAbsolute')]
             return dict(e, duty=asdict(exit_duty(e, self.start)))
         first = write('alpha', '73-等待另一工位许可', 'review')
-        last = write('beta', '73-等待另一工位许可', 'transition')
+        last = write('beta', '73-等待另一工位许可', 'action')
         self.assertEqual((first['duty']['kind'], last['duty']['kind']), ('等待', '动作'))
         d = start_duty([first, last], self.start)
         self.assertEqual((d.kind, d.level), ('等待', '源码注释'))
         self.assertIn('不同职责', d.review)
-        other = write('gamma', '73-写入复位值', 'action')
+        other = write('gamma', '73-夹具松开', 'action')
         d = start_duty([first, first, other], self.start)
-        self.assertEqual((d.kind, d.level), ('动作', '暂定'))
+        self.assertEqual((d.kind, d.level), ('等待', '暂定'))
         self.assertIn('未解析', start_duty([first], self.start, unresolved=True).review)
 
     def test_optional_actuator_is_not_proof_that_it_ran_on_every_branch(self):
@@ -54,10 +57,34 @@ class StepDutyTests(unittest.TestCase):
         self.assertEqual(exit_duty(e, self.start, only_exit=True).kind, '等待')
         self.assertEqual(exit_duty(e, self.start).kind, '动作')
 
-    def test_an_unsampled_gate_does_not_establish_a_wait_by_itself(self):
+    def test_unbound_signal_write_is_provisional_and_does_not_prove_stalling(self):
         e = dict(classification='review', review_reasons=['wait_or_entry_check_undetermined'],
                  compatible_effects=[dict(role='signal_write', kind='coil_set')])
         duty = exit_duty(e, self.start)
-        self.assertEqual((duty.kind, duty.level), ('动作', '暂定'))
+        self.assertEqual((duty.kind, duty.level), ('等待', '暂定'))
         self.assertIn('写入', duty.basis)
         self.assertIn('入步', duty.review)
+
+    def test_pure_record_transfer_and_a_peer_release_use_different_evidence(self):
+        transfer = dict(rule='data_handoff', kind='动作', basis='复制并清除源记录，写步共用使能')
+        receipt = dict(rule='same_step_exchange', kind='等待', basis='写步要求对端复位请求')
+        for fact, control in [(transfer, 'transition'), (receipt, 'wait')]:
+            e = dict(reading=fact, classification=control)
+            d = exit_duty(e, self.start)
+            self.assertEqual((d.kind, d.level), ('等待', '工时口径' if control == 'transition' else '源码逻辑'))
+            self.assertIn(fact['basis'], d.basis)
+            self.assertEqual(e['classification'], control)
+
+    def test_device_call_takes_precedence_over_flow_headings(self):
+        command = dict(kind='MC_MoveAbsolute', role='actuator_command')
+        for note in ('73-记忆转移', '73-判断是否放料'):
+            e = dict(classification='action', compatible_effects=[command], comment=note)
+            self.assertEqual(exit_duty(e, self.start).kind, '动作')
+            self.assertEqual(exit_duty(dict(e, compatible_effects=[], classification='transition'), self.start).kind, '等待')
+
+    def test_software_request_feedback_does_not_identify_a_physical_device(self):
+        receipt = dict(rule='request_feedback', kind='动作', basis='本步请求及同实例应答')
+        e = dict(reading=receipt, classification='action', comment='73-请求同步文件')
+        self.assertEqual((exit_duty(e,self.start).kind, exit_duty(e,self.start).level),('等待','暂定'))
+        e['comment'] = '73-轴组走安全位'
+        self.assertEqual(exit_duty(e,self.start).kind,'动作')

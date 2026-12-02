@@ -107,7 +107,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, '等待' if i in (0, 1, 2, 9, 10) else '动作')
+                self.assertEqual(row[3].value, '动作' if i == 4 else '等待')
                 self.assertEqual(row[4].value, expected or None)
                 self.assertEqual(row[5].value, '注释' if expected else None)
                 self.assertEqual(row[6].value, 207.974)
@@ -116,7 +116,7 @@ class TimeBreakdownTests(unittest.TestCase):
                 for part in ('样本索引 2', '207.974 ms', f'S[{i}]=10 → S[{i}]=20'):
                     self.assertIn(part, chain)
                 self.assertIn('XML行' if expected else '动作描述待核', chain)
-                self.assertEqual(row[13].value, 1 if i in (0, 1, 2, 9, 10) else None)
+                self.assertEqual(row[13].value, None if i == 4 else 1)
                 for cell in row[3:]:
                     if i in (0, 1, 9, 10):
                         self.assertEqual(cell.fill.fgColor.rgb[-6:], 'FFFF00' if i in (0, 9) else '969696')
@@ -144,12 +144,12 @@ class TimeBreakdownTests(unittest.TestCase):
         get = lambda pair, desc, info: _row_duty({**row, **pair}, desc, info, source)
         self.assertEqual(get({'分支ID': 'normal'}, wait, {}).kind, '等待')
         self.assertIn('竞争写入', get({'分支ID': 'normal'}, wait, {}).review)
-        self.assertEqual(get({'分支ID': 'bypass'}, wait, {}).kind, '动作')
-        self.assertEqual(get({'首个源码分支': 'bypass'}, wait, {}).kind, '动作')
+        self.assertEqual(get({'分支ID': 'bypass'}, wait, {}).level, '工时口径')
+        self.assertIn('直接写入', get({'首个源码分支': 'bypass'}, wait, {}).basis)
         self.assertEqual(get({}, {}, {}).level, '暂定')
         self.assertEqual(get({'开始标签': 'Other.Phase=8'}, {}, {}).kind, '等待')
         self.assertEqual(get({}, wait, {'relation': 'ambiguous_scope'}).level, '暂定')
-        self.assertEqual(get({'分支ID': 'normal'}, {'动作描述': '等待夹具', '描述来源': 'B档'}, {}).kind, '动作')
+        self.assertTrue(get({'分支ID': 'normal'}, {'动作描述': '等待夹具', '描述来源': 'B档'}, {}).flow_default)
         supported = dict(wait, 描述来源='B档(上下文推断)', 等待依据='已校验的本步等待条件 TX1')
         inferred = get({'分支ID': 'normal'}, supported, {})
         self.assertEqual((inferred.kind, inferred.level), ('等待', '暂定'))

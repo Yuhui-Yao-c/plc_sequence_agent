@@ -3,7 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
-from plc_trace.analysis.branch_semantics import compare_exits
+from plc_trace.analysis.branch_semantics import compare_exits, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
@@ -11,7 +11,7 @@ from plc_trace.analysis.phase_contracts import CompletionContracts
 from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, outlet_reading
 from plc_trace.analysis.phase_releases import ReleaseIndex
 from plc_trace.analysis.permission_proofs import same_step_exchange
-from plc_trace.analysis.step_duty import exit_duty, heading_duty, start_duty
+from plc_trace.analysis.step_duty import DEVICE, exit_duty, heading_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
@@ -24,6 +24,8 @@ from plc_trace.trace.trace_source_evidence import _command_role
 
 WAIT_NOTE = re.compile(r'等待(?!位(?:置)?|点位)|待料|堵料|(?<![a-z])(?:await|wait(?:ing)?)(?!\s*(?:position|pose|point)\b)\b', re.I)
 POSITION = re.compile(r'等待位(?:置)?|等待点位|\bwait(?:ing)?\s+(?:position|pose|point)\b', re.I)
+OUTPUT_ADDRESS = re.compile(r'^%QX?\d+(?:\.\d+)*$|^ECAT://[^/]+/[^/]*[ _]digital\s+outputs?\s+CH\d+', re.I)
+INDICATOR = re.compile(r'指示|报警|状态|反馈|就绪|许可|允许|互锁|握手|灯|蜂鸣|\b(?:lamp|light|status|alarm|ready|indicator|permit|permissive|interlock|ack)\b', re.I)
 LOC_FIELDS = ('program', 'scope', 'network', 'source_line', 'st_line', 'node', 'offset', 'binding')
 
 
@@ -155,8 +157,14 @@ class WaitIndex:
                     self.writers[target.casefold()].append(dict(controller=candidate.name, step=site['step'],
                         operation=command, value=site.get('value', level), level=level, comment=site.get('comment', ''),
                         source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
-                self.effects[key, site['step']].append((site, gate, dict(kind=command, role=role, target=target,
-                    guard=gate.text(), source=location(site))))
+                effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site))
+                if is_write and (mapped := self.scan.input_addresses.get(target.casefold())) and OUTPUT_ADDRESS.search(mapped[1]):
+                    declaration = symbol_reading(self, target, site)
+                    label = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', declaration['text'])
+                    if DEVICE.search(label) and not INDICATOR.search(label):
+                        effect.update(role='actuator_command', output=dict(symbol=target, address=mapped[1],
+                                      declaration_line=mapped[2], label=declaration['text']))
+                self.effects[key, site['step']].append((site, gate, effect))
 
         self.releases.bind(self)
         self.feedback_writers = defaultdict(dict)
@@ -271,7 +279,7 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(fact_schema=1, classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=2, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=e['signals'])
@@ -467,7 +475,8 @@ class WaitIndex:
                 fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
                 if fact:
                     report['reading'] = fact
-                    report['classification'] = 'wait' if fact['kind'] == '等待' else 'action'
+                    report['classification'] = ('transition' if fact['rule'] == 'data_handoff'
+                                                else 'wait' if fact['kind'] == '等待' else 'action')
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'unclassified_call']
@@ -509,10 +518,13 @@ class WaitIndex:
         unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]
         reports = [e.report for e in exits]
         duty = start_duty(reports, f'{name}={step}', bool(unresolved))
+        actuator = any('actuator_command' in e['evidence'] or e.get('phase_plan', {}).get('commands') or
+                       (e.get('reading', {}).get('rule') == 'request_feedback' and e['duty']['kind'] == '动作')
+                       for e in reports)
         return Step(name, step, exits, dict(channel=name, step=step, classification=intent, duty=asdict(duty),
             documented_wait_exits=documented_exits, design_evidence=[
                 reason for reason, present in (('classified_wait_exit', bool(classes & {'wait','mixed'})),
-                ('scoped_wait_comment_and_guard', annotated_wait), ('actuator_command', bool(classes & {'action','mixed'})))
+                ('scoped_wait_comment_and_guard', annotated_wait), ('actuator_command', actuator))
                 if present], comments=sorted(notes), entries=entries, exits=reports,
             effects=[e for _,_,e in effects], signal_writers=signals, peer_controllers=sorted(peers),
             unresolved_exits=unresolved))

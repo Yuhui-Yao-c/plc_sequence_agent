@@ -115,4 +115,17 @@ class PermissionTests(unittest.TestCase):
         info={'relation':'observation_candidate','endpoint_candidate':'B41','candidate_duty':fact}
         duty = _row_duty(pair,{},info,{})
         self.assertEqual((duty.kind,duty.level),('等待','暂定'))
-        self.assertEqual(_row_duty(dict(pair,同端点候选分支='other'),{},info,{}).kind,'动作')
+        other = _row_duty(dict(pair,同端点候选分支='other'),{},info,{})
+        self.assertEqual((other.kind,other.level),('等待','暂定'))
+        self.assertNotIn('许可', other.basis)
+
+    def test_a_mapped_valve_output_is_an_actuator_and_an_indicator_is_not(self):
+        for alias, address, kind in [('ClampSolenoid','%QX1.0','动作'), ('MotorStatusLamp','%QX1.1','等待'),
+                                     ('ClampSolenoid','%MX1.0','等待')]:
+            unit = section('Feed', 31, [coil(4, alias, 3), operand(6,34), move(7,3,6,'Feed')])
+            xml = self.network_project(unit).replace('</globalVars>',
+                f'<variable name="{alias}" address="{address}"><type><BOOL/></type></variable></globalVars>')
+            e = self.index(xml).analyze('feed',31).exits[0].report
+            self.assertEqual(e['duty']['kind'], kind)
+            if kind == '动作':
+                self.assertIn(address,e['duty']['basis'])
