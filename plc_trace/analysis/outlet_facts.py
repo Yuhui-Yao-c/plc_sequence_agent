@@ -3,12 +3,13 @@ import re
 from collections import defaultdict
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, negate
-from plc_trace.analysis.branch_semantics import same_block, source_location, symbol_reading
+from plc_trace.analysis.branch_semantics import position, same_block, source_location, symbol_reading
 from plc_trace.analysis.feedback_successor import implies_at
+from plc_trace.analysis.permission_proofs import forwarded_permission, monitored_input
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.description.trace_description_report import action_text
-from plc_trace.trace.trace_call_evidence import action_specs, named_arguments
+from plc_trace.trace.trace_call_evidence import action_specs, device_label, named_arguments
 
 
 def terms(expr, op):
@@ -39,6 +40,49 @@ def checked_jump(note, edge):
     if jump and int(jump[1]) != edge.end:
         return reading('literal_destination', '动作', f'跳转步{edge.end}', '按该出口的步号写入值核对原注',
                        original=note, write=edge.end, source=source_location(edge.site))
+
+
+def bound_axis_reading(index, edge, note, plan):
+    if len(plan['phases']) != 1 or len(plan['commands']) != 1 or not note:
+        return None
+    command = plan['commands'][0]
+    if command['call'].casefold() != 'axismove':
+        return None
+    declaration = symbol_reading(index, command['instance'], edge.site)
+    slot = named_arguments(command['target']).get('_position', '')
+    if not declaration.get('declaration_line') or not slot.isdecimal():
+        return None
+    subject = re.split(r'定位|移动|移至|前往|走|下降|上升', note, maxsplit=1)[0]
+    def sides(text):
+        return set(re.findall(r'(?<![A-Za-z0-9])[A-D](?![A-Za-z0-9])|[左右](?=[侧轴手])', text))
+    actual, stated = sides(declaration['text']), sides(subject)
+    if len(actual) != 1 or len(stated) != 1 or actual == stated:
+        return None
+    text = f"{device_label(declaration['text'])}定位至{slot}号位，确认本轴到位"
+    plan['phases'][0]['description'] = text
+    return reading('bound_axis_identity', '动作', text, '轴调用实参、实例声明和本轴到位反馈确定执行机构',
+                   original=note, instance=declaration, feedback=command['feedback'], source=command['source'])
+
+
+def data_handoff(index, edge, gate, effects):
+    if gate != TRUE or not edge.complete or edge.site.get('binding') or index.scan.units.get('clear'):
+        return None
+    if len(effects) != 1:
+        return None
+    call, control, data = effects[0]
+    if (data['kind'].casefold() != 'clear' or not call.get('guard_complete') or not same_block(call, edge.site)
+            or not implies_at(TRUE, control, edge.channel, edge.start)):
+        return None
+    value = named_arguments(data['target']).get('inout', '')
+    matches = [c for c in index.data_copies[edge.site['scope'], edge.site.get('network')]
+               if c['copy_from'].casefold() == value.casefold() and c['variable'].casefold() != value.casefold()
+               and position(c) < position(call) < position(edge.site)
+               and fixed_path(c['variable']) and implies_at(TRUE, index.bound(c, edge.channel), edge.channel, edge.start)]
+    if len(matches) == 1:
+        copy = matches[0]
+        return reading('data_handoff', '动作', f"将{value}移交至{copy['variable']}，清理源记录",
+                       '步号比较分别使能数据复制、清理及写步，出口没有额外放行触点',
+                       copy=source_location(copy), clear=source_location(call), source=source_location(edge.site))
 
 
 def conditional_commands(index, edge, effects):
@@ -207,6 +251,8 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                        original=note, write=edge.end, source=source_location(edge.site))
     if has_action:
         return None
+    if result := data_handoff(index, edge, gate, effects):
+        return result
     if result := _received_result(index, edge, gate, title):
         return result
     reads = [d for d in edge.site.get('dependencies', ()) if d['kind'] == 'contact_at_read']
@@ -227,6 +273,18 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                        '出口比较测量值与上下限，每组有独立的零设定旁路', ranges=checks, source=source_location(edge.site))
     if not edge.guard_known:
         return None
+    if not any(data['role'] == 'source_call' for _, _, data in effects):
+        exchanges = [r['exchange'] for r in roles if r.get('exchange')]
+        if exchanges:
+            labels = ['等待' + x['peer'] + ('置位' if x['level'] else '复位')
+                      + symbol_reading(index, x['signal'], edge.site)['text'] for x in exchanges]
+            return reading('same_step_exchange', '等待', '，'.join(labels),
+                           '同一步发出的单次请求与对端的条件应答分别控制两侧写步',
+                           exchanges=exchanges, source=source_location(edge.site))
+        if result := monitored_input(index, edge, gate, common):
+            return result
+        if result := forwarded_permission(index, edge, gate, common, title):
+            return result
     pairs = guarded_requests(edge, gate, effects)
     if pairs:
         rest = {a.key() for a in terms(gate, 'and')} - {Expr('signal',(p['feedback'],)).key() for p in pairs}

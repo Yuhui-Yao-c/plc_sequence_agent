@@ -477,6 +477,9 @@ def _row_duty(pair, desc, info, source):
     start = pair['开始标签']
     step = source.get(start.casefold(), {})
     branch = pair.get('分支ID') or pair.get('首个源码分支')
+    if (not branch and info.get('candidate_duty') and info.get('endpoint_candidate') == pair.get('同端点候选分支')):
+        candidate = Duty(**info['candidate_duty'])
+        return Duty(candidate.kind, candidate.basis, '暂定', candidate.review).with_review('按该端点唯一源码路径归属，实际写点待核')
     # An exact exit can differ from the shared heading or from another exit
     # with identical endpoints. Never transfer a sibling's classification.
     item = step.get('exit_kinds', {}).get(branch, {}) if branch else step
@@ -497,7 +500,8 @@ def _row_duty(pair, desc, info, source):
         # snapshot may lack semantic duties or even the concrete write table.
         if info.get('description_refs') and info.get('description'):
             documented = heading_duty(info['description'], start)
-        if documented is None and _wait_role(desc) and (not step.get('fact_schema') or _origin(desc) != 'LLM'):
+        if documented is None and _wait_role(desc) and (not step.get('fact_schema') or _origin(desc) != 'LLM'
+                or (branch and info.get('relation') == 'direct' and duty.level == '暂定')):
             level = '源码注释' if _origin(desc) in ('注释', '注释+逻辑', '注释+采样') else '暂定'
             documented = Duty('等待', desc['等待依据'], level)
         # A starting-step annotation on a skipped observation cannot override

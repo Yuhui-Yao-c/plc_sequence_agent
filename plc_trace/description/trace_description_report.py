@@ -169,8 +169,20 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
-        if fact.get('original'):
-            lines.append(f"原注「{fact['original']}」，该出口实际写入 {fact['write']}")
+        if original := fact.get('original'):
+            if 'write' in fact:
+                lines.append(f"原注「{original}」，该出口实际写入 {fact['write']}")
+            elif fact.get('instance'):
+                lines.append(f"原注「{original}」，轴实例 {fact['instance']['symbol']}，到位反馈 {fact['feedback']}")
+        for tag, proof in fact.get('inputs', {}).items():
+            endpoint = proof['mapping'][-1]
+            lines.append(f"{tag} ← {proof['input']} ← {endpoint['address']}（XML行{endpoint['line']}）")
+        for path in fact.get('paths', ()):
+            grants = '、'.join(f"{w['controller']}={w['step']}" for w in path['grants'])
+            lines.append(f"{grants} 供给 {path['permission']}，本步据此置位 {path['relay']}")
+        for x in fact.get('exchanges', ()):
+            for w in (x['request'], x['response']):
+                lines.append(f"{w['controller']}={w['step']} {'置位' if w['level'] else '复位'} {x['signal']}" + _location(w['source']))
         for record in info.get('direct', ()) or info.get('start_state_writes', ()):
             lines.append('源码门控 ' + record['guard'] + _location(record))
         return '\n'.join(lines)

@@ -8,8 +8,9 @@ from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, i
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
-from plc_trace.analysis.outlet_facts import conditional_commands, outlet_reading
+from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, outlet_reading
 from plc_trace.analysis.phase_releases import ReleaseIndex
+from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.step_duty import exit_duty, heading_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
@@ -91,6 +92,7 @@ class WaitIndex:
         self.contracts = CompletionContracts(self.scan)
         self.releases = ReleaseIndex()
         self.raw_move_sites = []
+        self.data_copies = defaultdict(list)
         options = {}
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
@@ -101,6 +103,9 @@ class WaitIndex:
             options['include_scalar_writes'] = True
             def read_commands(model):
                 self.raw_move_sites = model.get('raw_move_sites', [])
+                for site in self.raw_move_sites:
+                    if site.get('copy_from') and not site['issue'] and site['guard']:
+                        self.data_copies[site['scope'], site['network']].append(site)
                 self.contracts.read(model)
                 self.releases.read(model)
             options['on_commands'] = read_commands
@@ -258,8 +263,7 @@ class WaitIndex:
             if coverage is not None:
                 for e in report['exits']:
                     coverage[e['id']] = coverage_record(self.channels[channel], step, e)
-            signals = dict.fromkeys(c['condition'] for e in report['exits'] for c in e['conditions']
-                                    if c['handshake_peers'] or c['peer_step_controller'])
+            signals = dict.fromkeys(signal for e in report['exits'] for signal in e['signals'])
             # Retain concrete write IDs for drill-down in the independent wait-steps report.
             if process_facts is not None:
                 relay_tags = {name for signal in signals for name in operands(source_condition(signal))}
@@ -270,8 +274,7 @@ class WaitIndex:
             record = dict(fact_schema=1, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
-                                                   signals=[c['condition'] for c in e['conditions']
-                                                            if c['handshake_peers'] or c['peer_step_controller']])
+                                                   signals=e['signals'])
                                       for e in report['exits']})
             result[f'{channel}={step}'] = record
             for alias in aliases.get(self.channels[channel], ()):
@@ -386,6 +389,10 @@ class WaitIndex:
                        and atom.key() in necessary else [])
                 if ack:
                     producers = sorted(set(producers) | {w['controller'] for w in ack})
+                exchange = (same_step_exchange(self, edge, atom) if test and not at_entry
+                            and atom.key() in necessary else None)
+                if exchange:
+                    producers = sorted(set(producers) | {exchange['peer']})
                 peer_ch = atom.args[0].casefold() if atom.kind == 'eq' else None
                 peer_state = (self.channels.get(peer_ch) if atom.kind == 'eq' and peer_ch in self.independent_cursors and peer_ch != channel
                               and self.index.incoming.get((peer_ch, atom.args[1])) and not at_entry
@@ -395,7 +402,7 @@ class WaitIndex:
                 peers.update(producers)
                 roles.append(dict(condition=atom.text(), required=atom.key() in necessary,
                                   at_known_entry=at_entry, handshake_peers=producers, peer_step_controller=peer_state,
-                                  ack_release=ack,
+                                  ack_release=ack, **({'exchange': exchange} if exchange else {}),
                                   role=('entry_check' if at_entry else 'handshake' if producers else
                                         'peer_step' if peer_state else 'guard')))
                 for var in operands(atom):
@@ -454,12 +461,28 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
+                    if fact := bound_axis_reading(self, edge, note, plan):
+                        report['reading'] = fact
             if not report.get('phase_plan', {}).get('phases'):
                 fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
                 if fact:
                     report['reading'] = fact
                     report['classification'] = 'wait' if fact['kind'] == '等待' else 'action'
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
+                    if fact['rule'] == 'data_handoff':
+                        report['review_reasons'] = [r for r in report['review_reasons'] if r != 'unclassified_call']
+            report['signals'] = [r['condition'] for r in roles if r['handshake_peers'] or r['peer_step_controller']]
+            fact = report.get('reading', {})
+            if fact.get('rule') in ('monitored_field_input', 'forwarded_permission'):
+                field = fact['rule'] == 'monitored_field_input'
+                tags = set(fact['inputs']) if field else {p['relay'] for p in fact['paths']}
+                for role in roles:
+                    test = bool_test(source_condition(role['condition']))
+                    if role['role'] == 'guard' and test and test[0] in tags:
+                        role['role'] = 'field_input' if field else 'forwarded_permission'
+                report['signals'].append(fact['normal'] if field else fact['condition'])
+                for path in fact.get('paths', ()):
+                    peers.update(w['controller'] for w in path['grants'])
             report['duty'] = asdict(exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1))
             if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')
                     and report.get('command_required_on_exit') is False and report['duty']['kind'] == '动作'):

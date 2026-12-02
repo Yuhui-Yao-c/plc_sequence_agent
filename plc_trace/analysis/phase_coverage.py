@@ -33,6 +33,8 @@ def coverage_record(channel, step, exit):
         verdict, reason = '仅动作边界', fact['basis']
     elif fact.get('kind') == '等待':
         verdict, reason = '等待出口', fact['basis']
+    elif fact.get('rule') == 'data_handoff':
+        verdict, reason = '数据交接', fact['basis']
     elif calls:
         verdict, reason = '完成边界待核', '本步有调用，未证明其完成反馈构成此出口的必要边界'
     elif exit['classification'] == 'wait':

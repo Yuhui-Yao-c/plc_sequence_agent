@@ -20,8 +20,10 @@ def position(site):
 def same_block(a, b):
     if not all((a.get(k) or '') == (b.get(k) or '') for k in ('scope', 'program', 'network', 'binding')):
         return False
-    if 'offset' in a or 'offset' in b:
-        return ('offset' in a and 'offset' in b and a['source_line'] == b['source_line']
+    # PLCopen LD records use -1 for the absent ST offset.
+    a_st, b_st = (position(site)[1] >= 0 for site in (a, b))
+    if a_st or b_st:
+        return (a_st and b_st and a['source_line'] == b['source_line']
                 and (not a.get('body') or not b.get('body') or a['body'] == b['body']))
     return bool(a.get('network') or a.get('node'))
 

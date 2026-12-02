@@ -2,7 +2,7 @@
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import TRUE, compatible, negate
+from plc_trace.analysis.boundary_logic import TRUE, combine, compatible, negate
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.extract_step_variables import _executable_text
@@ -17,12 +17,41 @@ _EARLY_EXIT = re.compile(r'\b(?:RETURN|EXIT|JMP|GOTO|CONTINUE)\b', re.I)
 _FLOW = re.compile(r'\b(?:IF|CASE|FOR|WHILE|REPEAT|RETURN|JMP|GOTO)\b', re.I)
 _SCALAR = r'(?:BOOL|BYTE|WORD|DWORD|LWORD|U?SINT|U?INT|U?DINT|U?LINT)'
 _COPY = re.compile(r'(?:(?:'+_SCALAR+r'_TO_'+_SCALAR+r')\s*\(\s*('+_PATH+r')\s*\)|('+_PATH+r'))', re.I)
-_INPUT = re.compile(r'^%I(?:[XBWDL])?\d+(?:\.\d+)*$|^ECAT://[^/]+/(?:[^/]*\btransmit\s+PDO\b|IO Inputs(?:_|\b))', re.I)
+_INPUT = re.compile(r'^%I(?:[XBWDL])?\d+(?:\.\d+)*$|^ECAT://[^/]+/(?![^/]*(?:receive\s+PDO|digital\s+output))'
+                    r'(?:[^/]*\btransmit\s+PDO\b|IO Inputs(?:_|\b)|[^/]*[ _]digital\s+inputs?\s+CH\d+)', re.I)
 _TIME = re.compile(r'(?:T|TIME)#((?:\d+(?:\.\d+)?(?:MS|US|NS|D|H|M|S))+)', re.I)
 
 
 def positive_preset(text):
     return bool(_TIME.fullmatch(text) and any(c in '123456789' for c in text.split('#')[-1]))
+
+
+def indexed_copies(code):
+    """Expand a bounded, straight FOR of addressed copies. Reject the entire loop on ambiguity."""
+    loop = re.fullmatch(r'\s*FOR\s+([^\W\d]\w*)\s*:=\s*(\d+)\s+TO\s+(\d+)\s+DO\b(.*?)\bEND_FOR\s*;?\s*', code, re.I | re.S)
+    if not loop:
+        return []
+    iterator, lo, hi, body = loop.groups()
+    count = int(hi) - int(lo) + 1
+    statements = list(re.finditer(r'([^;]+);', body))
+    if not statements or body[statements[-1].end():].strip() or count <= 0 or count * len(statements) > 32768:
+        return []
+    index = re.compile(r'\[\s*' + re.escape(iterator) + r'(?:\s*\*\s*(\d+))?(?:\s*([+-]\s*\d+))?\s*\]', re.I)
+    result = []
+    for statement in statements:
+        pair = re.fullmatch(r'\s*(' + _PATH + r')\s*:=\s*(' + _PATH + r')\s*', statement[1])
+        if not pair or not all(index.search(v) for v in pair.groups()):
+            return []
+        line = 1 + code.count('\n', 0, loop.start(4) + statement.start() + pair.start(1))
+        for i in range(int(lo), int(hi) + 1):
+            def address(m):
+                offset = int(''.join((m[2] or '0').split()))
+                return f'[{i * int(m[1] or 1) + offset}]'
+            target, value = (re.sub(r'\s+', '', index.sub(address, v)) for v in pair.groups())
+            if not fixed_path(target) or not fixed_path(value):
+                return []
+            result.append((target, value, line))
+    return result
 
 
 class ReleaseIndex:
@@ -36,6 +65,8 @@ class ReleaseIndex:
         self.watchdogs = defaultdict(list)
         self.unknown_roots = set()
         self.changed = set()
+        self.coil_sites = {}
+        self.coils = defaultdict(list)
 
     def read(self, model):
         self.blocks = model.get('native_inline_slices', ())
@@ -49,7 +80,11 @@ class ReleaseIndex:
                     timer_nodes.add(key)
             if '=' in row['arguments']:
                 self.calls.append((site, row['command'].casefold(), named_arguments(row['arguments'])))
-            if row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
+            if row.get('program_coil'):
+                self.coil_sites[row['scope'], row['node'], row['source_line']] = {
+                    k: row[k] for k in ('scope', 'source_line', 'node', 'command', 'arguments', 'guard',
+                                        'guard_complete', 'coil_edge', 'negated')}
+            elif row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
                 self.write_sites.append((site, row['arguments']))
         for row in model.get('range_writes', ()):
             self.write_sites.append((row, row['base']))
@@ -94,7 +129,18 @@ class ReleaseIndex:
                     continue
                 wire = WireBody(body)
                 for node in body:
-                    if tag(node) in ('coil', 'outVariable', 'inOutVariable'):
+                    if tag(node) == 'coil' and continuous:
+                        try:
+                            guard = wire.cp(node).text()
+                        except (WireError, ValueError):
+                            guard = ''
+                        ident = node.get('localId', '')
+                        self.coil_sites[scope, ident, node.sourceline] = dict(
+                            site, source_line=node.sourceline, node=ident, arguments=own_expr(node),
+                            command='coil_' + {'set':'set', 'reset':'reset'}.get(node.get('storage', '').lower(), 'write'),
+                            guard=guard, guard_complete=bool(guard), coil_edge=node.get('edge', 'none').lower(),
+                            negated=node.get('negated', '').lower() == 'true')
+                    elif tag(node) in ('coil', 'outVariable', 'inOutVariable'):
                         self.write_sites.append((site, own_expr(node)))
                     if tag(node) != 'block' or not (name := node.get('instanceName')):
                         continue
@@ -142,6 +188,12 @@ class ReleaseIndex:
             limit = flow.start() if flow else len(code)
             mode = index.bound(dict(block, guard=block['external_guard']), '') if block.get('external_guard') else None
             straight = mode is not None and (mode == TRUE or bool_test(mode)) and not block.get('external_issue')
+            if straight and (copies := indexed_copies(code)):
+                for name, value, line in copies:
+                    target = record_target(name, block)
+                    self.copies[target].append(dict(signal=name, source=index.address(value, block),
+                        line=block['source_line'], scope=block['scope'], st_line=line, when=mode.text()))
+                continue
             for match in _ASSIGN.finditer(code):
                 pos = match.start() - 1
                 while pos >= 0 and code[pos].isspace():
@@ -169,6 +221,13 @@ class ReleaseIndex:
                 if target := record_target(match[1], block):
                     self.changed.add(target)
         self.blocks = self.write_sites = ()
+        self.other_writes = self.changed.copy() | set(self.copies)
+        for row in self.coil_sites.values():
+            if key := record_target(row['arguments'], row):
+                self.changed.add(key)
+                gate = index.bound(row, '') if row['guard_complete'] else None
+                self.coils[key].append((row, gate))
+        self.coil_sites.clear()
         destinations = set(self.copies) | self.changed
         self.prefixes = {name[:m.start()] for name in destinations for m in re.finditer(r'[.\[]',name)}
         self.destinations = destinations
@@ -242,6 +301,52 @@ class ReleaseIndex:
             proof.append(refs[0])
             name = refs[0]['source']
         return []
+
+    def input_contact(self, name):
+        """A field input, or one cyclic coil carrying it with mode-exclusive simulation writers."""
+        if direct := self.provenance(name, retained=True):
+            return dict(input=name, mapping=direct, when='TRUE')
+        key = name.casefold()
+        definitions = self.coils.get(key, ())
+        coils = [(w, gate) for w, gate in definitions if w['command'].casefold() == 'coil_write']
+        ancestors = [key[:m.start()] for m in re.finditer(r'[.\[]', key)]
+        if (len(coils) != 1 or key in self.other_writes or key in self.prefixes or key in self.unknown_roots or
+                any(k in self.destinations or k in self.unknown_roots for k in ancestors)):
+            return None
+        coil, gate = coils[0]
+        if gate is None or coil.get('negated') or coil.get('coil_edge', 'none') != 'none':
+            return None
+        terms = gate.args if gate.kind == 'and' else (gate,)
+        if not all(bool_test(a) for a in terms):
+            return None
+        inputs = [(a, trail) for a in terms if a.kind == 'signal' and
+                  (trail := self.provenance(a.args[0], retained=True))]
+        if len(inputs) != 1:
+            return None
+        contact, trail = inputs[0]
+        mode = combine('and', *(a for a in terms if a != contact))
+        overrides = []
+        for writer, control in definitions:
+            if writer is coil:
+                continue
+            if control is None or compatible(combine('and', mode, control), '', 0, check_remaining=True):
+                return None
+            overrides.append(dict(line=writer['source_line'], scope=writer['scope'], when=control.text()))
+        return dict(input=contact.args[0], mapping=trail, when=mode.text(), line=coil['source_line'],
+                    scope=coil['scope'], alternate_writers=overrides)
+
+    def owns_coils(self, signal, writers):
+        """Every physical write to the flag must be one of the scoped protocol instructions."""
+        key = signal.casefold()
+        if key in self.other_writes or key in self.prefixes or key in self.unknown_roots or any(
+                key[:m.start()] in self.destinations or key[:m.start()] in self.unknown_roots
+                for m in re.finditer(r'[.\[]', key)):
+            return False
+        def location(site):
+            return site['scope'], site.get('node'), site['source_line']
+        rows = self.coils.get(key, ())
+        return bool(rows) and all(control is not None and not row.get('negated') for row, control in rows) and (
+            {location(row) for row, _ in rows} == {location(w['source']) for w in writers})
 
     def external(self, edge, expr, at_entry):
         if at_entry or expr.kind != 'eq' or not isinstance(expr.args[1], int):

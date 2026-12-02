@@ -486,11 +486,17 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                      and direct[0] in outcome['candidates'] and direct[0] in evidence else '')
         if candidate and not reading_id and not first_hop:
             local = fact(candidate)
-            duty = cached['step_kinds'].get(f'{key[0]}={key[1]}', {}).get('duty', {})
-            if local.get('outlet_reading') and local['outlet_reading']['kind'] == duty.get('kind'):
+            step = cached['step_kinds'].get(f'{key[0]}={key[1]}', {})
+            origin = outcome['origin']
+            sole_route = (not any(origin.get(k) for k in ('other_routes', 'local_search_limited', 'entry_writers', 'intermediate_writers'))
+                          and not outcome['unresolved'] and len(origin['routes']) == 1
+                          and origin['routes'][0]['hops'] == [[candidate]])
+            if local.get('outlet_reading') and (sole_route or local['outlet_reading']['kind'] == step.get('duty', {}).get('kind')):
                 reading_id = observation_id(label, row['结束标签'])
                 observation_readings[reading_id] = dict(local, relation='observation_candidate',
                     semantic_candidates=[candidate], endpoint_candidate=candidate)
+                if sole_route:
+                    observation_readings[reading_id]['candidate_duty'] = step.get('exit_kinds', {}).get(candidate, {}).get('duty')
         comparison.append({**row, **origin_columns(outcome['origin']), '待核写入': detail, '同端点候选分支': candidate,
                            '待核出口': '、'.join(f"{e.start} → {e.end} {location(e.site)}" for e in pending),
                            '工况核对信号': '、'.join(signals), '分支判定': outcome['state'], '分支ID': outcome.get('branch', ''),

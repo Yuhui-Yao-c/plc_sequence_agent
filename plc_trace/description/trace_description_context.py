@@ -460,7 +460,8 @@ def _validate_action_clauses(result, context):
     actions = result.get('actions')
     if not isinstance(actions, list) or not actions:
         return None, 'B档须提交动作分句actions，逐项交代对象和动作'
-    if (context.get('source_duty', {}).get('kind') == '动作' and
+    duty = context.get('source_duty', {})
+    if (duty.get('kind') == '动作' and not (duty.get('level') == '暂定' and duty.get('flow_default')) and
             any(isinstance(c, dict) and c.get('condition_use') == 'wait' for c in actions)):
         return None, '该出口的源码职责为动作，普通门控须按条件判断描述'
     reasoning, kind = result.get('reasoning'), result.get('kind')

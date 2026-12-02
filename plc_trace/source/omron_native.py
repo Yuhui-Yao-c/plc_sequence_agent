@@ -591,8 +591,9 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             if k=='Block' and upper=='MOVE':
                 targets=wire.targets(n)
                 if not targets:stats['moves_without_explicit_sink']+=1
-                try:val=integer(wire.value(pin(n,'IN')))
-                except NativeWireError:val=None
+                try:source_value=wire.value(pin(n,'IN'))
+                except NativeWireError:source_value=''
+                val=integer(source_value)
                 for v in targets:
                     bs=binding_of(v,scope,pou)
                     if val is not None:observe(v,val,'assignment',scope,network,node,n.sourceline or line,comment,bs)
@@ -600,6 +601,8 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                     if include_scalar_writes:
                         raw = dict(scope=scope, node=node, source_line=n.sourceline or line, variable=v,
                                    target=val, starts=[], guard='', issue='', comment=comment)
+                        if val is None and re.fullmatch(IDENT, source_value):
+                            raw.update(copy_from=source_value, network=str(network))
                         raw_move_sites.append(raw)
                     upstream=[];g=None;control=None;issues=[]
                     try:
@@ -704,6 +707,9 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                 cmd='coil_'+n.get('latch','write');args=n.get('operand','')
             else:cmd=n.get('typeName','');args=wire.args(n)
             definition = {}
+            if include_scalar_writes and kind(n) == 'Coil' and pou is not None and local(pou) == 'Program':
+                definition.update(program_coil=True, coil_edge=n.get('edge', 'none'),
+                                  negated=n.get('negated', 'false').lower() == 'true')
             if (include_scalar_writes and kind(n) == 'Block' and cmd.upper() == 'TON'
                     and 'TON' not in wire.contracts and n.get('instanceName')):
                 try:
