@@ -117,7 +117,12 @@ class TimeBreakdownTests(unittest.TestCase):
                     self.assertIn(part, chain)
                 self.assertIn('XML行' if expected else '动作描述待核', chain)
                 self.assertEqual(row[13].value, None if i == 4 else 1)
-                for cell in row[3:]:
+                kind_cell = row[3]
+                if i == 4:
+                    self.assertIsNone(kind_cell.fill.patternType)
+                else:
+                    self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFF0000'))
+                for cell in row[4:]:
                     if i in (0, 1, 9, 10):
                         self.assertEqual(cell.fill.fgColor.rgb[-6:], 'FFFF00' if i in (0, 9) else '969696')
                     else:

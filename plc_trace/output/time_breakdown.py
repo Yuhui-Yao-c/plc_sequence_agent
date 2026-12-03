@@ -44,7 +44,7 @@ LEFT = Alignment(horizontal='left', vertical='center')
 GROUP = Alignment(horizontal='center', vertical='center', wrap_text=True)
 FILLS = {name: PatternFill('solid', fgColor='FF'+color) for name, color in (
     ('表头', 'CCFFFF'), ('端列', 'CC99FF'), ('构成要素', 'FFCC99'),
-    ('待料', 'FFFF00'), ('堵料', '969696'))}
+    ('等待', 'FF0000'), ('待料', 'FFFF00'), ('堵料', '969696'))}
 
 
 def _cell(sheet, row, col, value=None):
@@ -637,7 +637,9 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                         cell = _cell(sheet, r, col, value)
                         if heading == '动作' and value and values['link']:
                             phase_links[values['link']] = cell
-                        if col >= 4 and role in ('待料', '堵料'):
+                        if heading == '动作' and value == '等待':
+                            cell.fill = FILLS['等待']
+                        elif col >= 4 and role in ('待料', '堵料'):
                             cell.fill = FILLS[role]
                         if heading in ('动作时间', '完成时间', '时长（ms）', '目标时长'):
                             cell.number_format = '0.00##'
