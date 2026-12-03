@@ -719,14 +719,20 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                                   negated=n.get('negated', 'false').lower() == 'true')
                 # Keep symbolic scalar comparisons and TON.Q on the *coil's* wire.
                 # This is diagnostic evidence only; the ordinary command guard keeps its grade.
-                if g is None and any(x.get('typeName') in ('<','>','<=','>=') for x in up):
+                scalar_check = any(x.get('typeName') in ('<','>','<=','>=') for x in up)
+                if g is None and (scalar_check or cmd == 'coil_set'):
                     try:
                         expr, predicates, _ = wire.symbolic_gate(control)
+                        if cmd == 'coil_set':
+                            definition['protocol_guard'] = expr.text()
                         if all(item['kind'] == 'scalar_relation' for item in predicates.values()):
                             guard = expr.text()
                             for key, item in predicates.items():
                                 guard = guard.replace(key, '(' + item['expression'] + ')')
-                            definition['comparison_guard'] = guard
+                            if scalar_check:
+                                definition['comparison_guard'] = guard
+                            if cmd == 'coil_set':
+                                definition['protocol_guard'] = guard
                     except (NativeWireError, BoundarySyntaxError):
                         pass
             if (include_scalar_writes and kind(n) == 'Block' and cmd.upper() == 'TON'

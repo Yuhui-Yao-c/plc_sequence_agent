@@ -470,6 +470,8 @@ def _validate_action_clauses(result, context):
         return None, '须回传行性质和基于引用的推断说明reasoning'
     if source_kind == '其它' and kind in ('工艺等待', '机械动作'):
         return None, '源码已证实该出口为纯判断，请按逻辑判断描述'
+    if source_kind == '第三方动作' and kind in ('工艺等待', '机械动作'):
+        return None, '源码已绑定外部设备请求及回执，请按外部设备任务描述'
     legacy = context.get('schema') == LEGACY_CLAUSE_SCHEMA
     if legacy:
         from plc_trace.description.trace_description_legacy import _KINDS, check_v3_phrase

@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 from plc_trace.analysis.wait_conditions import leaves, operands, truth
+from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.trace_to_pairs import (
     INTEGER_TYPES, NS_PER_MS, _find_tables, _prepare_parts, _sample_period, _specified_period, recording_rows,
 )
@@ -230,6 +231,7 @@ class Observations(RecordingReader):
         self.emit = emit
         self.recordings = []
         self.aliases = aliases or {}
+        self.external = {}
         for step in steps:
             self.steps[step.channel][step.value] = step
             self.totals[step.channel, step.value] = dict(recordings_with_channel=0, segments=0,
@@ -240,6 +242,13 @@ class Observations(RecordingReader):
         for step in steps:
             self.wanted.update(step.report['signal_writers'])
             self.wanted.update(step.report['peer_controllers'])
+            facts = {e.write.id: e.report.get('reading') for e in step.exits}
+            if any(f and f.get('rule') == 'external_task' for f in facts.values()):
+                self.totals[step.channel,step.value]['device_release_counts'] = Counter()
+                for dest in {e.write.end for e in step.exits}:
+                    releases = ExternalReleases({e.write.id: facts[e.write.id] for e in step.exits if e.write.end == dest})
+                    self.external[step.channel, step.value, dest] = releases
+                    self.wanted.update(releases.tags)
 
     def replay(self, recording, frame, channels):
         for name in channels:
@@ -289,7 +298,14 @@ class Observations(RecordingReader):
                         gates[0]['gate_at_first_sample'] is False and gates[0]['status'] == 'sampled_gate_release' and
                         gates[0]['release_fully_sampled']):
                     total['observed_condition_waits'] += 1
-        self.emit(dict(recording=recording, channel=step.channel, step=step.value,
+        device = {}
+        if not right and 'device_release_counts' in total:
+            releases = self.external.get((step.channel, step.value, dest))
+            result = (releases.observe(frame, end) if releases and not left and not step.report['unresolved_exits']
+                      and not any(e.report['other_entry_writes'] for e in step.exits if e.write.end == dest) else None)
+            device['device_release'] = result or dict(route=UNKNOWN)
+            total['device_release_counts'][device['device_release']['route']] += 1
+        self.emit(dict(recording=recording, channel=step.channel, step=step.value, **device,
             first_index=frame.indices[start], first_ms=frame.times[start], last_index=frame.indices[end-1],
             exit_index=None if right else frame.indices[end], exit_ms=None if right else frame.times[end],
             to=dest, left_censored=left, right_censored=right, dwell_ms=duration,

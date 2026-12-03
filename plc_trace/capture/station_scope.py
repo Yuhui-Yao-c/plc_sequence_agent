@@ -51,7 +51,10 @@ def at_path(definition, parts, index):
     suffix = '.'.join(parts[index:])[len(field):].casefold()
     result = [{**site, 'kind': 'declaration', 'path': prefix}]
     if suffix:
-        result.extend({**item, 'kind': 'element', 'path': '.'.join(parts)} for item in elements.get(suffix, []))
+        # Sysmac writes a member of a scalar instance as "Field[i]", and an
+        # array instance as "[j].Field[i]". Preserve the addressed element.
+        result.extend({**item, 'kind': 'element', 'path': '.'.join(parts)}
+                      for key in dict.fromkeys((suffix, suffix.removeprefix('.'))) for item in elements.get(key, ()))
     return result
 
 

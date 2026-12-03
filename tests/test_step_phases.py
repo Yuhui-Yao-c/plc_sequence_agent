@@ -321,7 +321,7 @@ class PhaseTests(unittest.TestCase):
             self.assertTrue(source_rows)
             self.assertTrue(all(r[3] == '动作' and '反馈归属待核' in r[14] for r in source_rows),
                             [(r[3], r[14]) for r in source_rows])
-            self.assertTrue(all(r[3] in ('动作', '等待', '其它') for r in list(book.active.values)[2:] if r[8] and r[9]))
+            self.assertTrue(all(r[3] in ('动作', '等待', '其它', '第三方动作') for r in list(book.active.values)[2:] if r[8] and r[9]))
         finally:
             book.close()
         plan_path.unlink()

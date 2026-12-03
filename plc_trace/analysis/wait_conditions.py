@@ -3,7 +3,7 @@ from decimal import Decimal
 import re
 from operator import eq, ne, gt, lt, ge, le
 
-from plc_trace.analysis.boundary_logic import Expr, TRUE, FALSE
+from plc_trace.analysis.boundary_logic import Expr, TRUE, FALSE, combine, negate
 from plc_trace.source.source_expressions import DECIMAL, combine_wiring, required_atoms
 
 COMPARE = {'eq': eq, 'ne': ne, 'veq': eq, 'vne': ne, 'gt': gt, 'lt': lt, 'ge': ge, 'le': le}
@@ -66,6 +66,16 @@ def leaves(expr):
             yield from leaves(child)
     elif expr not in (TRUE, FALSE):
         yield expr
+
+
+def replace_atoms(expr, values):
+    if expr.key() in values:
+        return TRUE if values[expr.key()] else FALSE
+    if expr.kind in ('and', 'or'):
+        return combine(expr.kind, *(replace_atoms(a, values) for a in expr.args))
+    if expr.kind == 'not':
+        return negate(replace_atoms(expr.args[0], values))
+    return expr
 
 
 def wire_tree(expr):

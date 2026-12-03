@@ -6,6 +6,7 @@ from pathlib import Path
 
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.branch_semantics import audit_writes
+from plc_trace.analysis.external_tasks import shared_task_reading
 from plc_trace.description.branch_readings import branch_reading, common_reading
 from plc_trace.trace.branch_visits import BranchVisits, route_difference
 from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
@@ -271,6 +272,8 @@ def origin_columns(origin):
 def observation_reading(selected, supported, fact, base, label):
     """Keep the comment and references of the actual evidence used for the observed pair."""
     facts = [fact(ident) for ident in selected]
+    if len(selected) > 1 and (base.get('outlet_reading') or {}).get('route') == 'unresolved':
+        return None
     if len(selected) == 1:
         basis = facts[0]
         if not basis.get('description'):
@@ -323,8 +326,8 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         named_writes[edge.body, edge.start, annotated_description({'dispatch_annotation': note})].append(ident)
     repeated_notes = {ident for group in named_writes.values() if len(group) > 1 for ident in group}
     profiles = cached.get('branch_semantics', {})
-    visits = BranchVisits(outcomes, profiles, cached.get('phase_aliases', {}), unresolved)
-    if trace_path and visits.gates:
+    visits = BranchVisits(outcomes, profiles, cached.get('phase_aliases', {}), unresolved, cached.get('step_kinds', {}))
+    if trace_path and (visits.gates or visits.external):
         visits.run(trace_path, sample_interval_ms)
     links = {}
     event_counts = Counter()
@@ -336,7 +339,8 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             yield {**row, **visits.event(key, row), '采集ID': row.get('采集ID') or '1', '分支判定': outcome['state'],
                    '分支ID': outcome.get('branch', '')}
     dump_rows(run / EVENTS_FILE, ['变量', 'from值', 'to值', '采集ID', '样本索引', '时间戳ms',
-                                  '计时状态', '有效停留ms', '分支判定', '分支ID', '首写点依据', '首写点', '判别信号'], event_rows())
+                                  '计时状态', '有效停留ms', '分支判定', '分支ID', '首写点依据', '首写点', '判别信号',
+                                  '设备任务放行', '设备放行依据'], event_rows())
     rows, evidence, states = [], {}, Counter()
     def source_info(edge, status):
         ident = edge.id
@@ -437,9 +441,13 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                         info['semantic_candidates'] = [e.id for e in index.outgoing[key[:2]]]
             possible = index.outgoing.get(key[:2], ())
             readings = [fact(e.id).get('outlet_reading') for e in possible]
-            if (readings and all(readings) and len({r['text'] for r in readings}) == 1
-                    and not info.get('source_issues') and key[:2] not in unresolved and (key[0], None) not in unresolved):
-                use_reading(info, readings[0], [e.id for e in possible])
+            if (readings and all(readings) and not info.get('source_issues')
+                    and key[:2] not in unresolved and (key[0], None) not in unresolved):
+                refs = [e.id for e in possible]
+                if len(refs) > 1 and (shared := shared_task_reading(dict(zip(refs, readings)))):
+                    use_reading(info, shared, refs)
+                elif len({r['text'] for r in readings}) == 1:
+                    use_reading(info, readings[0], refs)
             bind_description_duty(info, cached['step_kinds'].get(f'{key[0]}={key[1]}', {}).get('duty'))
             start_steps[ident] = info
         if event_counts[key] != row['发生次数']:

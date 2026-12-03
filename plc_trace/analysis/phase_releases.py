@@ -84,7 +84,7 @@ class ReleaseIndex:
             if row.get('program_coil'):
                 self.coil_sites[row['scope'], row['node'], row['source_line']] = {
                     k: row[k] for k in ('scope', 'network', 'source_line', 'node', 'command', 'arguments', 'guard',
-                                        'guard_complete', 'coil_edge', 'negated', 'comparison_guard') if k in row}
+                                        'guard_complete', 'coil_edge', 'negated', 'comparison_guard', 'protocol_guard') if k in row}
             elif row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
                 self.write_sites.append((site, row['arguments']))
         for row in model.get('range_writes', ()):

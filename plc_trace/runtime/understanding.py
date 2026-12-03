@@ -91,7 +91,7 @@ def run(args):
                                               trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
             csv_summary(stage/'wait_steps.csv', steps)
-            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v2', dialect=index.dialect,
+            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v3', dialect=index.dialect,
                        source_issues=index.issues, recordings=recordings, steps=[s.report for s in steps]))
             if inputs['source_sha256'] != fingerprint(source) or (trace and inputs['trace_sha256'] != trace_input_digest(trace)):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')

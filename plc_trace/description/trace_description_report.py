@@ -169,6 +169,23 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        for task in fact.get('tasks', ()):
+            request, reply = task['request'], task['reply']
+            send = request['port']
+            lines.append(f"发令步 {request['step']} 写 {send['signal']} = {request['value']}，设备回执 {task['accepted']}" + _location(request['source']))
+            for port in (send, reply):
+                route = [p.get('address') or p['signal'] for p in port['mapping']]
+                declaration = port.get('declaration_line') or port.get('direction_line')
+                lines.append(f"{port['signal']}（{port['label']}）" + (f" XML行{declaration}" if declaration else '') +
+                             ('，通讯映射 '+ '、'.join(route) if route else ''))
+        for route in fact.get('timers', ()) if fact.get('rule') == 'external_task' else ():
+            timer = route['timer']
+            lines.append(f"{timer['signal']}，预置 {timer['preset']}，输入 {timer['input']}" + _location(timer['source']))
+            lines.extend(f"{a['target']} 受 {a['guard']} 控制" + _location(a['source']) for a in route['alarms'])
+        if fact.get('without_feedback'):
+            lines.append('回执未满足时的旁路条件 '+fact['without_feedback'])
+        for route in fact.get('alternatives', ()) if fact.get('rule') == 'external_task' else ():
+            lines.append(f"候选写点 {route['write']}，{route['guard']}" + _location(route['source']))
         if original := fact.get('original'):
             if 'write' in fact:
                 lines.append(f"原注「{original}」，该出口实际写入 {fact['write']}")

@@ -6,6 +6,7 @@ import re
 from plc_trace.analysis.branch_semantics import compare_exits, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
 from plc_trace.analysis.decision_checks import routing_decision
+from plc_trace.analysis.external_tasks import ExternalTasks
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
@@ -168,6 +169,7 @@ class WaitIndex:
                 self.effects[key, site['step']].append((site, gate, effect))
 
         self.releases.bind(self)
+        self.external_tasks = ExternalTasks(self)
         self.feedback_writers = defaultdict(dict)
         def register(site, gate):
             source = location(site)
@@ -280,7 +282,7 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(fact_schema=3, classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=4, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=e['signals'], **({'decision':e['decision']} if e.get('decision') else {}))
@@ -377,6 +379,7 @@ class WaitIndex:
         peers = set()
         documented_exits = []
         routes = routing_decision(self, edges, effects, common)
+        external = self.external_tasks.readings(edges, common)
         for edge in edges:
             gate = self.guards[edge.id]
             necessary = required(gate)
@@ -489,6 +492,14 @@ class WaitIndex:
                 report['classification'] = 'decision'
                 report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
             report['signals'] = [r['condition'] for r in roles if r['handshake_peers'] or r['peer_step_controller']]
+            existing = report.get('reading', {})
+            if (edge.id in external and not has_action and not has_unknown_call and not protocol and not sync
+                    and not report.get('phase_plan', {}).get('phases') and existing.get('rule') in (None, 'monitored_field_input')
+                    and edge.id not in routes):
+                report['reading'] = external[edge.id]
+                if existing:
+                    report['reading']['input_monitor'] = existing
+                report['evidence'].append('external_device_task')
             fact = report.get('reading', {})
             if fact.get('rule') in ('monitored_field_input', 'forwarded_permission'):
                 field = fact['rule'] == 'monitored_field_input'

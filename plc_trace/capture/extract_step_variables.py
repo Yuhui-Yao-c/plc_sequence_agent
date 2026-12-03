@@ -332,6 +332,8 @@ class _SourceScan:
                             declaration_node = (node, ('variable', owner, name.casefold()))
                     if (plcopen and self.matcher is None and name and tag == 'variable' and not parent.body
                             and parent.tag.endswith('vars') and parent.tag != 'externalvars'):
+                        if declaration_node is None:
+                            declaration_node = (node, ('variable', None if parent.tag == 'globalvars' else unit, name.casefold()))
                         qualified = name if parent.tag == 'globalvars' or not unit else unit[1] + '.' + name
                         key = qualified.casefold()
                         if key in located_names:
