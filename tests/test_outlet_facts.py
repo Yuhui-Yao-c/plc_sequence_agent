@@ -126,12 +126,19 @@ class OutletFactTests(unittest.TestCase):
         self.assertEqual(len(fact['definition']['writes']),1)
 
     def test_reviewed_prose_cannot_reverse_a_current_source_duty(self):
-        context = dict(schema='trace-description-context-v4',basis='packet',evidence=[],required_actions=[],
-                       source_duty=dict(kind='动作'))
+        context = dict(schema='trace-description-context-v4',basis='packet',evidence=[],required_actions=[])
         result = dict(ok=True,basis='packet',kind='判断',reasoning='源条件',actions=[dict(condition_use='wait')])
-        accepted, issue = validate_context_result(result,context)
-        self.assertIsNone(accepted)
-        self.assertIn('普通门控',issue)
+        for kind in ('动作', '其它'):
+            with self.subTest(kind=kind):
+                accepted, issue = validate_context_result(result,dict(context,source_duty=dict(kind=kind)))
+                self.assertIsNone(accepted)
+                self.assertIn('普通门控',issue)
+        context['source_duty'] = dict(kind='其它')
+        for kind in ('工艺等待', '机械动作'):
+            with self.subTest(kind=kind):
+                accepted, issue = validate_context_result(dict(result,kind=kind,actions=[dict(condition_use='check')]),context)
+                self.assertIsNone(accepted)
+                self.assertIn('纯判断',issue)
 
     def test_equal_timer_presets_keep_the_two_inputs_distinct(self):
         st = ('HoldA(IN:=Phase=63 AND NOT Present, PT:=T#5s);'

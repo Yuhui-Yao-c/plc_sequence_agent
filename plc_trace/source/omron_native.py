@@ -545,6 +545,8 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         line=rung.sourceline or 0;stats['rungs']+=1
         comment='\n'.join(content(c) for c in rung if kind(c)=='Comment')
         wire=NativeRung(rung,contracts=contracts);cmps={};compared=defaultdict(set);commands=[]
+        first_transition = len(transitions)
+        selector_enables = {}
         if include_scalar_writes:
             for sink in wire.nodes:
                 if kind(sink) == 'DataSink' and refs(wire.input_cp(sink)) and sink.get('identifier'):
@@ -554,6 +556,11 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             cmp=wire.comparison(n)
             if cmp:
                 cmps[node]=cmp;v,num=cmp.args
+                if include_scalar_writes and cmp.kind == 'eq' and pin(n, 'EN') is not None:
+                    try:
+                        selector_enables[node] = wire.gate(pin(n, 'EN')).text()
+                    except (NativeWireError, BoundarySyntaxError):
+                        pass
                 observe(v,num,'comparison',scope,network,node,n.sourceline or line,comment,binding_of(v,scope,pou),'=' if cmp.kind=='eq' else '<>')
                 if cmp.kind=='eq':compared[v].add(num)
             if kind(n)=='Block':stats['blocks']+=1
@@ -710,6 +717,18 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             if include_scalar_writes and kind(n) == 'Coil' and pou is not None and local(pou) == 'Program':
                 definition.update(program_coil=True, coil_edge=n.get('edge', 'none'),
                                   negated=n.get('negated', 'false').lower() == 'true')
+                # Keep symbolic scalar comparisons and TON.Q on the *coil's* wire.
+                # This is diagnostic evidence only; the ordinary command guard keeps its grade.
+                if g is None and any(x.get('typeName') in ('<','>','<=','>=') for x in up):
+                    try:
+                        expr, predicates, _ = wire.symbolic_gate(control)
+                        if all(item['kind'] == 'scalar_relation' for item in predicates.values()):
+                            guard = expr.text()
+                            for key, item in predicates.items():
+                                guard = guard.replace(key, '(' + item['expression'] + ')')
+                            definition['comparison_guard'] = guard
+                    except (NativeWireError, BoundarySyntaxError):
+                        pass
             if (include_scalar_writes and kind(n) == 'Block' and cmd.upper() == 'TON'
                     and 'TON' not in wire.contracts and n.get('instanceName')):
                 try:
@@ -740,6 +759,11 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                     'node':node,'start':anchor,'command':cmd,'arguments':args,
                     'guard':g.text() if g is not None else '', 'guard_complete':g is not None,
                     'issue':issue,'path':[wire.node_id(x) for x in up],'comment':comment, **definition})
+        for transition in transitions[first_transition:]:
+            anchors = [node for var, value, node, _ in transition['selector_ports']
+                       if var.casefold() == transition['variable'].casefold() and value == transition['from']]
+            if len(anchors) == 1 and anchors[0] in selector_enables:
+                transition['selector_enable'] = selector_enables[anchors[0]]
         hd=HEAD_STEP.match(comment)
         if hd:
             for v,vals in compared.items():

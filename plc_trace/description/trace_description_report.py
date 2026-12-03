@@ -183,6 +183,11 @@ def annotation_evidence_text(info):
         for x in fact.get('exchanges', ()):
             for w in (x['request'], x['response']):
                 lines.append(f"{w['controller']}={w['step']} {'置位' if w['level'] else '复位'} {x['signal']}" + _location(w['source']))
+        for path in fact.get('fault_paths', ()):
+            for alarm in path['alarms']:
+                monitor = alarm.get('monitor')
+                delay = f"{monitor['signal']}（预置 {monitor['preset']}）且 " if monitor else ''
+                lines.append(f"{delay}{alarm['condition']} 时报警 {alarm['target']}" + _location(alarm['source']))
         for record in info.get('direct', ()) or info.get('start_state_writes', ()):
             lines.append('源码门控 ' + record['guard'] + _location(record))
         return '\n'.join(lines)

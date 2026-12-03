@@ -5,6 +5,7 @@ import re
 
 from plc_trace.analysis.branch_semantics import compare_exits, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
+from plc_trace.analysis.decision_checks import routing_decision
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
@@ -279,10 +280,10 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(fact_schema=2, classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=3, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
-                                                   signals=e['signals'])
+                                                   signals=e['signals'], **({'decision':e['decision']} if e.get('decision') else {}))
                                       for e in report['exits']})
             result[f'{channel}={step}'] = record
             for alias in aliases.get(self.channels[channel], ()):
@@ -375,6 +376,7 @@ class WaitIndex:
         signals = {}
         peers = set()
         documented_exits = []
+        routes = routing_decision(self, edges, effects, common)
         for edge in edges:
             gate = self.guards[edge.id]
             necessary = required(gate)
@@ -476,10 +478,16 @@ class WaitIndex:
                 if fact:
                     report['reading'] = fact
                     report['classification'] = ('transition' if fact['rule'] == 'data_handoff'
-                                                else 'wait' if fact['kind'] == '等待' else 'action')
+                                                else {'等待': 'wait', '动作': 'action', '其它': 'decision'}[fact['kind']])
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'unclassified_call']
+                    if fact['rule'] == 'limit_inspection':
+                        report['review_reasons'] = [r for r in report['review_reasons'] if r != 'incomplete_guard']
+            if edge.id in routes and not report.get('reading') and not intentional:
+                report['decision'] = routes[edge.id]
+                report['classification'] = 'decision'
+                report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
             report['signals'] = [r['condition'] for r in roles if r['handshake_peers'] or r['peer_step_controller']]
             fact = report.get('reading', {})
             if fact.get('rule') in ('monitored_field_input', 'forwarded_permission'):
@@ -506,11 +514,13 @@ class WaitIndex:
         if 'mixed' in classes:
             intent = 'mixed'
         elif 'wait' in classes:
-            intent = 'wait' if annotated_wait or classes <= {'wait','transition'} else 'mixed'
+            intent = 'wait' if annotated_wait or classes <= {'wait','transition','decision'} else 'mixed'
         elif annotated_wait:
             intent = 'mixed' if 'action' in classes else 'wait'
         elif 'action' in classes:
             intent = 'action'
+        elif 'decision' in classes and classes <= {'decision','transition'}:
+            intent = 'decision'
         elif classes == {'transition'}:
             intent = 'transition'
         else:

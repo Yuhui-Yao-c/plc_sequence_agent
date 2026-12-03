@@ -14,7 +14,7 @@ from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
 from plc_trace.trace.wait_observations import Observations
 from plc_trace.trace.phase_replay import build_phase_report
 
-LABELS = {'wait': '等待', 'action': '动作', 'mixed': '动作与等待并存', 'transition': '直接过渡', 'review': '待核'}
+LABELS = {'wait': '等待', 'action': '动作', 'decision': '逻辑判断', 'mixed': '动作与等待并存', 'transition': '直接过渡', 'review': '待核'}
 
 
 def add_arguments(parser):
@@ -91,7 +91,7 @@ def run(args):
                                               trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
             csv_summary(stage/'wait_steps.csv', steps)
-            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v1', dialect=index.dialect,
+            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v2', dialect=index.dialect,
                        source_issues=index.issues, recordings=recordings, steps=[s.report for s in steps]))
             if inputs['source_sha256'] != fingerprint(source) or (trace and inputs['trace_sha256'] != trace_input_digest(trace)):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')

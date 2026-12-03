@@ -31,6 +31,8 @@ def coverage_record(channel, step, exit):
             verdict, reason = '仅动作边界', '出口已由本步命令使能及完成反馈解释'
     elif requests:
         verdict, reason = '仅动作边界', fact['basis']
+    elif exit['classification'] == 'decision':
+        verdict, reason = '逻辑判断', exit['duty']['basis']
     elif fact.get('kind') == '等待':
         verdict, reason = '等待出口', fact['basis']
     elif fact.get('rule') == 'data_handoff':

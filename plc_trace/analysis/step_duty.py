@@ -98,7 +98,12 @@ def exit_duty(item, start, *, only_exit=False):
     issues.extend(plan.get('review', ()))
     fact = item.get('reading') or {}
     has_command = bool(commands or plan.get('commands') or 'actuator_command' in evidence)
-    if fact.get('rule') in CONTROL_READINGS and not has_command:
+    if kind == 'decision' and not has_command:
+        decision = item.get('decision') or fact
+        duty = Duty('其它', decision['basis'])
+        if equalities := decision.get('unchecked_equalities'):
+            issues.append('启用限值时，等于边界的情形未由该侧放行或越限条件覆盖（' + '、'.join(equalities) + '）')
+    elif fact.get('rule') in CONTROL_READINGS and not has_command:
         if fact['rule'] != 'data_handoff' and any(e['role'] == 'source_call' for e in effects):
             duty = provisional(fact['basis'] + '。同一步另有调用，机构归属待核', flow_default=True)
         else:

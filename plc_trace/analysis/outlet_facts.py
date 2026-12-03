@@ -4,16 +4,14 @@ from collections import defaultdict
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, negate
 from plc_trace.analysis.branch_semantics import position, same_block, source_location, symbol_reading
+from plc_trace.analysis.decision_checks import boolean_inspection, inspection_proof, range_checks, terms
 from plc_trace.analysis.feedback_successor import implies_at
+from plc_trace.analysis.step_duty import WAIT
 from plc_trace.analysis.permission_proofs import forwarded_permission, monitored_input
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.trace.trace_call_evidence import action_specs, device_label, named_arguments
-
-
-def terms(expr, op):
-    return expr.args if expr.kind == op else (expr,)
 
 
 def reading(rule, kind, text, basis, **evidence):
@@ -99,60 +97,6 @@ def conditional_commands(index, edge, effects):
     text = '按使能条件调用' + '、'.join(dict.fromkeys(labels)) + f'，核对转步{edge.end}的条件'
     return reading('conditional_command', '动作', text, '本出口的调用有独立使能，实际执行情况待核',
                    source=source_location(edge.site), commands=calls)
-
-
-def _range_pair(arm):
-    """Two directed comparisons around one subject, in either operand order."""
-    parts = terms(arm, 'and')
-    if len(parts) != 2:
-        return None
-    sides = []
-    for part in parts:
-        if part.kind in ('lt', 'gt', 'le', 'ge'):
-            a, b = part.args
-            op = {'lt':'<', 'le':'<=', 'gt':'>', 'ge':'>='}[part.kind]
-        elif part.kind == 'opaque_cmp':
-            match = re.fullmatch(r'@condition\(([^<>=()]+?)\s*(<=|>=|<|>)\s*([^<>=()]+?)\)', part.args[0])
-            if not match:
-                return None
-            a, op, b = (v.strip() for v in match.groups())
-        else:
-            return None
-        sides.append((str(a), op, str(b)))
-    subjects = {v.casefold() for v in sides[0][::2] if fixed_path(v)} & {
-        v.casefold() for v in sides[1][::2] if fixed_path(v)}
-    if len(subjects) != 1:
-        return None
-    subject, = subjects
-    bounds = {}
-    for a, op, b in sides:
-        if a.casefold() == subject:
-            name, limit = a, b
-            lower = op.startswith('>')
-        else:
-            name, limit = b, a
-            lower = op.startswith('<')
-        bounds['lower' if lower else 'upper'] = (limit, '=' in op)
-    if len(bounds) == 2:
-        return dict(subject=name, **bounds)
-
-
-def range_checks(gate):
-    """A disabled limit belongs only to its own parallel range arm."""
-    checks = []
-    for term in terms(gate, 'and'):
-        if term.kind != 'or' or len(term.args) != 2:
-            continue
-        for within, bypass in (term.args, term.args[::-1]):
-            pair = _range_pair(within)
-            if not pair:
-                continue
-            zeros = terms(bypass, 'and')
-            if len(zeros) != 2 or any(a.kind not in ('eq','veq') or str(a.args[1]) not in ('0','0.0') for a in zeros):
-                continue
-            if {a.args[0].casefold() for a in zeros} == {pair[k][0].casefold() for k in ('lower','upper')}:
-                checks.append(dict(pair, predicate=term.text(), key=term.key()))
-    return checks
 
 
 def guarded_requests(edge, gate, effects):
@@ -264,13 +208,25 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                        '本出口串联定时输出和同网可能改写的触点，采样未区分两次读取',
                        timer=delays[0], reads=reads, source=source_location(edge.site))
     checks = range_checks(gate)
-    if checks and all(t.key() in common or t.key() in {a['key'] for a in checks} for t in terms(gate,'and')):
+    proof = None
+    if not WAIT.match(title) and not any(r['handshake_peers'] or r['peer_step_controller'] for r in roles):
+        proof = inspection_proof(index, edge, gate, effects, common, checks)
+        if not proof and (outcome := boolean_inspection(index, edge, gate, effects, common)):
+            return reading('boolean_inspection', '其它', '核对' + outcome['comparisons'][0],
+                           '本步按当前条件写步，反向条件在同一处置位故障', **outcome, source=source_location(edge.site))
+    range_only = checks and all(t.key() in common or t.key() in {a['key'] for a in checks} for t in terms(gate, 'and'))
+    if proof or range_only:
         for a in checks:
             a.pop('key')
             a['declaration'] = symbol_reading(index, index.address(a['subject'], edge.site), edge.site)
         names = '、'.join(a['declaration']['text'] for a in checks)
-        return reading('range_with_bypass', '动作', f'核对{names}是否在各自设定范围内（各组上下限均为零时，该组免检）',
-                       '出口比较测量值与上下限，每组有独立的零设定旁路', ranges=checks, source=source_location(edge.site))
+        text = (f'核对{names}是否在各自设定范围内（各组上下限均为零时，该组免检）' if range_only else
+                '核对' + '、'.join(proof['comparisons']))
+        if proof:
+            return reading('limit_inspection', '其它', text, '限值比较直接使能写步，对应的反向越限另有故障写点',
+                           ranges=checks, **proof, source=source_location(edge.site))
+        return reading('range_with_bypass', '动作', text, '出口比较测量值与上下限，每组有独立的零设定旁路',
+                       ranges=checks, source=source_location(edge.site))
     if not edge.guard_known:
         return None
     if not any(data['role'] == 'source_call' for _, _, data in effects):

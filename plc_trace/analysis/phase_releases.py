@@ -63,6 +63,7 @@ class ReleaseIndex:
         self.copies = defaultdict(list)
         self.timers = defaultdict(list)
         self.watchdogs = defaultdict(list)
+        self.comparison_coils = defaultdict(list)
         self.unknown_roots = set()
         self.changed = set()
         self.coil_sites = {}
@@ -82,8 +83,8 @@ class ReleaseIndex:
                 self.calls.append((site, row['command'].casefold(), named_arguments(row['arguments'])))
             if row.get('program_coil'):
                 self.coil_sites[row['scope'], row['node'], row['source_line']] = {
-                    k: row[k] for k in ('scope', 'source_line', 'node', 'command', 'arguments', 'guard',
-                                        'guard_complete', 'coil_edge', 'negated')}
+                    k: row[k] for k in ('scope', 'network', 'source_line', 'node', 'command', 'arguments', 'guard',
+                                        'guard_complete', 'coil_edge', 'negated', 'comparison_guard') if k in row}
             elif row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
                 self.write_sites.append((site, row['arguments']))
         for row in model.get('range_writes', ()):
@@ -227,6 +228,11 @@ class ReleaseIndex:
                 self.changed.add(key)
                 gate = index.bound(row, '') if row['guard_complete'] else None
                 self.coils[key].append((row, gate))
+                if row.get('comparison_guard'):
+                    comparison = index.bound(dict(row, guard=row['comparison_guard']), '')
+                    for atom in required(comparison).values():
+                        if atom.kind == 'eq' and atom.args[0].casefold() in index.channels:
+                            self.comparison_coils[atom.args[0].casefold(), atom.args[1]].append((row, comparison))
         self.coil_sites.clear()
         destinations = set(self.copies) | self.changed
         self.prefixes = {name[:m.start()] for name in destinations for m in re.finditer(r'[.\[]',name)}

@@ -323,6 +323,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                                 selector=var, selector_ports=rel.get('selector_ports', ()))
                 if not grid and not any(str(p).startswith('token:') for p in rel['path']):
                     location['rung_order']=int(fragment) if fragment.isdigit() else None
+                if rel.get('selector_enable') and not bound.get('binding'):
+                    location['selector_enable'] = rel['selector_enable']
                 if dependencies:location['dependencies']=dependencies
                 if rel['id'] in network_notes:
                     location['comment'] = network_notes[rel['id']]
