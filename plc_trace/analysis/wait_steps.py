@@ -11,13 +11,15 @@ from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
 from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, direct_write_description, outlet_reading
-from plc_trace.analysis.phase_releases import ReleaseIndex
+from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.step_duty import DEVICE, exit_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
+from plc_trace.analysis.structural_releases import review_structure, structural_reading
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
+from plc_trace.description.branch_readings import structural_wording
 from plc_trace.source.plcopen_trace_control import step_comment_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.source.source_format import detect_source_format
@@ -127,14 +129,27 @@ class WaitIndex:
         self.effects = defaultdict(list)
         self.readers = defaultdict(list)
         self.possible_readers = defaultdict(list)
+        self.handoff_consumers = defaultdict(list)
+        self.selector_uses = defaultdict(set)
         self.protocols = {}
         for edge in self.index.writes.values():
             gate = self.bound(edge.site, edge.channel, use_selector=True)
             gate = factor(substitute(gate, self.channels.get(edge.channel, edge.channel), edge.start))
             self.guards[edge.id] = gate
-            if gate_known(edge):
+            full = gate_known(edge)
+            deps = edge.site.get('dependencies', ())
+            comparisons_only = bool(deps) and all(d['kind'] == 'scalar_relation' for d in deps)
+            if full or comparisons_only:
                 for test in set(contact_paths(gate)):
-                    self.possible_readers[test].append(edge)
+                    if full:
+                        self.possible_readers[test].append(edge)
+                    if edge.channel in self.independent_cursors:
+                        self.handoff_consumers[test[0]].append(edge)
+            if full and edge.site.get('selector_enable'):
+                selector = self.bound(dict(edge.site, guard=edge.site['selector_enable']), edge.channel)
+                for key, atom in required(selector).items():
+                    if bool_test(atom) and gate.key() == selector.key():
+                        self.selector_uses[edge.body, key].add(edge.start)
             for atom in required(gate).values():
                 test = bool_test(atom)
                 if test and gate_known(edge):
@@ -280,7 +295,7 @@ class WaitIndex:
             record = dict(fact_schema=6, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
-                                                   signals=e['signals'], **({'decision':e['decision']} if e.get('decision') else {}))
+                                                   signals=e['signals'], **({'structure':e['structure']} if e.get('structure') else {}), **({'decision':e['decision']} if e.get('decision') else {}))
                                       for e in report['exits']})
             result[f'{channel}={step}'] = record
             for alias in aliases.get(self.channels[channel], ()):
@@ -418,15 +433,20 @@ class WaitIndex:
             protocol = any(r['handshake_peers'] for r in roles)
             entry_contacts = {test for atom in necessary.values() if atom.key() in common
                               for test in contact_paths(atom)}
+            timer_contacts = [name for name, level in contacts - entry_contacts
+                              if level and name.endswith('.q') and name[:-2] in self.timers]
             timed = (any(d.get('kind') == 'timer_return' for d in edge.site.get('dependencies', ())) or
-                     any(level and name.endswith('.q') and name[:-2] in self.timers
-                         for name, level in contacts - entry_contacts))
+                     any(('signal', name) in necessary and
+                         not any(zero_preset(t['preset']) for t in self.releases.timers.get(name, ()))
+                         for name in timer_contacts))
             sync = len(edges) == 1 and any(r['peer_step_controller'] and r['required'] for r in roles)
             intentional = protocol or timed or sync
             if not gate_known(edge):
                 status = 'review'
             elif has_action:
-                status = 'mixed' if intentional else 'action'
+                # An unresolved or zero-time gate still prevents assigning the whole
+                # remaining interval to a bound actuator.
+                status = 'mixed' if intentional or timer_contacts else 'action'
             elif intentional and not has_unknown_call:
                 status = 'wait'
             elif gate == TRUE:
@@ -461,11 +481,21 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
+            structure, structural = structural_reading(self, edge, gate, effects, common)
+            if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff')
+                    and report['classification'] == 'wait'):
+                # An established peer/timer release carries stronger evidence than
+                # the accounting convention for the local flag writes.
+                structure['handoff'] = structural
+                structural = None
+            if structure:
+                report['structure'] = structure
             if not report.get('phase_plan', {}).get('phases'):
                 fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
+                fact = fact or structural
                 if fact:
                     report['reading'] = fact
-                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination')
+                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination', 'signal_handoff', 'dispatch_only')
                                                 else {'等待': 'wait', '动作': 'action', '其它': 'decision'}[fact['kind']])
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
@@ -479,15 +509,19 @@ class WaitIndex:
             report['signals'] = [r['condition'] for r in roles if r['handshake_peers'] or r['peer_step_controller']]
             existing = report.get('reading', {})
             if (edge.id in external and not has_action and not has_unknown_call and not protocol and not sync
-                    and not report.get('phase_plan', {}).get('phases') and existing.get('rule') in (None, 'monitored_field_input')
+                    and not report.get('phase_plan', {}).get('phases') and (existing is structural or existing.get('rule') in (None, 'monitored_field_input'))
                     and edge.id not in routes):
                 report['reading'] = external[edge.id]
                 report['classification'] = 'action' if external[edge.id]['kind'] == '动作' else 'wait'
                 report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
-                if existing:
+                if existing.get('rule') == 'monitored_field_input':
                     report['reading']['input_monitor'] = existing
                 report['evidence'].append(external[edge.id]['rule'])
             fact = report.get('reading', {})
+            for change in fact.get('changes', ()):
+                report['signals'].append(change['required'])
+                peers.update(w['controller'] for w in change['producers'])
+            report['signals'].extend(t['signal'] for key in ('delays', 'blocks') for t in fact.get(key, ()))
             if fact.get('rule') in ('monitored_field_input', 'forwarded_permission'):
                 field = fact['rule'] == 'monitored_field_input'
                 tags = set(fact['inputs']) if field else {p['relay'] for p in fact['paths']}
@@ -498,14 +532,17 @@ class WaitIndex:
                 report['signals'].append(fact['normal'] if field else fact['condition'])
                 for path in fact.get('paths', ()):
                     peers.update(w['controller'] for w in path['grants'])
-            report['duty'] = asdict(exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1))
+            duty = exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1)
+            if duty.level == '暂定':
+                duty = duty.with_review(*review_structure(structure))
+            report['duty'] = asdict(duty)
             # Source verdict is final before a heading is used to clarify wording.
             if plan and plan['phases']:
                 display = bound_axis_reading(self, edge, note, plan)
             elif report['classification'] == 'transition' and gate == TRUE and not effects:
                 display = direct_write_description(edge, note)
             else:
-                display = None
+                display = structural_wording(self, edge, note, report.get('reading'))
             if display:
                 report['reading'] = display
             if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')

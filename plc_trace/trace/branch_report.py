@@ -89,7 +89,7 @@ def use_reading(info, reading, refs):
     info['original_annotation'] = {k:info.get(k) for k in ('description', 'description_refs', 'description_source')}
     info['outlet_reading'] = reading
     info['description'] = reading['text']
-    info['description_source'] = 'A档(源码逻辑)'
+    info['description_source'] = 'A档(注释与分支条件)' if reading.get('wording_refs') else 'A档(源码逻辑)'
     info['description_refs'] = refs
     original = info['original_annotation']
     if reading.get('rule') == 'device_command' and original['description_refs'] and original['description']:

@@ -69,7 +69,10 @@ def stage_rows(plan):
     wait = duty['kind'] == '等待'
     parent_kind = {'动作': duty['kind'], '等待位标识（1：等待步）': 1 if wait else None,
                    'wait_role': '等待' if wait else '', 'level': duty['level']}
-    if (fact := parent.get('outlet_reading')) and fact.get('rule') == 'external_task':
+    fact = parent.get('outlet_reading') or {}
+    if fact.get('wording_refs'):
+        parent_kind['描述来源'] = '注释+逻辑'
+    if fact.get('rule') in ('external_task', 'stable_feedback', 'peer_change', 'signal_handoff', 'timed_release'):
         from plc_trace.description.trace_description_report import annotation_evidence_text
         chain += '\n' + annotation_evidence_text(dict(outlet_reading=fact, description_refs=[parent['id']]))
     chain += '\n动作分类 ' + duty['level'] + '归属「' + duty['kind'] + '」。' + duty['basis']

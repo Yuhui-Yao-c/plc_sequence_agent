@@ -385,7 +385,9 @@ def _coil_contracts(unit,required_atoms):
                     for port in ports:
                         try:writes[wired.value(port).casefold()].append(node)
                         except NativeWireError:continue
-    st='\n'.join(texts)
+    from plc_trace.capture.extract_step_variables import _executable_text
+    from plc_trace.source.native_timed_outputs import duration_contract
+    st='\n'.join(''.join(_executable_text(t, keep_positions=True)) for t in texts)
     if re.search(r'\b(?:RETURN|JMP|GOTO)\b',st,re.I):return {}
     # A textual reference may be an assignment or a writable call actual.
     # Restrict the summary to formals used only by the audited LD wiring.
@@ -406,6 +408,9 @@ def _coil_contracts(unit,required_atoms):
         if pins:
             result[spelling.upper()]={'type':unit.get('name'),'output':spelling,'inputs':pins,
                 'guard':gate.text(),'network':rung.get('evaluationOrder',''),'source_line':coil.sourceline}
+            stability = duration_contract(unit, writes, st, needed - inputs.keys())
+            if stability:
+                result[spelling.upper()]['stability'] = stability
     return result
 
 
@@ -413,6 +418,9 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
     """One streaming pass; every rung is indexed without using a name filter."""
     from plc_trace.analysis.successor_graph import STParser, WireError, st_tokens
     source=Path(source);states=[];transitions=[];blockers=[];partial=[];events=[];stages=[]
+    from plc_trace.source.native_timed_outputs import output_wires
+    timed_outputs = []
+    instance_uses = Counter()
     contracts=_output_contracts(source)
     command_records=[];diagnostics=[];warnings=[];inline_slices=[];source_predicates={};temporal_dependencies=[];stats=Counter();types=Counter();seen_states=set()
     unsupported=[];discovery=[];units=set();state_bindings={};opaque_targets=[];range_writes=[];instance_calls=[]
@@ -545,6 +553,10 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         line=rung.sourceline or 0;stats['rungs']+=1
         comment='\n'.join(content(c) for c in rung if kind(c)=='Comment')
         wire=NativeRung(rung,contracts=contracts);cmps={};compared=defaultdict(set);commands=[]
+        if include_scalar_writes and pou is not None and local(pou) == 'Program':
+            owner = scope.split('::')[0].casefold()
+            instance_uses.update((owner, n.get('instanceName').casefold()) for n in wire.nodes if n.get('instanceName'))
+            timed_outputs.extend(output_wires(wire, contracts, scope, network))
         first_transition = len(transitions)
         selector_enables = {}
         if include_scalar_writes:
@@ -717,6 +729,12 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             if include_scalar_writes and kind(n) == 'Coil' and pou is not None and local(pou) == 'Program':
                 definition.update(program_coil=True, coil_edge=n.get('edge', 'none'),
                                   negated=n.get('negated', 'false').lower() == 'true')
+                links = refs(wire.input_cp(n))
+                if len(links) == 1 and links[0] in wire.ports and links[0] not in wire.duplicates:
+                    driver, output, cp = wire.ports[links[0]]
+                    if (driver.get('typeName', '').upper() == 'TON' and 'TON' not in contracts
+                            and output.upper() == 'Q' and not any(p.get('negated') == 'true' for p in (cp, cp.getparent()))):
+                        definition['timer_driver'] = driver.get('instanceName', '')
                 # Keep symbolic scalar comparisons and TON.Q on the *coil's* wire.
                 # This is diagnostic evidence only; the ordinary command guard keeps its grade.
                 scalar_check = any(x.get('typeName') in ('<','>','<=','>=') for x in up)
@@ -781,6 +799,8 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
             'commands':len(commands),'comment':comment})
         rung.clear()
         while rung.getprevious() is not None:del rung.getparent()[0]
+    for driver in timed_outputs:
+        driver['instance_calls'] = instance_uses[driver['scope'].split('::')[0].casefold(), driver['instance'].casefold()]
     compvars={s['variable'] for s in states if s['kind'] in ('comparison','st_comparison')}
     for target,scope,network,node,pou_name in opaque_targets:
         for v in sorted(compvars):
@@ -803,7 +823,7 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         'stage_records':stages,'stage_events':[], 'native_events':events,'native_commands':command_records,
         'native_partial_transitions':partial,'native_inline_slices':inline_slices,
         'source_predicates':source_predicates,'temporal_dependencies':temporal_dependencies,'native_rung_inventory':discovery,
-        'range_writes':range_writes, 'native_fb_calls':instance_calls, 'scalar_sinks':scalar_sinks, 'raw_move_sites':raw_move_sites,
+        'timed_outputs':timed_outputs, 'range_writes':range_writes, 'native_fb_calls':instance_calls, 'scalar_sinks':scalar_sinks, 'raw_move_sites':raw_move_sites,
         'native_parse_audit':{'format':'omron_iec61131_10','counts':dict(stats),'object_types':dict(types),
             'bodycontent_audit':body_audit,
             'health':'parsed_with_explicit_limits','no_pattern_applied_during_parse':True,

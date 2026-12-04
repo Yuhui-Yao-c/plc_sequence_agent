@@ -3,7 +3,7 @@ from collections import defaultdict
 import re
 
 from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, compatible, integer, negate, substitute
-from plc_trace.analysis.branch_semantics import position, source_location
+from plc_trace.analysis.branch_semantics import position, same_block, source_location
 from plc_trace.analysis.decision_checks import fault_target
 from plc_trace.analysis.device_interfaces import DeviceInterfaces, bus_id, paired, same_exchange, words
 from plc_trace.analysis.device_stages import effective_gate, powered_contacts, predecessors, staged_request, system_flags
@@ -166,6 +166,40 @@ class ExternalTasks:
                 return None
         return None
 
+    def converging_request(self, edge, reply, accepted):
+        """Every direct predecessor issues the same mapped task; this outlet acknowledges it."""
+        state = edge.channel, edge.start
+        index = self.index
+        incoming = index.index.incoming.get(state, ())
+        if (accepted.kind != 'eq' or not accepted.args[1] or not reply.get('mapping')
+                or len({w.start for w in incoming}) < 2 or index.index.entries.get(state)
+                or index.index.unresolved.get(state) or index.index.unresolved.get((edge.channel, None))):
+            return None
+        def writes_to_port(state, outlet):
+            return [w for w in self.writes.get(state, {}).values()
+                    if same_invocation(w['source'], outlet.site) and paired(w['port'], reply)]
+        resets = writes_to_port(state, edge)
+        if (len(resets) != 1 or resets[0]['value'] != 0 or not same_block(resets[0]['source'], edge.site)
+                or position(resets[0]['source']) >= position(edge.site)
+                or not implies_at(source_condition(resets[0]['guard']), accepted, *state)
+                or not implies_at(index.guards[edge.id], source_condition(resets[0]['guard']), *state)):
+            return None
+        origins = []
+        for previous in incoming:
+            before = previous.channel, previous.start
+            writes = writes_to_port(before, previous)
+            if previous.body != edge.body or not previous.complete or len(writes) != 1:
+                return None
+            w, = writes
+            if (type(w['value']) is not int or w['value'] == 0
+                    or w['port']['signal'].casefold() != resets[0]['port']['signal'].casefold()
+                    or not same_block(w['source'], previous.site) or position(w['source']) >= position(previous.site)
+                    or not implies_at(index.guards[previous.id], source_condition(w['guard']), *before)):
+                return None
+            origins.append(w)
+        if len({w['value'] for w in origins}) == 1:
+            return dict(origins[0], candidates=origins, clear=resets[0], all_predecessors=True)
+
     def reply(self, atom):
         if atom.kind == 'signal' or (atom.kind == 'eq' and type(atom.args[1]) is int):
             return self.ports.port(atom.args[0], 'reply')
@@ -276,7 +310,7 @@ class ExternalTasks:
             if reply := self.reply(atom):
                 if atom.key() in common:
                     continue
-                request = (self.request(edge, reply, atom) or staged_request(self, edge, reply)
+                request = (self.request(edge, reply, atom) or self.converging_request(edge, reply, atom) or staged_request(self, edge, reply)
                            or self.request(edge, reply, atom, adjacent_exchange=True))
                 if request:
                     matches[atom.key()] = dict(reply=reply, request=request, accepted=atom.text(), task=task_name(reply, edge, atom))

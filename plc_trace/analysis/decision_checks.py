@@ -1,8 +1,9 @@
 """Source proofs for checks with distinct pass/fault paths and immediate routing choices."""
 import re
 from decimal import Decimal
+from itertools import combinations
 
-from plc_trace.analysis.boundary_logic import IDENT, TRUE, combine, negate, substitute
+from plc_trace.analysis.boundary_logic import IDENT, TRUE, combine, compatible, negate, substitute
 from plc_trace.analysis.branch_semantics import same_block, source_location
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
@@ -214,27 +215,33 @@ def boolean_inspection(index, edge, gate, effects, common):
 
 
 def routing_decision(index, edges, effects, common):
-    """A complementary pair of concrete writes from the same decision, with no local work."""
-    if effects or len(edges) != 2:
+    """Prove exclusive and exhaustive outcomes under the same dispatch enable."""
+    if effects or len(edges) < 2:
         return {}
-    left, right = edges
-    state = left.channel, left.start
-    if (left.end == right.end or any(e.end == e.start or not e.complete for e in edges)
-            or index.index.unresolved.get(state) or index.index.unresolved.get((left.channel, None))
-            or not left.decision(right)):
+    first = edges[0]
+    state = first.channel, first.start
+    if (len({e.end for e in edges}) != len(edges) or any(e.end == e.start or not e.complete for e in edges)
+            or index.index.unresolved.get(state) or index.index.unresolved.get((first.channel, None))
+            or any(not a.decision(b) for a, b in combinations(edges, 2))):
         return {}
-    controls, enables = [], []
-    for e in edges:
-        gate = index.guards[e.id]
-        # Only the dispatch's outer enable may be assumed here. A shared
-        # permit inside the step could hold both branches.
-        keys = dispatch_keys(index, e, common)
-        controls.append(combine('and', *(p for p in terms(gate, 'and') if p.key() not in keys)))
-        enables.append(combine('and', *(p for p in terms(gate, 'and') if p.key() in keys)))
-    a, b = controls
-    if enables[0].key() != enables[1].key() or a == TRUE or negate(a).key() != b.key():
+    enables, predicates = [], []
+    for edge in edges:
+        terms_ = terms(index.guards[edge.id], 'and')
+        keys = dispatch_keys(index, edge, common)
+        enables.append(combine('and', *(p for p in terms_ if p.key() in keys)))
+        predicates.append(combine('and', *(p for p in terms_ if p.key() not in keys)))
+    if any(v.key() != enables[0].key() for v in enables) or TRUE in predicates:
         return {}
+    # The bounded satisfiability checker returns possible for an unknown result.
+    if not (len(edges) == 2 and negate(predicates[0]).key() == predicates[1].key()):
+        if (any(not compatible(p, *state, check_remaining=True) for p in predicates)
+                or compatible(negate(combine('or', *predicates)), *state, check_remaining=True)
+                or any(compatible(combine('and', a, b), *state, check_remaining=True)
+                       for a, b in combinations(predicates, 2))):
+            return {}
     enable = '' if enables[0] == TRUE else f'在 {enables[0].text()} 使能下，'
-    return {e.id: dict(basis=f'{enable}同一选择的两个条件互补。{g.text()} 时写步 {e.end}，另一分支写步 {other.end}',
-                       predicate=g.text(), alternative=other.id, source=source_location(e.site))
-            for e, other, g in ((left, right, a), (right, left, b))}
+    return {e.id: dict(basis=f'{enable}{len(edges)} 个出口互斥且覆盖全部取值。{g.text()} 时写步 {e.end}',
+                       predicate=g.text(), alternatives=[w.id for w in edges if w is not e],
+                       **({'alternative': edges[1-i].id} if len(edges) == 2 else {}),
+                       source=source_location(e.site))
+            for i, (e, g) in enumerate(zip(edges, predicates))}

@@ -31,7 +31,7 @@ DEVICE = re.compile(r'气缸|夹爪|电磁阀|电机|马达|伺服|机械手|机
                     r'\b(?:motor|servo|cylinder|gripper|solenoid|pump|axis|robot)\b', re.I)
 # These source readings describe PLC instructions. Their timing category is independent
 # of whether an external condition can hold the program at the step.
-CONTROL_READINGS = {'data_handoff', 'direct_transition', 'range_with_bypass', 'literal_destination', 'shared_enable'}
+CONTROL_READINGS = {'data_handoff', 'direct_transition', 'range_with_bypass', 'literal_destination', 'shared_enable', 'signal_handoff', 'dispatch_only'}
 
 
 def accounting_wait(basis):

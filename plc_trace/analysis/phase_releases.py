@@ -26,6 +26,10 @@ def positive_preset(text):
     return bool(_TIME.fullmatch(text) and any(c in '123456789' for c in text.split('#')[-1]))
 
 
+def zero_preset(text):
+    return bool(_TIME.fullmatch(text)) and not positive_preset(text)
+
+
 def indexed_copies(code):
     """Expand a bounded, straight FOR of addressed copies. Reject the entire loop on ambiguity."""
     loop = re.fullmatch(r'\s*FOR\s+([^\W\d]\w*)\s*:=\s*(\d+)\s+TO\s+(\d+)\s+DO\b(.*?)\bEND_FOR\s*;?\s*', code, re.I | re.S)
@@ -57,6 +61,7 @@ def indexed_copies(code):
 class ReleaseIndex:
     def __init__(self):
         self.blocks = []
+        self.timed_outputs = defaultdict(list)
         self.timer_sites = []
         self.write_sites = []
         self.calls = []
@@ -70,6 +75,8 @@ class ReleaseIndex:
         self.coils = defaultdict(list)
 
     def read(self, model):
+        for row in model.get('timed_outputs', ()):
+            self.timed_outputs[row['scope'].split('::')[0].casefold(), row['relay'].casefold()].append(row)
         self.blocks = model.get('native_inline_slices', ())
         timer_nodes = set()
         for row in model.get('native_commands', ()):
@@ -84,7 +91,7 @@ class ReleaseIndex:
             if row.get('program_coil'):
                 self.coil_sites[row['scope'], row['node'], row['source_line']] = {
                     k: row[k] for k in ('scope', 'network', 'source_line', 'node', 'command', 'arguments', 'guard',
-                                        'guard_complete', 'coil_edge', 'negated', 'comparison_guard', 'protocol_guard') if k in row}
+                                        'guard_complete', 'coil_edge', 'negated', 'comparison_guard', 'protocol_guard', 'timer_driver') if k in row}
             elif row['command'].casefold() in ('coil_set', 'coil_reset', 'coil_write', 'move_write'):
                 self.write_sites.append((site, row['arguments']))
         for row in model.get('range_writes', ()):

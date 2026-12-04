@@ -169,10 +169,15 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        for name in fact.get('wording_refs', ()):
+            lines.append(f"描述取词 {name.get('signal') or name['source']}「{name['text']}」（XML行{name['line']}）")
         for task in fact.get('tasks', ()):
             request, reply = task['request'], task['reply']
             origins = request.get('candidates') or [request]
-            if len(origins) > 1:
+            if request.get('all_predecessors'):
+                clear = request['clear']
+                lines.append('全部已知前驱向同一端口写入同值。回执成立后清零发令字' + _location(clear['source']))
+            elif len(origins) > 1:
                 lines.append('同一设备接口有多条发令，单个回执的对应发令未唯一定位')
             for origin in origins:
                 send = origin['port']
@@ -184,6 +189,23 @@ def annotation_evidence_text(info):
                 declaration = port.get('declaration_line') or port.get('direction_line')
                 lines.append(f"{port['signal']}（{port['label']}）" + (f" XML行{declaration}" if declaration else '') +
                              ('，通讯映射 '+ '、'.join(route) if route else ''))
+        for change in fact.get('changes', ()):
+            for pred in change['predecessors']:
+                lines.append(f"前驱步 {pred['step']} 要求或写入 {change['before']}，当前出口要求 {change['required']}" + _location(pred['source']))
+            for w in change['producers']:
+                lines.append(f"目标电平写点 {w['controller']}={w['step']}" + _location(w['source']))
+            for w in change['other_coils']:
+                gates = '、'.join(f"{t['signal']}（{t['preset']}，{t['input']}）" for t in w.get('timers', ()))
+                lines.append(f"其它写点 {w['command']} {change['signal']} " + gates + _location(w['source']))
+        for b in fact.get('blocks', ()):
+            lines.append(f"{b['signal']} ← {b['instance']}.{b['output']}，预置实参 {b['preset']}，"
+                         f"实例 XML行{b['source_line']}，内部定时器 XML行{b['timing']['timer_line']}，输出 XML行{b['definition']}")
+        for t in fact.get('delays', ()):
+            lines.append(f"{t['signal']}，预置 {t['preset']}，输入 {t['input']}" + _location(t['source']))
+        for w in fact.get('writes', ()) if fact.get('rule') == 'signal_handoff' else ():
+            order = '写步指令前' if w['precedes'] else '写步指令后'
+            lines.append(f"{order}的置复位条件 {w['guard']}，目标 {w['signal']} = {int(w['level'])}。对端读取写步 "
+                         + '、'.join(w['readers']) + _location(w['source']))
         if command := fact.get('command'):
             port = command['port']
             lines.append(f"写 {port['signal']} = {command['value']}，写步条件 {fact['guard']}" + _location(command['source']))

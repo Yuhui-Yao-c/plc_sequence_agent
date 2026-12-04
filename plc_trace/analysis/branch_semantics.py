@@ -10,7 +10,7 @@ from plc_trace.source.source_expressions import source_condition
 
 
 def source_location(site):
-    return {k: site[k] for k in ('scope', 'network', 'source_line', 'node', 'st_line', 'offset', 'binding') if k in site}
+    return {k: site[k] for k in ('scope', 'program', 'network', 'source_line', 'node', 'st_line', 'offset', 'binding') if k in site}
 
 
 def position(site):

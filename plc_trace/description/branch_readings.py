@@ -1,9 +1,61 @@
 """Translate established source facts into a reading for one exit or one observation."""
 import re
+from decimal import Decimal
 
+from plc_trace.analysis.boundary_logic import integer
+from plc_trace.analysis.branch_semantics import symbol_reading
 from plc_trace.description.dispatch_annotations import DECISION
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.trace.trace_call_evidence import named_arguments
+
+
+def structural_wording(index, edge, note, fact):
+    """Attach business names after the executable duty and its evidence are fixed."""
+    if not fact or fact['rule'] not in ('stable_feedback', 'peer_change', 'signal_handoff'):
+        return None
+    wording = []
+    def label(signal):
+        item = symbol_reading(index, signal, edge.site)
+        if item.get('declaration_line'):
+            wording.append(dict(text=item['text'], signal=signal, line=item['declaration_line']))
+        return item['text']
+    title = action_text(note, f'step={edge.start}').strip()
+    heading = len(title.splitlines()) == 1 and len(title) <= 65
+    if fact['rule'] == 'stable_feedback':
+        blocks = fact['blocks']
+        use_note = heading and re.search(r'核对|检查|判断|校验|确认|verify|check', title, re.I)
+        subject = title if use_note else '核对输入反馈'
+        times = set()
+        for item in blocks:
+            scale = item['timing'].get('scale_ns')
+            if scale:
+                ms = Decimal(integer(item['preset']) * scale) / 1_000_000
+                times.add(f'{ms:f} ms')
+            else:
+                times.add(item['preset'])
+        period = '，稳定时间 ' + next(iter(times)) if len(times) == 1 else ''
+        text = f'{subject}（{len(blocks)} 路稳定确认{period}）'
+    elif fact['rule'] == 'peer_change':
+        changes = fact['changes']
+        low = all(not c['level'] for c in changes)
+        high = all(c['level'] for c in changes)
+        use_note = heading and ((low and re.search(r'复位|清零|撤销|reset|clear', title, re.I))
+                                or (high and re.search(r'置位|set', title, re.I)))
+        text = title if use_note else '等待'+'、'.join(label(c['signal'])+('置位' if c['level'] else '复位') for c in changes)
+    else:
+        use_note = False
+        ops = []
+        for level, verb in ((True, '置位'), (False, '复位')):
+            writes = [w for w in fact['writes'] if w['level'] == level]
+            if writes:
+                conditional = any(not (w['enabled_on_exit'] and w['precedes']) for w in writes)
+                names = [label(w['signal']) for w in writes]
+                names = [n if names.count(n) == 1 else w['signal'] for n,w in zip(names,writes)]
+                ops.append(('按支路条件' if conditional else '')+verb+'、'.join(names))
+        text = '，'.join(ops)
+    if use_note:
+        wording.append(dict(text=title, line=edge.site['source_line'], source='本写点网段'))
+    return dict(fact, text=text, wording_refs=wording)
 
 
 def _call_name(call):
