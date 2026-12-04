@@ -173,6 +173,8 @@ def annotation_evidence_text(info):
             request, reply = task['request'], task['reply']
             send = request['port']
             lines.append(f"发令步 {request['step']} 写 {send['signal']} = {request['value']}，设备回执 {task['accepted']}" + _location(request['source']))
+            for stage in request.get('preparation', ()):
+                lines.append(f"准备回执步 {stage['step']}，{stage['signal']}（{stage['label']}），写点 {stage['write']}" + _location(stage['source']))
             for port in (send, reply):
                 route = [p.get('address') or p['signal'] for p in port['mapping']]
                 declaration = port.get('declaration_line') or port.get('direction_line')
@@ -182,7 +184,14 @@ def annotation_evidence_text(info):
             timer = route['timer']
             lines.append(f"{timer['signal']}，预置 {timer['preset']}，输入 {timer['input']}" + _location(timer['source']))
             lines.extend(f"{a['target']} 受 {a['guard']} 控制" + _location(a['source']) for a in route['alarms'])
-        if fact.get('without_feedback'):
+        if flags := fact.get('system_flags'):
+            constants = '、'.join(f'{name}={str(level).upper()}' for name, level in flags.items())
+            lines.append(f"系统触点 {constants}，写步原条件 {fact['guard']}，有效条件 {fact['effective_guard']}")
+            for timer in fact.get('release_timers', ()):
+                lines.append(f"{timer['signal']}，预置 {timer['preset']}，输入 {timer['input']}" + _location(timer['source']))
+        if earlier := fact.get('normal_bypass_writes'):
+            lines.append('在前的正常写点可直接放行 '+ '、'.join(earlier))
+        if fact.get('without_feedback') and fact.get('route') != 'fixed_bypass':
             lines.append('回执未满足时的旁路条件 '+fact['without_feedback'])
         for route in fact.get('alternatives', ()) if fact.get('rule') == 'external_task' else ():
             lines.append(f"候选写点 {route['write']}，{route['guard']}" + _location(route['source']))

@@ -14,13 +14,16 @@ class ExternalReleases:
             if not fact or fact.get('rule') != 'external_task':
                 self.paths.clear()
                 break
-            gate = source_condition(fact['guard'])
+            gate = source_condition(fact.get('effective_guard', fact['guard']))
             if fact['route'] == 'timed':
                 for r in fact['timers']:
                     name = '超时支路' if r['alarms'] else '定时旁路' if r['modes'] else '定时放行'
                     self.paths.append((write, name, combine('and', gate, source_condition(r['condition']))))
+            elif fact['route'] == 'fixed_bypass':
+                self.paths.append((write, '常通旁路', gate))
             else:
-                accepted = [source_condition(t['accepted']) for t in fact['tasks']]
+                accepted = [source_condition(t['accepted']) for t in fact['tasks']
+                            if t['accepted'] not in fact.get('bypassed_replies', ())]
                 replies = combine('or', *accepted)
                 self.paths.append((write, '设备回执', combine('and', gate, replies)))
                 if without := fact.get('without_feedback'):
@@ -40,6 +43,8 @@ class ExternalReleases:
             a, b = frame.columns[tag][end-1:end+1]
             if end not in frame.signal_cuts.get(tag, ()) and a is not None and a == b:
                 stable[tag] = a
+        if not stable:
+            return None
         candidates = [(write, route, value) for write, route, guard in self.paths
                       if (value := truth(guard, stable)) is not False]
         if len(candidates) == 1 and candidates[0][2] is True:

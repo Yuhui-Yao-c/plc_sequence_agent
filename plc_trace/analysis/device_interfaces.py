@@ -11,11 +11,11 @@ def words(value):
 
 _OUTPUT = re.compile(r'^%Q[XBWDL]?\d+(?:\.\d+)*$|^ECAT://[^/]+/.*(?:receive\s+PDO|IO Outputs|digital\s+outputs?)', re.I)
 _COMMAND = re.compile(r'触发|目标(?:位置|点位)|任务请求|作业请求|动作命令|发令|\b(?:trigger|command|request|target position|start job)\b', re.I)
-_RESULT = re.compile(r'到位|(?:准备|拍照|检测|作业|运行|动作|加工|测量|执行|任务)完成|回执|\b(?:completion|complete[d]?|done|in position|acknowledge[d]?|ack)\b', re.I)
+_RESULT = re.compile(r'到位|就绪|(?:准备|拍照|检测|作业|运行|动作|加工|测量|执行|任务)完成|回执|\b(?:ready|prepared|completion|complete[d]?|done|in position|acknowledge[d]?|ack)\b', re.I)
 _PASSIVE = re.compile(r'屏蔽|故障|报警|许可|允许|互锁|使能|急停|\b(?:alarm|fault|permit|interlock|enable|bypass|emergency)\b', re.I)
-_SUFFIX = re.compile(r'(?:相机|照相机|camera\s*)?(?:准备完成|拍照完成|检测完成|执行完成|作业完成|任务完成|测量完成|'
+_SUFFIX = re.compile(r'(?:相机|照相机|camera\s*)?(?:准备完成|就绪|拍照完成|检测完成|执行完成|作业完成|任务完成|测量完成|动作完成|加工完成|运行完成|'
                      r'目标位置字|目标到位字|到位|触发|作业请求|任务请求|动作命令|回执|'
-                     r'\b(?:trigger|command|request|completion|completed?|done|acknowledge[d]?|ack))\s*$', re.I)
+                     r'\b(?:trigger|command|request|ready|prepared|completion|completed?|done|acknowledge[d]?|ack))\s*$', re.I)
 _TO = re.compile(r'PLC\s*(?:给|向|发给|发送至|→|->|\bto\b)\s*([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+)', re.I)
 _FROM = re.compile(r'([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+?)\s*(?:给|向|发给|发送至|→|->|\bto\b)\s*PLC(?![a-z0-9])', re.I)
 
@@ -23,6 +23,16 @@ _FROM = re.compile(r'([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+?)\s*(?:给|向|发�
 def stem(label):
     label = _FROM.sub('', _TO.sub('', words(label)))
     return re.sub(r'[\W_]+', '', _SUFFIX.sub('', label)).casefold()
+
+
+def reply_stage(port):
+    """Use the declared role of the exact reply. A general acknowledgement has no stage."""
+    label = words(port['label'])
+    if re.search(r'准备完成|就绪|\b(?:ready|prepared)\b', label, re.I):
+        return 'ready'
+    if re.search(r'(?:拍照|检测|执行|作业|任务|测量|动作|加工|运行)完成|\b(?:completion|completed?|done)\b', label, re.I):
+        return 'done'
+    return ''
 
 
 def ancestors(name):

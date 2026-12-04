@@ -2,6 +2,7 @@ import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.analysis.phase_coverage import coverage_record
@@ -26,7 +27,7 @@ class ExternalTasksTests(unittest.TestCase):
         self.folder = Path(d.name)
 
     def step(self, guard='Receipt OR Skip', command='Launch:=TRUE;', *, call_step=18, extra='', peers='', physical=True,
-             reply_label='Tray inspection done', request_label='Tray inspection trigger', code=None):
+             reply_label='Tray inspection done', request_label='Tray inspection trigger', code=None, ports=(), native_flags=False):
         if code is None:
             code = (f'CASE Phase OF {call_step}: {command} Phase:=72; '
                     f'72: IF {guard} THEN Phase:=81; END_IF; {extra} END_CASE;')
@@ -36,8 +37,11 @@ class ExternalTasksTests(unittest.TestCase):
                      declared('Skip','BOOL','bypass'),declared('TimerAlarm','BOOL','fault'),
                      '<variable name="Delay"><type><derived name="TON"/></type></variable>']
         path = self.folder/'workcell.xml'
-        path.write_text(xml.replace('</globalVars>',''.join(variables)+'</globalVars>'), encoding='utf-8')
+        path.write_text(xml.replace('</globalVars>',''.join([*variables, *ports])+'</globalVars>'), encoding='utf-8')
         index = WaitIndex(path)
+        if native_flags:
+            with patch.object(index, 'dialect', 'omron_iec61131_10'):
+                return index.analyze('phase',72)
         return index.analyze('phase',72)
 
     def test_request_reply_and_bypass_survive_renumbering(self):
@@ -74,6 +78,79 @@ class ExternalTasksTests(unittest.TestCase):
                              '72: IF Receipt THEN Phase:=81; END_IF; END_CASE;')]:
             with self.subTest(case=kw):
                 self.assertNotEqual(self.step(**kw).report['duty']['kind'],'第三方动作')
+
+    def test_preparation_and_final_reply_share_one_task_across_pulse_reset(self):
+        ready = declared('Ready', 'BOOL', 'Tray inspection ready', '%IX5.1')
+        for n in (31, 104):
+            code = (f'CASE Phase OF 3: Launch:=TRUE; Phase:={n}; '
+                    f'{n}: IF Ready OR Skip THEN Phase:=66; END_IF; '
+                    '66: Launch:=FALSE; Phase:=72; 72: IF Receipt THEN Phase:=81; END_IF; END_CASE;')
+            with self.subTest(n=n):
+                step = self.step(code=code, ports=[ready])
+                fact = step.exits[0].report['reading']
+                task, = fact['tasks']
+                req = task['request']
+                self.assertEqual((req['step'], req['port']['signal'], task['accepted'], fact['route']), (3, 'Launch', 'Receipt', 'feedback'))
+                self.assertEqual([(m['step'], m['signal']) for m in req['preparation']], [(n, 'Ready')])
+                self.assertEqual([m['step'] for m in req['intermediate_writes']], [66])
+
+    def test_preparation_proof_stops_at_ambiguous_or_unrelated_work(self):
+        template = ('CASE Phase OF 3: Launch:=TRUE; Phase:=31; 31: IF Ready THEN Phase:=66; END_IF; '
+                    '66: {bridge} Phase:=72; 72: IF Receipt THEN Phase:=81; END_IF; {extra} END_CASE;')
+        for label, bridge, extra in [('Tray inspection done', '', ''), ('Other station ready', '', ''),
+                                     ('Tray inspection ready', 'Launch:=TRUE; Launch:=FALSE;', ''),
+                                     ('Tray inspection ready', '', '5: Phase:=66;'),
+                                     ('Tray inspection ready', 'IF Escape THEN Phase:=55; END_IF;', '')]:
+            with self.subTest(label=label, bridge=bridge, extra=extra):
+                step = self.step(code=template.format(bridge=bridge, extra=extra),
+                                 ports=[declared('Ready', 'BOOL', label, '%IX5.1')])
+                self.assertNotEqual(step.report['duty']['kind'], '第三方动作')
+
+    def test_fixed_contacts_are_scoped_and_keep_the_remaining_gate(self):
+        from plc_trace.analysis.device_stages import effective_gate, powered_contacts, system_flags
+        from plc_trace.source.source_expressions import source_condition
+        from plc_trace.analysis.wait_conditions import bind
+        unit = ('program', 'Cell')
+        index = SimpleNamespace(dialect='omron_iec61131_10', scan=SimpleNamespace(programs={'cell':unit}, declarations={}),
+                                address=lambda name, site: 'Cell.'+name)
+        def check(text):
+            site = dict(scope='Cell', guard=text)
+            gate = bind(source_condition(text), lambda n: index.address(n,site))
+            flags = system_flags(index, site)
+            return effective_gate(gate, flags, ('phase',72)).text(), [a.text() for a in powered_contacts(gate, flags, ('phase',72))]
+        for text, expected in [('Receipt OR P_On','TRUE'), ('(Receipt OR P_On) AND Permit','Cell.Permit'),
+                               ('Receipt AND P_On','Cell.Receipt'), ('Receipt AND P_Off','FALSE'),
+                               ('Receipt OR NOT P_Off','TRUE'), ('(Receipt OR P_On) AND OtherReply','Cell.OtherReply')]:
+            self.assertEqual(check(text)[0], expected)
+        self.assertNotIn('Cell.Receipt',check('(P_Off AND Receipt) OR Skip')[1])
+        self.assertEqual(check('Job.P_On')[0],'Cell.Job.P_On')
+        index.scan.declarations[unit, 'p_on'] = {'BOOL'}
+        self.assertEqual(check('P_On')[0],'Cell.P_On')
+        del index.scan.declarations[unit, 'p_on']
+        index.scan.declarations[None, 'p_on'] = {'BOOL'}
+        self.assertEqual(check('P_On')[0],'Cell.P_On')
+        index.scan.declarations.clear()
+        index.dialect = 'plcopen'
+        self.assertEqual(check('P_On')[0],'Cell.P_On')
+        self.assertNotEqual(self.step(guard='Receipt OR P_On').report['duty']['kind'], '第三方动作')
+
+    def test_wired_fixed_bypass_series_contact_and_inactive_arm(self):
+        for guard, route, effective in [('Receipt OR P_On', 'fixed_bypass', 'TRUE'),
+                                        ('Receipt AND P_On', 'feedback', 'Receipt'),
+                                        ('(Receipt AND P_Off) OR Skip', None, None),
+                                        ('(Receipt OR P_On) AND Skip', 'fixed_bypass', 'Skip')]:
+            with self.subTest(guard=guard):
+                fact = self.step(guard=guard, native_flags=True).exits[0].report.get('reading') or {}
+                self.assertEqual((fact.get('route'),fact.get('effective_guard')), (route,effective))
+
+    def test_constant_bypass_never_claims_a_sampled_device_reply(self):
+        fact = dict(rule='external_task',route='fixed_bypass',guard='Receipt OR P_On',effective_guard='TRUE',
+                    tasks=[dict(accepted='Receipt')])
+        frame = SimpleNamespace(times=[0,12], cuts=set(), signal_cuts={}, columns={'Receipt':[1,1]})
+        self.assertIsNone(ExternalReleases({'w':fact}).observe(frame,1))
+        fact['effective_guard'] = 'Run'
+        frame.columns['Run'] = [1,1]
+        self.assertEqual(ExternalReleases({'w':fact}).observe(frame,1)['route'], '常通旁路')
 
     def test_external_timeout_needs_the_same_missing_reply(self):
         def verdict(signal, release='Delay.Q'):

@@ -6,6 +6,7 @@ from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, compatible, 
 from plc_trace.analysis.branch_semantics import position, source_location, symbol_reading
 from plc_trace.analysis.decision_checks import fault_target
 from plc_trace.analysis.device_interfaces import DeviceInterfaces, paired, words
+from plc_trace.analysis.device_stages import effective_gate, powered_contacts, predecessors, staged_request, system_flags
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_releases import positive_preset
 from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, replace_atoms, required
@@ -55,18 +56,21 @@ class ExternalTasks:
         self.index = index
         self.ports = DeviceInterfaces(index)
         self.writes = defaultdict(dict)
+        self.unbound_commands = set()
         self.alarms = defaultdict(list)
         for state, effects in index.effects.items():
             for site, gate, effect in effects:
                 if effect['role'] != 'signal_write':
                     continue
                 port = self.ports.port(effect['target'], 'send')
-                if not site.get('guard_complete'):
-                    continue
                 raw = str(site.get('value', '')).upper().removeprefix('BOOL#')
                 command = site['kind'].casefold()
                 value = True if command == 'coil_set' or raw == 'TRUE' else (
                     False if command == 'coil_reset' or raw == 'FALSE' else integer(raw))
+                if not site.get('guard_complete'):
+                    if port and value is not False:
+                        self.unbound_commands.add((site['scope'], site.get('network')))
+                    continue
                 if port:
                     self.add_write(state, port, site, gate, value)
                 elif value is True and not command.startswith('coil_'):
@@ -79,10 +83,12 @@ class ExternalTasks:
                     continue
                 if gate is None and site.get('protocol_guard'):
                     gate = index.bound(dict(site, guard=site['protocol_guard']), '')
-                if gate is None:
-                    continue
                 signal = index.address(site['arguments'], site)
                 port = self.ports.port(signal, 'send')
+                if gate is None:
+                    if port and site['command'] == 'coil_set':
+                        self.unbound_commands.add((site['scope'], site.get('network')))
+                    continue
                 for atom in required(factor(gate)).values():
                     if atom.kind != 'eq' or atom.args[0].casefold() not in index.channels:
                         continue
@@ -133,16 +139,14 @@ class ExternalTasks:
                             (readback and compatible(combine('and', gate, control), *state, check_remaining=True))):
                         return w
                 return None
-            incoming = index.index.incoming.get(state, ())
-            if (not incoming or index.index.entries.get(state) or index.index.unresolved.get(state)
-                    or any(e.body != edge.body for e in incoming) or len({e.start for e in incoming}) != 1):
+            incoming = predecessors(index, edge, state)
+            if not incoming:
                 return None
             step = incoming[0].start
             outlets = incoming
             earlier = edge.channel, step
-            # Stop at intervening work, ambiguous routing or a previous acknowledgement.
-            if (any(e.end != state[1] for e in index.index.outgoing.get(earlier, ()))
-                    or any(effect['role'] in ('actuator_command','source_call') for _, _, effect in index.effects.get(earlier, ()))
+            # A direct request stops at intervening work or a previous acknowledgement.
+            if (any(effect['role'] in ('actuator_command','source_call') for _, _, effect in index.effects.get(earlier, ()))
                     or any(self.reply(a) for e in incoming for a in leaves(index.guards[e.id]))):
                 return None
         return None
@@ -152,35 +156,71 @@ class ExternalTasks:
             return self.ports.port(atom.args[0], 'reply')
 
     def normal(self, edge, common):
-        if not edge.guard_known or edge.end == edge.start:
+        if edge.end == edge.start or not (edge.guard_known or edge.site.get('phase_timer_guard')):
             return None
         index = self.index
         gate = index.guards[edge.id]
+        if not any(self.reply(a) for a in leaves(gate)):
+            return None
+        state = edge.channel, edge.start
+        flags = system_flags(index, edge.site)
+        effective = effective_gate(gate, flags, state)
         operating = set(common)
         for key in ('selector_enable', 'operating_guard'):
             operating.update(required(index.bound(dict(edge.site, guard=edge.site.get(key) or 'TRUE'), edge.channel)))
-        matches, overrides = {}, []
-        for atom in leaves(gate):
+        contacts = powered_contacts(gate, flags, state) if flags else leaves(gate)
+        matches, overrides, timers = {}, [], []
+        for atom in {a.key(): a for a in contacts}.values():
             if reply := self.reply(atom):
-                if atom.key() in common or not (request := self.request(edge, reply, atom)):
+                if atom.key() in common:
+                    return None
+                request = self.request(edge, reply, atom) or staged_request(self, edge, reply)
+                if not request:
                     return None
                 matches[atom.key()] = dict(reply=reply, request=request, accepted=atom.text(), task=task_name(reply, edge, atom))
             elif atom.key() not in operating:
                 test = bool_test(atom)
                 if not test:
                     return None
-                name = test[0]
+                name, level = test
+                if ('signal', name.casefold()) in flags:
+                    continue
+                if level and flags and name.casefold() in index.releases.timers:
+                    candidates = [timer for timer, _ in index.releases.watchdogs.get(state, ())
+                                  if timer['signal'].casefold() == name.casefold() and positive_preset(timer['preset'])]
+                    if len(candidates) != 1 or len(index.releases.timers[name.casefold()]) != 1:
+                        return None
+                    timers.extend(candidates)
+                    continue
                 label = symbol_reading(index, name, edge.site)['text']
                 if not BYPASS.search(words(name)+' '+label):
                     return None
                 overrides.append(atom)
         if not matches:
             return None
-        without = replace_atoms(gate, dict.fromkeys(matches, False))
-        bypass = without != FALSE and compatible(without, edge.channel, edge.start, check_remaining=True)
-        return dict(tasks=list(matches.values()), route='feedback_or_bypass' if bypass else 'feedback',
-                    guard=gate.text(), without_feedback=without.text() if bypass else '',
-                    mode_conditions=list(dict.fromkeys(a.text() for a in overrides)))
+        without = replace_atoms(effective, dict.fromkeys(matches, False))
+        bypass = without != FALSE and compatible(without, *state, check_remaining=True)
+        route = 'feedback_or_bypass' if bypass else 'feedback'
+        detail = {}
+        if flags:
+            # Only record a contact as bridged when changing its value can no
+            # longer affect release, and it was effective before folding the flags.
+            bridged = []
+            for key, task in matches.items():
+                high, low = {key: True}, {key: False}
+                if (implies_at(replace_atoms(effective, high), replace_atoms(effective, low), *state)
+                        and not implies_at(replace_atoms(gate, high), replace_atoms(gate, low), *state)):
+                    bridged.append(task['accepted'])
+            detail.update(system_flags=dict(flags.values()), effective_guard=effective.text(), bypassed_replies=bridged)
+            if len(bridged) == len(matches):
+                route = 'fixed_bypass'
+        if (timers or not edge.guard_known) and not (timers and route == 'fixed_bypass'):
+            return None
+        if timers:
+            detail['release_timers'] = timers
+        return dict(tasks=list(matches.values()), route=route, guard=gate.text(),
+                    without_feedback=without.text() if bypass else '',
+                    mode_conditions=list(dict.fromkeys(a.text() for a in overrides)), **detail)
 
     def timed(self, edge, known):
         if not (edge.guard_known or edge.site.get('phase_timer_guard')) or edge.end == edge.start:
@@ -228,7 +268,11 @@ class ExternalTasks:
                 known[e.body].update((t['accepted'], t) for t in result['tasks'])
         for e in edges:
             if e.id not in normal and known.get(e.body) and (result := self.timed(e, known[e.body])):
-                normal[e.id] = result
+                earlier = [other.id for other in edges if other.body == e.body and other.end == e.end
+                           and position(other.site) < position(e.site)
+                           and normal.get(other.id, {}).get('route') == 'fixed_bypass'
+                           and normal[other.id].get('effective_guard') == 'TRUE']
+                normal[e.id] = dict(result, normal_bypass_writes=earlier) if earlier else result
         for e in edges:
             if detail := normal.get(e.id):
                 normal[e.id] = dict(detail, rule='external_task', kind=KIND, text=description(detail,e.end),
@@ -249,7 +293,18 @@ def description(detail, end):
                 mode = '、'.join(r['modes'])
                 phrase = (mode+' 有效时' if mode else '回执未到，')+f'定时 {time} 放行'
             variants.append(phrase)
-        return label+'，'+'。'.join(variants)+f'，转步{end}'
+        role = '备用超时支路，' if detail.get('normal_bypass_writes') else ''
+        return role+label+'，'+'。'.join(variants)+f'，转步{end}'
+    if detail['route'] == 'fixed_bypass':
+        base = label+'完成回执有常通旁路'
+        if detail['effective_guard'] == 'TRUE':
+            return base+f'，可直接转步{end}'
+        tags = detail['effective_guard']
+        for timer in detail.get('release_timers', ()):
+            tags = tags.replace(timer['signal'], f"{timer['signal']}（{timer['preset']}）")
+        return base+f'，满足 {tags} 时转步{end}'
+    if detail.get('bypassed_replies'):
+        return label+'，部分回执有常通旁路，有效放行条件为 '+detail['effective_guard']
     if detail['route'] == 'feedback_or_bypass':
         return label+'，按回执或旁路条件放行'
     return label
@@ -261,7 +316,7 @@ def shared_task_reading(readings):
         return None
     tasks = {t['accepted']: t for r in readings.values() for t in r['tasks']}
     names = '、'.join(dict.fromkeys(t['task'] for t in tasks.values()))
-    outcomes = {'feedback': '设备回执', 'feedback_or_bypass': '设备回执或旁路', 'timed': '定时放行'}
+    outcomes = {'feedback': '设备回执', 'feedback_or_bypass': '设备回执或旁路', 'timed': '定时放行', 'fixed_bypass': '常通旁路'}
     labels = '、'.join(dict.fromkeys(outcomes[r['route']] for r in readings.values()))
     return dict(rule='external_task', kind=KIND, route='unresolved', text=names+f'（{labels}，实际路径待辨）',
                 basis='候选写点同属外部设备任务，按起始步归属工时', tasks=list(tasks.values()),
