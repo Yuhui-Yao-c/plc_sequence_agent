@@ -152,7 +152,7 @@ def _ordered_action_calls(root,pous):
     return result
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None, on_releases=None):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None, on_releases=None, on_register_write=None):
     root = etree.parse(str(source), etree.XMLParser(huge_tree=True, no_network=True, resolve_entities=False)).getroot()
     names = _nominations(root)
     def recover(code, parser, error):
@@ -254,6 +254,15 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             for other, value in constrained_states(source_condition(item['guard']), waited):
                 peer = resolve(other, item).name
                 result.possible_links.append((candidate.name, item['from'], peer, value, 'waits_for_child', site))
+    if on_register_write:
+        # A numeric I/O register may also be nominated by its readback comparison.
+        # Keep the state-qualified write alongside its register identity.
+        for key, value, item in ci.external_writes:
+            site = {**_site(item), 'program': item['program'],
+                    **{k: item[k] for k in ('node', 'offset') if k in item}}
+            for other, step in item['controllers']:
+                if other != key and other in names:
+                    on_register_write(resolve(other, item).name, step, names[key], value, site)
     for (key, step), commands in ci.commands.items():
         for item in commands:
             candidate = resolve(key, item)

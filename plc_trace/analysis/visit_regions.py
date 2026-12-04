@@ -104,8 +104,6 @@ def retry_decision(index, owner, notes, budget=24):
             closure = closed_region(index, owner, v, budget)
             if closure:
                 internal, cycles = closure
-                if any(notes.get((owner.channel, n), {}).get('mode') == 'start' for n in internal):
-                    continue
                 note = notes.get((owner.channel, v), {})
                 labels = {o['write']: o['label'] for o in note.get('options', ())}
                 writes = [write_fact(e) for group in internal.values() for e in group]
@@ -165,7 +163,7 @@ def visit_plans(index, observations, cached, names, notes):
         entry_writes = [dict(target=dest, scope=site.get('scope'), line=site.get('source_line'),
                              guard=site.get('guard', '')) for (name, dest), sites in index.entries.items()
                         if name == channel for site in sites]
-        parent = write_fact(edge)
+        parent = dict(write_fact(edge), duty=duty['duty'])
         if reading := duty.get('reading'):
             parent['heading'] = reading['text']
             parent['outlet_reading'] = reading

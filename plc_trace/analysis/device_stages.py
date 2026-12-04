@@ -1,7 +1,7 @@
 """Link a later device result to an earlier preparation on the same control-flow path."""
 from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, compatible
 from plc_trace.analysis.branch_semantics import position, source_location
-from plc_trace.analysis.device_interfaces import paired, reply_stage
+from plc_trace.analysis.device_interfaces import paired, reply_stage, same_exchange
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.wait_conditions import leaves, operands, replace_atoms
 from plc_trace.source.source_expressions import source_condition
@@ -64,40 +64,42 @@ def preparation(tasks, incoming, reply):
     common, _ = index.entry_checks(*state)
     anchors, known = [], {}
     for edge in incoming:
-        matches = []
-        if edge.guard_known:
-            gate = effective_gate(index.guards[edge.id], system_flags(index, edge.site), state)
-            for atom in {a.key(): a for a in leaves(gate)}.values():
-                port = tasks.reply(atom)
-                if not port:
-                    continue
-                if reply_stage(port) != 'ready' or atom.key() in common:
-                    return None
-                if implies_at(replace_atoms(gate, {atom.key(): True}), replace_atoms(gate, {atom.key(): False}), *state):
-                    return None
-                request = tasks.request(edge, port, atom)
-                if not request:
-                    return None
-                known[atom.text()] = request
-                if paired(request['port'], reply):
-                    matches.append((request, dict(step=edge.start, signal=port['signal'], label=port['label'],
-                                                  accepted=atom.text(), write=edge.id, source=source_location(edge.site))))
-        if matches:
-            if len(matches) != 1:
+        if not edge.guard_known:
+            continue
+        gate = effective_gate(index.guards[edge.id], system_flags(index, edge.site), state)
+        for atom in {a.key(): a for a in leaves(gate)}.values():
+            port = tasks.reply(atom)
+            if not port:
+                continue
+            if (port['signal'].casefold() == reply['signal'].casefold() or atom.key() in common
+                    or implies_at(replace_atoms(gate, {atom.key(): True}), replace_atoms(gate, {atom.key(): False}), *state)):
                 return None
-            anchors.append(matches[0])
-        elif edge.guard_known and any(tasks.reply(a) for a in leaves(index.guards[edge.id])):
-            return None
-    if not anchors or any(w != anchors[0][0] for w, _ in anchors):
+            request = tasks.request(edge, port, atom) or tasks.request(edge, port, atom, adjacent_exchange=True)
+            if not request:
+                return None
+            # A confirmed request and its same-slot reply establish an earlier
+            # stage on a typed bus even when its addresses have no role names.
+            typed = same_exchange(request['port'], reply)
+            if not typed and (reply_stage(port) != 'ready' or not paired(request['port'], reply)):
+                return None
+            known[atom.text()] = request
+            anchors.append((request, dict(step=edge.start, signal=port['signal'], label=port['label'],
+                                           accepted=atom.text(), write=edge.id, source=source_location(edge.site))))
+    if not anchors:
         return None
     covered = {m['write'] for _, m in anchors}
     if any(e.id not in covered and not tasks.timed(e, known) for e in incoming):
         return None
-    return dict(anchors[0][0], preparation=[m for _, m in anchors])
+    origins = { (w['step'], w['port']['signal'], position(w['source'])): w for w, _ in anchors}
+    preparation = [m for _, m in anchors]
+    if len(origins) == 1:
+        return dict(next(iter(origins.values())), preparation=preparation)
+    # The control flow proves ownership at the device-interface level only.
+    return dict(candidates=list(origins.values()), preparation=preparation)
 
 
 def staged_request(tasks, edge, reply):
-    if reply_stage(reply) != 'done':
+    if not reply['peer'] and reply_stage(reply) != 'done':
         return None
     index = tasks.index
     step, seen, bridge = edge.start, set(), []

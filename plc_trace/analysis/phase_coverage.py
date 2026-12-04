@@ -29,6 +29,8 @@ def coverage_record(channel, step, exit):
             verdict, reason = '附加门控待核', '已绑定本步反馈，其余门控是否构成独立等待尚无证明'
         else:
             verdict, reason = '仅动作边界', '出口已由本步命令使能及完成反馈解释'
+    elif fact.get('rule') == 'device_command':
+        verdict, reason = '设备发令', fact['basis']
     elif fact.get('rule') == 'external_task':
         verdict = '第三方动作'
         reason = fact['basis'] + '。设备回执 ' + '、'.join(t['accepted'] for t in fact['tasks'])

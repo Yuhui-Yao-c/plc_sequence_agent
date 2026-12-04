@@ -110,14 +110,15 @@ class PermissionTests(unittest.TestCase):
             self.assertEqual(indexed_copies(bad),[])
 
     def test_candidate_duty_is_provisional_and_requires_matching_endpoint_evidence(self):
-        pair={'开始标签':'Phase=67','同端点候选分支':'B41'}
-        fact=dict(kind='等待',basis='许可',level='源码逻辑')
-        info={'relation':'observation_candidate','endpoint_candidate':'B41','candidate_duty':fact}
-        duty = _row_duty(pair,{},info,{})
-        self.assertEqual((duty.kind,duty.level),('等待','暂定'))
-        other = _row_duty(dict(pair,同端点候选分支='other'),{},info,{})
-        self.assertEqual((other.kind,other.level),('等待','暂定'))
-        self.assertNotIn('许可', other.basis)
+        pair={'开始标签':'Phase=67','同端点候选分支':'B41','端点唯一源码写点':'B41'}
+        fact=dict(kind='第三方动作',basis='设备许可与回执',level='源码逻辑')
+        source={'phase=67':{'fact_schema':6,'classification':'review','exit_kinds':{'B41':{'duty':fact}}}}
+        duty = _row_duty(pair,source)
+        self.assertEqual((duty.kind,duty.level),('第三方动作','暂定'))
+        for change in [dict(同端点候选分支='other'),dict(端点唯一源码写点='')]:
+            other = _row_duty(dict(pair,**change),source)
+            self.assertEqual((other.kind,other.level),('等待','暂定'))
+            self.assertNotIn('设备许可', other.basis)
 
     def test_a_mapped_valve_output_is_an_actuator_and_an_indicator_is_not(self):
         for alias, address, kind in [('ClampSolenoid','%QX1.0','动作'), ('MotorStatusLamp','%QX1.1','等待'),

@@ -3,9 +3,9 @@ from collections import defaultdict
 import re
 
 from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, compatible, integer, negate, substitute
-from plc_trace.analysis.branch_semantics import position, source_location, symbol_reading
+from plc_trace.analysis.branch_semantics import position, source_location
 from plc_trace.analysis.decision_checks import fault_target
-from plc_trace.analysis.device_interfaces import DeviceInterfaces, paired, words
+from plc_trace.analysis.device_interfaces import DeviceInterfaces, bus_id, paired, same_exchange, words
 from plc_trace.analysis.device_stages import effective_gate, powered_contacts, predecessors, staged_request, system_flags
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_releases import positive_preset
@@ -16,7 +16,7 @@ from plc_trace.source.source_expressions import source_condition
 
 
 KIND = '第三方动作'
-BYPASS = re.compile(r'空跑|屏蔽|旁路|无料|有料|有无产品|have\s*product|dry\s*run|bypass|mask|simulate|skip|hmi\s*close', re.I)
+BYPASS = re.compile(r'空跑|屏蔽|旁路|无料|有料|有无产品|have\s*product|dry\s*run|bypass|mask|simulate|skip|hmi\s*(?:close|button\d*\[)', re.I)
 
 
 def task_name(reply, edge, accepted):
@@ -56,6 +56,7 @@ class ExternalTasks:
         self.index = index
         self.ports = DeviceInterfaces(index)
         self.writes = defaultdict(dict)
+        self.encoded_commands = defaultdict(set)
         self.unbound_commands = set()
         self.alarms = defaultdict(list)
         for state, effects in index.effects.items():
@@ -75,6 +76,15 @@ class ExternalTasks:
                     self.add_write(state, port, site, gate, value)
                 elif value is True and not command.startswith('coil_'):
                     self.add_alarm(state, effect['target'], site, gate)
+        for controller, step, target, value, site in index.register_writes:
+            state = controller.casefold(), step
+            port = self.ports.port(index.address(target, site), 'send')
+            if not port:
+                continue
+            if not site.get('guard_complete'):
+                self.unbound_commands.add((site['scope'], site.get('network')))
+                continue
+            self.add_write(state, port, site, index.bound(site, state[0]), value)
         # A request may follow a string comparison or a conversion. Its wire
         # can still prove the controlling step even when other terms are opaque.
         for rows in index.releases.coils.values():
@@ -105,17 +115,22 @@ class ExternalTasks:
 
     def add_write(self, state, port, site, gate, value):
         key = (site['scope'], position(site), site.get('node'), port['signal'].casefold())
+        if type(value) is int and value:
+            self.encoded_commands[state[0], port['signal'].casefold(), value].add(state)
         self.writes[state][key] = dict(port=port, value=value, step=state[1],
                                       source=source_location(site), guard=gate.text())
 
-    def request(self, edge, reply, accepted):
+    def request(self, edge, reply, accepted, *, adjacent_exchange=False):
         index = self.index
         step, seen, outlets = edge.start, set(), [edge]
         while step not in seen:
             seen.add(step)
             state = edge.channel, step
+            if adjacent_exchange and len(seen) > 2:
+                return None
+            match = same_exchange if adjacent_exchange else paired
             candidates = [w for w in self.writes.get(state, {}).values()
-                          if same_invocation(w['source'], edge.site) and paired(w['port'], reply)]
+                          if same_invocation(w['source'], edge.site) and match(w['port'], reply)]
             if step == edge.start:
                 candidates = [w for w in candidates if position(w['source']) < position(edge.site) and not (
                     w['value'] == 0 and implies_at(source_condition(w['guard']), accepted, *state))]
@@ -155,6 +170,93 @@ class ExternalTasks:
         if atom.kind == 'signal' or (atom.kind == 'eq' and type(atom.args[1]) is int):
             return self.ports.port(atom.args[0], 'reply')
 
+    def auxiliary_contacts(self, edge, atoms, matches):
+        """Keep required device interlocks in the gate with a separate source proof."""
+        permitted = required(self.index.guards[edge.id])
+        buses = {t['reply']['bus'] for t in matches.values()} - {''}
+        proof = []
+        for atom in atoms:
+            test = bool_test(atom)
+            if not test or atom.key() not in permitted:
+                return None
+            name, level = test
+            mapped = self.index.releases.input_contact(name)
+            if mapped and bus_id(mapped['mapping'][-1]['address']) in buses:
+                proof.append(dict(condition=atom.text(), input=mapped))
+                continue
+            # A same-step reset can itself be controlled by the device interlock.
+            # This proves its role here even when bulk writes elsewhere prevent an
+            # exclusive lifetime ownership claim for the whole flag.
+            writers = self.index.writers.get(name.casefold(), ())
+            local = [w for w in writers if w['step'] == edge.start and w['level'] is level
+                     and w['guard_complete'] and same_invocation(w['source'], edge.site)]
+            if (not local or any(w['controller'].casefold() != edge.channel for w in writers)
+                    or not any((contact := bool_test(term)) and term.key() in permitted
+                               and (trail := self.index.releases.input_contact(contact[0]))
+                               and bus_id(trail['mapping'][-1]['address']) in buses
+                               for w in local for term in required(source_condition(w['guard'])).values())):
+                return None
+            proof.append(dict(condition=atom.text(), local_writes=[w['source'] for w in local]))
+        return proof
+
+    def confirmed_send(self, edge):
+        """Bind an encoded write to the local same-value readback."""
+        if not edge.complete or edge.start == edge.end:
+            return None
+        state = edge.channel, edge.start
+        gate = self.index.guards[edge.id]
+        sends = [w for w in self.writes.get(state, {}).values() if type(w['value']) is int and w['value'] != 0
+                 and same_invocation(w['source'], edge.site) and position(w['source']) < position(edge.site)
+                 and any(writes_value(a, w['port'], w['value']) for a in required(gate).values())
+                 and implies_at(gate, source_condition(w['guard']), *state)]
+        if len(sends) != 1:
+            return None
+        send, = sends
+        if any(w is not send and w['port']['signal'].casefold() == send['port']['signal'].casefold()
+               for w in self.writes[state].values()):
+            return None
+        return send
+
+    def receipts(self, edge, send):
+        replies = []
+        for successor in self.index.index.outgoing.get((edge.channel, edge.end), ()):
+            if not successor.complete or successor.body != edge.body:
+                continue
+            for atom in required(self.index.guards[successor.id]).values():
+                if atom.kind != 'eq' or type(atom.args[1]) is not int or not atom.args[1]:
+                    continue
+                port = self.reply(atom)
+                if paired(send['port'], port) and self.request(successor, port, atom) == send:
+                    replies.append(dict(reply=port, accepted=atom.text(), step=successor.start,
+                                        write=successor.id, source=source_location(successor.site)))
+        return replies
+
+    def command(self, edge):
+        send = self.confirmed_send(edge)
+        if not send:
+            return None
+        replies = self.receipts(edge, send)
+        key = (edge.channel, send['port']['signal'].casefold(), send['value'])
+        examples = []
+        if not replies:
+            for state in sorted(self.encoded_commands[key]):
+                if state[1] == edge.start:
+                    continue
+                for other in self.index.index.outgoing.get(state, ()):
+                    origin = self.confirmed_send(other) if other.body == edge.body else None
+                    if origin and origin['port']['signal'].casefold() == key[1] and origin['value'] == key[2]:
+                        examples.extend(dict(r, command_step=other.start, command_source=origin['source'])
+                                        for r in self.receipts(other, origin))
+        if not (replies or examples):
+            return None
+        name = send['port']['label']
+        evidence = ('后继检查同设备的接收字' if replies else
+                    '同一设备和指令值在其它已绑定写点有回执实例，本出口仅确认发令')
+        return dict(rule='device_command', kind='动作', text=f"下发{name}指令 {send['value']}，核对发令字后转步{edge.end}",
+                    basis='本步写入设备发令字，写步要求同值回读。'+evidence,
+                    command=send, receipts=replies, protocol_examples=examples,
+                    guard=self.index.guards[edge.id].text(), source=source_location(edge.site))
+
     def normal(self, edge, common):
         if edge.end == edge.start or not (edge.guard_known or edge.site.get('phase_timer_guard')):
             return None
@@ -169,15 +271,17 @@ class ExternalTasks:
         for key in ('selector_enable', 'operating_guard'):
             operating.update(required(index.bound(dict(edge.site, guard=edge.site.get(key) or 'TRUE'), edge.channel)))
         contacts = powered_contacts(gate, flags, state) if flags else leaves(gate)
-        matches, overrides, timers = {}, [], []
+        matches, overrides, timers, auxiliary = {}, [], [], []
         for atom in {a.key(): a for a in contacts}.values():
             if reply := self.reply(atom):
                 if atom.key() in common:
-                    return None
-                request = self.request(edge, reply, atom) or staged_request(self, edge, reply)
-                if not request:
-                    return None
-                matches[atom.key()] = dict(reply=reply, request=request, accepted=atom.text(), task=task_name(reply, edge, atom))
+                    continue
+                request = (self.request(edge, reply, atom) or staged_request(self, edge, reply)
+                           or self.request(edge, reply, atom, adjacent_exchange=True))
+                if request:
+                    matches[atom.key()] = dict(reply=reply, request=request, accepted=atom.text(), task=task_name(reply, edge, atom))
+                else:
+                    auxiliary.append(atom)
             elif atom.key() not in operating:
                 test = bool_test(atom)
                 if not test:
@@ -192,16 +296,19 @@ class ExternalTasks:
                         return None
                     timers.extend(candidates)
                     continue
-                label = symbol_reading(index, name, edge.site)['text']
-                if not BYPASS.search(words(name)+' '+label):
-                    return None
-                overrides.append(atom)
+                if BYPASS.search(words(name)):
+                    overrides.append(atom)
+                else:
+                    auxiliary.append(atom)
         if not matches:
+            return None
+        interlocks = self.auxiliary_contacts(edge, auxiliary, matches)
+        if interlocks is None:
             return None
         without = replace_atoms(effective, dict.fromkeys(matches, False))
         bypass = without != FALSE and compatible(without, *state, check_remaining=True)
         route = 'feedback_or_bypass' if bypass else 'feedback'
-        detail = {}
+        detail = {'interlocks': interlocks} if interlocks else {}
         if flags:
             # Only record a contact as bridged when changing its value can no
             # longer affect release, and it was effective before folding the flags.
@@ -278,6 +385,8 @@ class ExternalTasks:
                 normal[e.id] = dict(detail, rule='external_task', kind=KIND, text=description(detail,e.end),
                                     basis='本步回执对应同一设备的上游任务请求，按实际写步支路归属',
                                     source=source_location(e.site))
+            elif command := self.command(e):
+                normal[e.id] = command
         return normal
 
 

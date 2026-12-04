@@ -65,11 +65,14 @@ def stage_rows(plan):
              f"完整访问 {plan['parent_time']['count']} 次，左截断 {total['left_censored']} 次，右截断 {total['right_censored']} 次。"
              "逐次事件见「步序访问」，采样端点见「实测跳变」。")
     base = {'动作': '等待', '描述来源': '源码逻辑', '等待位标识（1：等待步）': 1, 'wait_role': '等待', 'level': '源码逻辑'}
-    parent_kind = {}
+    duty = parent['duty']
+    wait = duty['kind'] == '等待'
+    parent_kind = {'动作': duty['kind'], '等待位标识（1：等待步）': 1 if wait else None,
+                   'wait_role': '等待' if wait else '', 'level': duty['level']}
     if (fact := parent.get('outlet_reading')) and fact.get('rule') == 'external_task':
         from plc_trace.description.trace_description_report import annotation_evidence_text
-        parent_kind = {'动作': fact['kind'], '等待位标识（1：等待步）': None, 'wait_role': ''}
         chain += '\n' + annotation_evidence_text(dict(outlet_reading=fact, description_refs=[parent['id']]))
+    chain += '\n动作分类 ' + duty['level'] + '归属「' + duty['kind'] + '」。' + duty['basis']
     yield {**base, **parent_kind, '动作描述': descriptions[0], '开始标签': label, '结束标签': end,
            '时长（ms）': plan['parent_time']['median'], 'link': tag,
            '备注': '按本次步号满足至首次不满足配对计时。', '证据链': chain}

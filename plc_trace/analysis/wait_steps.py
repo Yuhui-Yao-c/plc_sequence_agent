@@ -10,10 +10,10 @@ from plc_trace.analysis.external_tasks import ExternalTasks
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
-from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, outlet_reading
+from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, direct_write_description, outlet_reading
 from plc_trace.analysis.phase_releases import ReleaseIndex
 from plc_trace.analysis.permission_proofs import same_step_exchange
-from plc_trace.analysis.step_duty import DEVICE, exit_duty, heading_duty, start_duty
+from plc_trace.analysis.step_duty import DEVICE, exit_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
@@ -24,16 +24,9 @@ from plc_trace.source.source_format import detect_source_format
 from plc_trace.trace.action_branches import BranchIndex, Write
 from plc_trace.trace.trace_source_evidence import _command_role
 
-WAIT_NOTE = re.compile(r'等待(?!位(?:置)?|点位)|待料|堵料|(?<![a-z])(?:await|wait(?:ing)?)(?!\s*(?:position|pose|point)\b)\b', re.I)
-POSITION = re.compile(r'等待位(?:置)?|等待点位|\bwait(?:ing)?\s+(?:position|pose|point)\b', re.I)
 OUTPUT_ADDRESS = re.compile(r'^%QX?\d+(?:\.\d+)*$|^ECAT://[^/]+/[^/]*[ _]digital\s+outputs?\s+CH\d+', re.I)
 INDICATOR = re.compile(r'指示|报警|状态|反馈|就绪|许可|允许|互锁|握手|灯|蜂鸣|\b(?:lamp|light|status|alarm|ready|indicator|permit|permissive|interlock|ack)\b', re.I)
 LOC_FIELDS = ('program', 'scope', 'network', 'source_line', 'st_line', 'node', 'offset', 'binding')
-
-
-def wait_note(text):
-    text = re.sub(r'(?:无需|不必|不用|取消|结束)等待|\b(?:no|skip)\s+wait\b', '', text, flags=re.I)
-    return bool(WAIT_NOTE.search(text))
 
 
 def gate_known(edge):
@@ -96,11 +89,13 @@ class WaitIndex:
         self.contracts = CompletionContracts(self.scan)
         self.releases = ReleaseIndex()
         self.raw_move_sites = []
+        self.register_writes = []
         self.data_copies = defaultdict(list)
         options = {}
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
             options['on_symbols'] = self.set_symbols
+            options['on_register_write'] = lambda *w: self.register_writes.append(w)
             options['on_releases'] = lambda root: self.releases.read_plcopen(root, self.address, self.timers)
         else:
             from plc_trace.capture.sysmac_discovery import discover
@@ -162,7 +157,7 @@ class WaitIndex:
                 effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site))
                 if is_write and (mapped := self.scan.input_addresses.get(target.casefold())) and OUTPUT_ADDRESS.search(mapped[1]):
                     declaration = symbol_reading(self, target, site)
-                    label = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', declaration['text'])
+                    label = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', target)
                     if DEVICE.search(label) and not INDICATOR.search(label):
                         effect.update(role='actuator_command', output=dict(symbol=target, address=mapped[1],
                                       declaration_line=mapped[2], label=declaration['text']))
@@ -282,7 +277,7 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(fact_schema=5, classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=6, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=e['signals'], **({'decision':e['decision']} if e.get('decision') else {}))
@@ -377,7 +372,6 @@ class WaitIndex:
         notes = set()
         signals = {}
         peers = set()
-        documented_exits = []
         routes = routing_decision(self, edges, effects, common)
         external = self.external_tasks.readings(edges, common)
         for edge in edges:
@@ -427,14 +421,8 @@ class WaitIndex:
             timed = (any(d.get('kind') == 'timer_return' for d in edge.site.get('dependencies', ())) or
                      any(level and name.endswith('.q') and name[:-2] in self.timers
                          for name, level in contacts - entry_contacts))
-            new_condition = any(a.key() not in common for a in leaves(gate))
-            note_wait = wait_note(note)
-            distinct_gate = timed or any(a.key() not in common and a.key() not in operating and
-                                         any(operands(a)) for a in leaves(gate))
-            if note_wait and distinct_gate and not has_unknown_call and gate != TRUE:
-                documented_exits.append(edge.id)
             sync = len(edges) == 1 and any(r['peer_step_controller'] and r['required'] for r in roles)
-            intentional = protocol or timed or sync or (note_wait and len(edges) == 1 and new_condition and gate != TRUE)
+            intentional = protocol or timed or sync
             if not gate_known(edge):
                 status = 'review'
             elif has_action:
@@ -460,7 +448,6 @@ class WaitIndex:
                           other_entry_writes=[location(s) for s in self.index.entries.get((channel, edge.end), ())],
                           conditions=roles, compatible_effects=local_effects, comment=note,
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
-                                    ('wait_comment',note_wait),('position_name',bool(POSITION.search(note))),
                                     ('actuator_command',has_action)] if ok])
             if has_action:
                 report['command_required_on_exit'] = gate_known(edge) and any(
@@ -474,13 +461,11 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
-                    if fact := bound_axis_reading(self, edge, note, plan):
-                        report['reading'] = fact
             if not report.get('phase_plan', {}).get('phases'):
                 fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
                 if fact:
                     report['reading'] = fact
-                    report['classification'] = ('transition' if fact['rule'] == 'data_handoff'
+                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination')
                                                 else {'等待': 'wait', '动作': 'action', '其它': 'decision'}[fact['kind']])
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
@@ -497,9 +482,11 @@ class WaitIndex:
                     and not report.get('phase_plan', {}).get('phases') and existing.get('rule') in (None, 'monitored_field_input')
                     and edge.id not in routes):
                 report['reading'] = external[edge.id]
+                report['classification'] = 'action' if external[edge.id]['kind'] == '动作' else 'wait'
+                report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                 if existing:
                     report['reading']['input_monitor'] = existing
-                report['evidence'].append('external_device_task')
+                report['evidence'].append(external[edge.id]['rule'])
             fact = report.get('reading', {})
             if fact.get('rule') in ('monitored_field_input', 'forwarded_permission'):
                 field = fact['rule'] == 'monitored_field_input'
@@ -512,22 +499,24 @@ class WaitIndex:
                 for path in fact.get('paths', ()):
                     peers.update(w['controller'] for w in path['grants'])
             report['duty'] = asdict(exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1))
+            # Source verdict is final before a heading is used to clarify wording.
+            if plan and plan['phases']:
+                display = bound_axis_reading(self, edge, note, plan)
+            elif report['classification'] == 'transition' and gate == TRUE and not effects:
+                display = direct_write_description(edge, note)
+            else:
+                display = None
+            if display:
+                report['reading'] = display
             if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')
                     and report.get('command_required_on_exit') is False and report['duty']['kind'] == '动作'):
-                heading = heading_duty(note, f'{name}={step}')
-                if heading and heading.kind == '等待':
-                    report['reading'] = conditional_commands(self, edge, local_effects)
+                report['reading'] = conditional_commands(self, edge, local_effects)
             exits.append(Exit(edge, gate, report))
         classes = {e.report['classification'] for e in exits}
-        # A scoped wait heading plus a gated outlet establishes the step's design even if
-        # the export cannot distinguish its normal release, timeout and manual bypass.
-        annotated_wait = bool(documented_exits) and all(e.condition != TRUE for e in exits)
         if 'mixed' in classes:
             intent = 'mixed'
         elif 'wait' in classes:
-            intent = 'wait' if annotated_wait or classes <= {'wait','transition','decision'} else 'mixed'
-        elif annotated_wait:
-            intent = 'mixed' if 'action' in classes else 'wait'
+            intent = 'wait' if classes <= {'wait','transition','decision'} else 'mixed'
         elif 'action' in classes:
             intent = 'action'
         elif 'decision' in classes and classes <= {'decision','transition'}:
@@ -543,9 +532,9 @@ class WaitIndex:
                        (e.get('reading', {}).get('rule') == 'request_feedback' and e['duty']['kind'] == '动作')
                        for e in reports)
         return Step(name, step, exits, dict(channel=name, step=step, classification=intent, duty=asdict(duty),
-            documented_wait_exits=documented_exits, design_evidence=[
+            documented_wait_exits=[], design_evidence=[
                 reason for reason, present in (('classified_wait_exit', bool(classes & {'wait','mixed'})),
-                ('scoped_wait_comment_and_guard', annotated_wait), ('actuator_command', actuator))
+                ('actuator_command', actuator))
                 if present], comments=sorted(notes), entries=entries, exits=reports,
             effects=[e for _,_,e in effects], signal_writers=signals, peer_controllers=sorted(peers),
             unresolved_exits=unresolved))

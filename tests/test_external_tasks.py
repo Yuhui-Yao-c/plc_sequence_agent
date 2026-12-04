@@ -60,16 +60,37 @@ class ExternalTasksTests(unittest.TestCase):
             row, = _delivery_rows(pair, {}, {}, {}, None, kinds, None)
             self.assertEqual((row['动作'],row['等待位标识（1：等待步）'],row['时长（ms）']),('第三方动作',None,12))
 
-    def test_declared_exchange_needs_no_hardware_address_or_vendor_spelling(self):
-        step = self.step(guard='Receipt',physical=False,request_label='PLC to Imager alignment trigger',
+    def test_encoded_motion_command_and_receipt_use_only_executable_evidence(self):
+        def analyze(head, target, result, field='PickerInPosition', mapped=True, readback=True):
+            send = 'PickerTargetPosition'
+            gate = f'{send}={target}' if readback else 'Permit'
+            code = (f'CASE Phase OF 41: (* {head} *) {send}:={target}; '
+                    f'IF {gate} THEN Phase:=86; END_IF; '
+                    f'86: IF {field}={result} THEN {send}:=0; Phase:=5; END_IF; END_CASE;')
+            declarations = declared(send,'INT',head,'%QW7' if mapped else '') + declared(field,'INT',head,'%IW11' if mapped else '')
+            path = self.folder/'encoded.xml'
+            path.write_text(project(code).replace('</globalVars>',declarations+'</globalVars>'),encoding='utf-8')
+            index = WaitIndex(path)
+            return [index.analyze('phase',k).exits[0].report for k in (41,86)]
+        for target, result in [(15,215), (37,6)]:
+            for head in ('', '等待下游许可', '立即报警', '气缸夹紧'):
+                send, receipt = analyze(head,target,result)
+                self.assertEqual((send['duty']['kind'],receipt['duty']['kind']), ('动作','第三方动作'))
+                self.assertEqual(send['reading']['command']['value'],target)
+                self.assertEqual(send['reading']['receipts'][0]['accepted'],f'PickerInPosition={result}')
+        for kw in [dict(mapped=False),dict(field='OtherInPosition'),dict(readback=False)]:
+            send, _ = analyze('机器人走取料位',37,6,**kw)
+            self.assertNotEqual(send['duty']['kind'],'动作')
+
+    def test_directions_and_device_roles_in_documentation_do_not_establish_an_interface(self):
+        step = self.step(guard='Receipt', physical=False, request_label='PLC to Imager alignment trigger',
                          reply_label='Imager to PLC alignment done')
-        t, = step.exits[0].report['reading']['tasks']
-        self.assertEqual(t['reply']['peer'],'imager')
-        self.assertTrue(t['reply']['direction_line'])
+        self.assertNotEqual(step.report['duty']['kind'],'第三方动作')
+        for reply, command in [('', ''), ('Tray inspection permit', 'waiting'), ('Other station trip','alarm')]:
+            self.assertEqual(self.step(reply_label=reply, request_label=command).report['duty']['kind'],'第三方动作')
 
     def test_reject_unrelated_ready_local_producer_and_competing_request(self):
         for kw in [dict(command=''),dict(guard='Receipt AND Permit'),dict(guard='Receipt OR Permit'),
-                   dict(reply_label='Tray inspection permit'),dict(reply_label='Seal test done'),
                    dict(command='IF Permit THEN Launch:=TRUE; END_IF;'),
                    dict(peers='Receipt:=TRUE;'),dict(command='Launch:=TRUE; Launch:=FALSE;'),
                    dict(code='CASE Phase OF 1: Launch:=TRUE; Phase:=20; 20: Launch:=FALSE; Phase:=72; '
@@ -97,13 +118,13 @@ class ExternalTasksTests(unittest.TestCase):
     def test_preparation_proof_stops_at_ambiguous_or_unrelated_work(self):
         template = ('CASE Phase OF 3: Launch:=TRUE; Phase:=31; 31: IF Ready THEN Phase:=66; END_IF; '
                     '66: {bridge} Phase:=72; 72: IF Receipt THEN Phase:=81; END_IF; {extra} END_CASE;')
-        for label, bridge, extra in [('Tray inspection done', '', ''), ('Other station ready', '', ''),
-                                     ('Tray inspection ready', 'Launch:=TRUE; Launch:=FALSE;', ''),
-                                     ('Tray inspection ready', '', '5: Phase:=66;'),
-                                     ('Tray inspection ready', 'IF Escape THEN Phase:=55; END_IF;', '')]:
-            with self.subTest(label=label, bridge=bridge, extra=extra):
-                step = self.step(code=template.format(bridge=bridge, extra=extra),
-                                 ports=[declared('Ready', 'BOOL', label, '%IX5.1')])
+        for signal, bridge, extra in [('UnrelatedDone', '', ''), ('OtherStationReady', '', ''),
+                                     ('Ready', 'Launch:=TRUE; Launch:=FALSE;', ''),
+                                     ('Ready', '', '5: Phase:=66;'),
+                                     ('Ready', 'IF Escape THEN Phase:=55; END_IF;', '')]:
+            with self.subTest(signal=signal, bridge=bridge, extra=extra):
+                step = self.step(code=template.format(bridge=bridge, extra=extra).replace('IF Ready', 'IF '+signal),
+                                 ports=[declared(signal, 'BOOL', 'Tray inspection ready', '%IX5.1')])
                 self.assertNotEqual(step.report['duty']['kind'], '第三方动作')
 
     def test_fixed_contacts_are_scoped_and_keep_the_remaining_gate(self):

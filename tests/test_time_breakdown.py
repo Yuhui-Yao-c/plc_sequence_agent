@@ -107,7 +107,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, '动作' if i == 4 else '等待')
+                self.assertEqual(row[3].value, '等待')
                 self.assertEqual(row[4].value, expected or None)
                 self.assertEqual(row[5].value, '注释' if expected else None)
                 self.assertEqual(row[6].value, 207.974)
@@ -116,17 +116,11 @@ class TimeBreakdownTests(unittest.TestCase):
                 for part in ('样本索引 2', '207.974 ms', f'S[{i}]=10 → S[{i}]=20'):
                     self.assertIn(part, chain)
                 self.assertIn('XML行' if expected else '动作描述待核', chain)
-                self.assertEqual(row[13].value, None if i == 4 else 1)
+                self.assertEqual(row[13].value, 1)
                 kind_cell = row[3]
-                if i == 4:
-                    self.assertIsNone(kind_cell.fill.patternType)
-                else:
-                    self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFF0000'))
+                self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFF0000'))
                 for cell in row[4:]:
-                    if i in (0, 1, 9, 10):
-                        self.assertEqual(cell.fill.fgColor.rgb[-6:], 'FFFF00' if i in (0, 9) else '969696')
-                    else:
-                        self.assertIsNone(cell.fill.patternType)
+                    self.assertIsNone(cell.fill.patternType)
             book.close()
 
             # Standalone re-render of an A-only preparation uses this run's original references.
@@ -146,7 +140,7 @@ class TimeBreakdownTests(unittest.TestCase):
             'bypass': {'classification': 'transition'}}},
             'other.phase=8': {'classification': 'wait'}}
         wait = {'动作描述': '等待夹具', '描述来源': 'A档注释', '等待判定': '等待', '等待依据': '起始步原注 N1'}
-        get = lambda pair, desc, info: _row_duty({**row, **pair}, desc, info, source)
+        get = lambda pair, desc, info: _row_duty({**row, **pair}, source)
         self.assertEqual(get({'分支ID': 'normal'}, wait, {}).kind, '等待')
         self.assertIn('竞争写入', get({'分支ID': 'normal'}, wait, {}).review)
         self.assertEqual(get({'分支ID': 'bypass'}, wait, {}).level, '工时口径')
@@ -163,7 +157,7 @@ class TimeBreakdownTests(unittest.TestCase):
         scoped = get({'分支ID': 'optional'}, wait, {'description': '8-等待夹具', 'description_refs': ['N1']})
         self.assertEqual((scoped.kind, scoped.review), ('动作', '旁路待核'))
 
-    def test_only_the_documented_positive_material_gate_gets_a_colour(self):
+    def test_material_notes_and_generated_direction_do_not_classify(self):
         ref = 'TX1'
         fact = {'id': ref, 'local': True, 'category': 'step_condition', 'subjects': [
             {'symbol': 'Cell.A1', 'label': '下游允许接料'}],
@@ -174,15 +168,13 @@ class TimeBreakdownTests(unittest.TestCase):
                   'material_flow': {'side': 'downstream', 'peer_quote': '下游', 'handoff_quote': '允许接料'}}
         def classify():
             return waiting_role(info, 'S[9]=7', candidate, {'actions': [clause]})
-        self.assertEqual(classify()[0], '堵料')
-        self.assertIn(ref, classify()[1])
+        self.assertEqual(classify(), ('',''))
         fact['subjects'][0]['label'] = '来件单元七：玻璃载具交付就绪'
-        self.assertEqual(classify()[0], '等待')
         clause['material_flow'] = {'side': 'upstream', 'peer_quote': '来件单元七', 'handoff_quote': '玻璃载具交付就绪'}
-        self.assertEqual(classify()[0], '待料')
+        self.assertEqual(classify(), ('',''))
         for guard in ('S[9]=7 AND NOT Cell.A1', 'S[8]=7 AND Cell.A1', 'S[9]=7 OR Cell.A1'):
             fact['data']['guard'] = guard
-            self.assertEqual(classify()[0], '等待')
+            self.assertEqual(classify()[0], '')
         clause['condition_use'] = 'check'
         self.assertEqual(classify()[0], '')
         info.update(description='待料', description_refs=['TC1'], relation='ambiguous_scope')

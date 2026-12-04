@@ -171,15 +171,28 @@ def annotation_evidence_text(info):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
         for task in fact.get('tasks', ()):
             request, reply = task['request'], task['reply']
-            send = request['port']
-            lines.append(f"发令步 {request['step']} 写 {send['signal']} = {request['value']}，设备回执 {task['accepted']}" + _location(request['source']))
+            origins = request.get('candidates') or [request]
+            if len(origins) > 1:
+                lines.append('同一设备接口有多条发令，单个回执的对应发令未唯一定位')
+            for origin in origins:
+                send = origin['port']
+                lines.append(f"发令步 {origin['step']} 写 {send['signal']} = {origin['value']}，设备回执 {task['accepted']}" + _location(origin['source']))
             for stage in request.get('preparation', ()):
                 lines.append(f"准备回执步 {stage['step']}，{stage['signal']}（{stage['label']}），写点 {stage['write']}" + _location(stage['source']))
-            for port in (send, reply):
+            for port in [*(w['port'] for w in origins), reply]:
                 route = [p.get('address') or p['signal'] for p in port['mapping']]
                 declaration = port.get('declaration_line') or port.get('direction_line')
                 lines.append(f"{port['signal']}（{port['label']}）" + (f" XML行{declaration}" if declaration else '') +
                              ('，通讯映射 '+ '、'.join(route) if route else ''))
+        if command := fact.get('command'):
+            port = command['port']
+            lines.append(f"写 {port['signal']} = {command['value']}，写步条件 {fact['guard']}" + _location(command['source']))
+            for r in fact['receipts']:
+                lines.append(f"后继步 {r['step']} 核对 {r['accepted']}" + _location(r['source']))
+            for r in fact.get('protocol_examples', ()):
+                lines.append(f"同指令已验证实例 {r['command_step']} 发令，{r['step']} 核对 {r['accepted']}" + _location(r['source']))
+        for interlock in fact.get('interlocks', ()):
+            lines.append('串联条件 '+interlock['condition'])
         for route in fact.get('timers', ()) if fact.get('rule') == 'external_task' else ():
             timer = route['timer']
             lines.append(f"{timer['signal']}，预置 {timer['preset']}，输入 {timer['input']}" + _location(timer['source']))
@@ -265,83 +278,7 @@ def action_text(text, start):
     return text
 
 
-def _comment_wait(text, start):
-    # A complete state label denotes its role. A mention inside a command,
-    # alarm, alternative or target position carries no such assertion.
-    text = normalize('NFKC', text).strip()
-    prefix = re.match(r'^(?:步\s*)?([+-]?\d+)(?:\s*[:—-]\s*|\s+)', text)
-    if prefix:
-        if prefix[1] != start.rpartition('=')[2].strip():
-            return ''
-        text = text[prefix.end():].strip()
-    text = text.strip('= \t。')
-    role = re.fullmatch(r'(待料|堵料)(?:步|状态)?', text)
-    if role:
-        return role[1]
-    if text in ('等待来料', '等待上游供料'):
-        return '待料'
-    if text == '等待下游接料':
-        return '堵料'
-    if re.fullmatch(r'等待(?!位|时间|步|状态)[^，,;；。\n！？?]+', text):
-        return '等待'
-    return ''
-
-
-def _material_gate(fact, clause, start):
-    """Accept a single positive release signal whose own declaration identifies material flow."""
-    data = fact['data']
-    symbol = clause.get('subject_symbol', '').casefold()
-    choices = [x for x in fact.get('subjects', ()) if x['symbol'].casefold() == symbol]
-    if len(choices) != 1 or not choices[0].get('label'):
-        return '', ''
-    guard = data.get('guard', '').casefold()
-    terms = [re.sub(r'[()\s]', '', part) for part in re.split(r'\band\b', guard)]
-    state = re.sub(r'\s', '', start.casefold())
-    if sorted(terms) not in (sorted([state, symbol]), sorted([state, symbol + '=true'])):
-        return '', ''
-    # The agent interprets the declaration. Validate its two literal citations
-    # against this exact signal instead of maintaining equipment or phrase lists.
-    flow = clause.get('material_flow')
-    if not isinstance(flow, dict) or flow.get('side') not in ('upstream', 'downstream'):
-        return '', ''
-    label = choices[0]['label']
-    peer, transfer = flow.get('peer_quote'), flow.get('handoff_quote')
-    if not all(isinstance(q, str) and len(q.strip()) >= 2 and q in label for q in (peer, transfer)):
-        return '', ''
-    if peer in transfer or transfer in peer:
-        return '', ''
-    role = '待料' if flow['side'] == 'upstream' else '堵料'
-    return role, (f'LLM 判读待核：本步放行条件 {data["guard"]}〔{fact["id"]}〕，'
-                  f'变量原注 {choices[0]["symbol"]}「{label}」，交接方「{peer}」，物料交接「{transfer}」')
-
-
 def waiting_role(info, start, candidate=None, result=None):
-    """Return a documented waiting role and its row-local reference."""
-    if fact := info.get('outlet_reading'):
-        return ('等待', fact['basis']) if fact['kind'] == '等待' else ('', '')
-    if info.get('relation') == 'ambiguous_scope' or 'conflicting_comments' in info.get('source_issues', ()):
-        return '', ''
-    if info.get('description'):
-        refs = info.get('description_refs', ())
-        role = _comment_wait(info['description'], start) if refs else ''
-        return (role, '起始步原注 ' + '、'.join(refs)) if role else ('', '')
-    if not candidate or not candidate.get('clause_evidence'):
-        return '', ''
-    # Only accepted v4 wait clauses about the observed branch qualify.
-    # A typed condition check, parallel action or alternate branch is different.
-    catalog = {e['id']: e for e in info.get('description_context', {}).get('evidence', ())}
-    actions = (result or {}).get('actions') or []
-    wait_refs, material = [], []
-    for action in actions:
-        ref = action.get('source_ref')
-        fact = catalog.get(ref, {})
-        data = fact.get('data', {})
-        if (action.get('condition_use') != 'wait' or not fact.get('local') or
-                fact.get('category') != 'step_condition' or not data.get('guard_complete') or
-                info.get('relation') != 'direct' or len(info.get('direct', ())) != 1):
-            return '', ''
-        wait_refs.append(ref)
-        material.append(_material_gate(fact, action, start))
-    if material and len(set(material)) == 1 and material[0][0]:
-        return material[0]
-    return ('等待', '已校验的本步等待条件 ' + '、'.join(dict.fromkeys(wait_refs))) if wait_refs else ('', '')
+    """Legacy description CSV fields can cite only a proved source reading."""
+    fact = info.get('outlet_reading') or {}
+    return ('等待', fact['basis']) if fact.get('kind') == '等待' else ('', '')

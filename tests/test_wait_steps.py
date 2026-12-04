@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from plc_trace.analysis.wait_conditions import bind, operands, truth
-from plc_trace.analysis.wait_steps import WaitIndex, wait_note
+from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.runtime.understanding import run
 from plc_trace.source.source_expressions import SourceConditions, source_condition, valid_scalar
 from plc_trace.trace.wait_observations import Observations
@@ -118,9 +118,9 @@ class WaitStepsTests(unittest.TestCase):
         s=self.step(self.index(model)).report
         self.assertEqual(s['classification'], 'action')
         self.assertTrue(any(e['kind'].upper()=='MC_MOVEABSOLUTE' for e in s['effects']))
-        self.assertFalse(wait_note('500-走放料等待位'))
-        self.assertFalse(wait_note('无需等待'))
-        self.assertTrue(wait_note('等待托盘到位'))
+        for heading in ('等待来料', '机构退回', ''):
+            mutated=self.step(self.index(model.replace('走交接等待位', heading))).report
+            self.assertEqual((mutated['classification'], mutated['duty']), (s['classification'], s['duty']))
 
     def test_decimal_and_variable_comparisons_propagate_unknown(self):
         expr = bind(source_condition('Pressure >= 2.5 AND (Temp = 3.5 OR Left=Right)'), str.lower)
@@ -198,7 +198,7 @@ class WaitStepsTests(unittest.TestCase):
                {'__type':'F','Name':'MOVE','X':2,'In':[arg('IN','9')],'Out':[arg('OUT','Cycle')]}]
         raw=json.dumps({'CMT':'8-等待设备空闲','CLs':cells},ensure_ascii=False)
         s=self.step(self.index('<smc2><entry type="json" name="Unit"><![CDATA['+raw+']]></entry></smc2>'),'Cycle=8').report
-        self.assertEqual(s['classification'],'wait')
+        self.assertEqual((s['classification'],s['duty']['level']),('review','暂定'))
         self.assertIn('NOT (Unit::Busy)',[r['condition'] for r in s['exits'][0]['conditions']])
 
     def test_ambiguous_unqualified_controller_requires_selection(self):
@@ -274,12 +274,12 @@ class WaitStepsTests(unittest.TestCase):
         check = next(c for c in step['exits'][0]['conditions'] if c['condition'] == 'Present')
         self.assertFalse(check['at_known_entry'])
 
-    def test_exact_wait_heading_with_timeout_is_step_evidence_not_a_branch_label(self):
+    def test_heading_cannot_promote_unproved_alternative_guards(self):
         base=network(100,'8：等待放料许可')+operand(1,'Phase')+operand(2,'8')+compare(3,1,2)
         from tests.test_plcopen_trace_control import contact
         branches=(contact(4,[3],'Permit')+operand(5,'9')+move(6,4,5,'Phase')
                   +contact(7,[3],'Skip')+operand(8,'99')+move(9,7,8,'Phase'))
         s=self.step(self.index('<project>'+program('Line',ladder(base+branches))+'</project>')).report
-        self.assertEqual(s['classification'],'wait')
-        self.assertIn('scoped_wait_comment_and_guard',s['design_evidence'])
+        self.assertEqual(s['classification'],'review')
+        self.assertNotIn('scoped_wait_comment_and_guard',s['design_evidence'])
         self.assertTrue(all(e['classification']=='review' for e in s['exits']))

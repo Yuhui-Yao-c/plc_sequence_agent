@@ -6,7 +6,7 @@ from plc_trace.analysis.boundary_logic import Expr, TRUE, negate
 from plc_trace.analysis.branch_semantics import position, same_block, source_location, symbol_reading
 from plc_trace.analysis.decision_checks import boolean_inspection, inspection_proof, range_checks, terms
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.step_duty import WAIT
+from plc_trace.analysis.step_duty import DEVICE
 from plc_trace.analysis.permission_proofs import forwarded_permission, monitored_input
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
@@ -37,6 +37,16 @@ def checked_jump(note, edge):
     jump = re.fullmatch(r'(?:跳转(?:到|至)?\s*步?\s*|(?:go\s*to|jump\s*to)\s+(?:step\s+)?)([+-]?\d+)', title, re.I)
     if jump and int(jump[1]) != edge.end:
         return reading('literal_destination', '动作', f'跳转步{edge.end}', '按该出口的步号写入值核对原注',
+                       original=note, write=edge.end, source=source_location(edge.site))
+
+
+def direct_write_description(edge, note):
+    """Clarify a misleading heading after the unconditional transfer was classified."""
+    if jump := checked_jump(note, edge):
+        return jump
+    title = action_text(note, f'{edge.channel}={edge.start}')
+    if re.match(r'^(?:等待|wait\b)', title, re.I):
+        return reading('direct_transition', '动作', f'转步{edge.end}', '该出口在起步选择条件后直接写入下一步',
                        original=note, write=edge.end, source=source_location(edge.site))
 
 
@@ -132,7 +142,7 @@ def guarded_requests(edge, gate, effects):
 
 
 def _external_mode(index, edge, gate, title, common):
-    if len(title.splitlines()) != 1 or edge.site.get('write_conflict'):
+    if edge.site.get('write_conflict'):
         return None
     for term in terms(gate, 'and'):
         if term.kind != 'or' or len(term.args) != 2:
@@ -148,11 +158,9 @@ def _external_mode(index, edge, gate, title, common):
             mode = negate(bypass)
             trails = {n: index.releases.provenance(n, mode, retained=True) for n, _ in release}
             # A mode-dependent field copy and the opposite bypass must correspond.
-            # Also require a source annotation naming a completion/permission.
-            if (not all(trail and trail[0].get('when') == mode.text() for trail in trails.values())
-                    or not re.search(r'完成|到位|允许|许可|complete|acknowledge', title, re.I)):
+            if not all(trail and trail[0].get('when') == mode.text() for trail in trails.values()):
                 continue
-            label = title.removeprefix('等待')
+            label = title.removeprefix('等待') or normal.text()
             return reading('mapped_response', '等待', f'等待{label}（{bypass.text()} 时旁路）',
                            '正常放行条件来自设备输入映射，另一并联支路可旁路',
                            normal=normal.text(), bypass=bypass.text(), mappings=trails, source=source_location(edge.site))
@@ -188,11 +196,6 @@ def _received_result(index, edge, gate, title):
 
 def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
     title = scoped_title(edge, effects) or action_text(note or '', str(edge.start))
-    if jump := checked_jump(note or title, edge):
-        return jump
-    if gate == TRUE and not effects and edge.guard_known and title.startswith('等待'):
-        return reading('direct_transition', '动作', f'转步{edge.end}', '该出口在起步选择条件后直接写入下一步',
-                       original=note, write=edge.end, source=source_location(edge.site))
     if has_action:
         return None
     if result := data_handoff(index, edge, gate, effects):
@@ -209,7 +212,7 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                        timer=delays[0], reads=reads, source=source_location(edge.site))
     checks = range_checks(gate)
     proof = None
-    if not WAIT.match(title) and not any(r['handshake_peers'] or r['peer_step_controller'] for r in roles):
+    if not any(r['handshake_peers'] or r['peer_step_controller'] for r in roles):
         proof = inspection_proof(index, edge, gate, effects, common, checks)
         if not proof and (outcome := boolean_inspection(index, edge, gate, effects, common)):
             return reading('boolean_inspection', '其它', '核对' + outcome['comparisons'][0],
@@ -253,8 +256,11 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                 r['handshake_peers'] or r['peer_step_controller'] for r in roles):
             text = title or '向' + '、'.join(p['instance'] for p in pairs) + '发出请求'
             feedback = ('各组到位' if len(pairs)>1 else '到位') if re.search(r'定位|走.*位|移.*位', text) else '对应反馈'
+            mechanism = all(DEVICE.search(re.sub(r'(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|_', ' ', p['instance']))
+                            and re.search(r'to(?:pos|position)|move|position|extend|retract|定位|伸出|缩回', p['request'], re.I)
+                            and re.search(r'done|complete|inposition|到位|完成', p['feedback'], re.I) for p in pairs)
             return reading('request_feedback', '动作', text + '，确认' + feedback,
-                           '本步在反馈未满足时置位同实例同索引的请求，出口要求对应反馈', pairs=pairs, source=source_location(edge.site))
+                           '本步在反馈未满足时置位同实例同索引的请求，出口要求对应反馈', mechanism=mechanism, pairs=pairs, source=source_location(edge.site))
     # A reset downstream of the release is housekeeping. An independent write
     # or opaque call can give the same step an additional responsibility.
     local_writes = [(s, control) for s, control, data in effects if data['role'] == 'signal_write']
@@ -274,7 +280,7 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                        acknowledgements=acknowledgements, source=source_location(edge.site))
     # The same conjunct can be necessary on both sides of a previous write,
     # even if a sibling operand (e.g. a rising contact) is symbolically retained.
-    if bool_test(gate) and not title and not effects:
+    if bool_test(gate) and not effects:
         predecessors = index.index.incoming[edge.channel, edge.start]
         if (predecessors and not index.index.entries.get((edge.channel, edge.start))
                 and all(gate.key() in required(index.guards[p.id]) for p in predecessors)):

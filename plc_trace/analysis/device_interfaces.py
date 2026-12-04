@@ -10,29 +10,46 @@ def words(value):
 
 
 _OUTPUT = re.compile(r'^%Q[XBWDL]?\d+(?:\.\d+)*$|^ECAT://[^/]+/.*(?:receive\s+PDO|IO Outputs|digital\s+outputs?)', re.I)
-_COMMAND = re.compile(r'触发|目标(?:位置|点位)|任务请求|作业请求|动作命令|发令|\b(?:trigger|command|request|target position|start job)\b', re.I)
-_RESULT = re.compile(r'到位|就绪|(?:准备|拍照|检测|作业|运行|动作|加工|测量|执行|任务)完成|回执|\b(?:ready|prepared|completion|complete[d]?|done|in position|acknowledge[d]?|ack)\b', re.I)
-_PASSIVE = re.compile(r'屏蔽|故障|报警|许可|允许|互锁|使能|急停|\b(?:alarm|fault|permit|interlock|enable|bypass|emergency)\b', re.I)
-_SUFFIX = re.compile(r'(?:相机|照相机|camera\s*)?(?:准备完成|就绪|拍照完成|检测完成|执行完成|作业完成|任务完成|测量完成|动作完成|加工完成|运行完成|'
-                     r'目标位置字|目标到位字|到位|触发|作业请求|任务请求|动作命令|回执|'
-                     r'\b(?:trigger|command|request|ready|prepared|completion|completed?|done|acknowledge[d]?|ack))\s*$', re.I)
-_TO = re.compile(r'PLC\s*(?:给|向|发给|发送至|→|->|\bto\b)\s*([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+)', re.I)
-_FROM = re.compile(r'([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+?)\s*(?:给|向|发给|发送至|→|->|\bto\b)\s*PLC(?![a-z0-9])', re.I)
+_COMMAND = re.compile(r'(?:trigger|command|request|launch|target position|start job|目标位置|触发|发令)$', re.I)
+_RESULT = re.compile(r'(?:ready|prepared|completion|complete[d]?|done|receipt|in position|acknowledge[d]?|ack|就绪|到位|回执|完成)$', re.I)
+_DIRECTION = {'send': re.compile(r'^plcto([a-z0-9]+)$'), 'reply': re.compile(r'^([a-z0-9]+)toplc$')}
+_PASSIVE = re.compile(r'报警|屏蔽|许可|互锁|\b(?:alarm|fault|permit|interlock|enable|bypass|emergency)\b', re.I)
 
 
-def stem(label):
-    label = _FROM.sub('', _TO.sub('', words(label)))
-    return re.sub(r'[\W_]+', '', _SUFFIX.sub('', label)).casefold()
+def bus_id(address):
+    bus = re.match(r'(ECAT://[^/]+)/', address, re.I)
+    return bus[1].casefold() if bus else ''
+
+
+def declared_exchange(scan, name, direction):
+    """Resolve both opposite, type-compatible message members on the same declared instance."""
+    owner, dot, field = name.rpartition('.')
+    if not dot:
+        return None
+    member, *slot = field.casefold().partition('[')
+    head, _, suffix = member.partition('_')
+    match = _DIRECTION[direction].fullmatch(head)
+    if not match:
+        return None
+    parent = scan.scalar_member(owner + '.' + member)
+    if not parent:
+        return None
+    peer = match[1]
+    other = (peer+'toplc' if direction == 'send' else 'plcto'+peer) + ('_'+suffix if suffix else '')
+    values, site = scan.member(parent[0], member)
+    opposite, _ = scan.member(parent[0], other)
+    scalar, _ = scan._peel_type(values, field)
+    if values != opposite or scalar not in {'BOOL','BYTE','WORD','DWORD','INT','UINT','DINT','UDINT','LINT','ULINT'}:
+        return None
+    return dict(peer=peer, owner=owner.casefold(), member=suffix, slot=''.join(slot),
+                direction_line=site[0]['line'] if site and site[0] else None)
 
 
 def reply_stage(port):
-    """Use the declared role of the exact reply. A general acknowledgement has no stage."""
-    label = words(port['label'])
-    if re.search(r'准备完成|就绪|\b(?:ready|prepared)\b', label, re.I):
+    symbol = words(port['signal'].rsplit('.', 1)[-1])
+    if re.search(r'ready|prepared|就绪', symbol, re.I):
         return 'ready'
-    if re.search(r'(?:拍照|检测|执行|作业|任务|测量|动作|加工|运行)完成|\b(?:completion|completed?|done)\b', label, re.I):
-        return 'done'
-    return ''
+    return 'done' if _RESULT.search(symbol) else ''
 
 
 def ancestors(name):
@@ -68,17 +85,11 @@ class DeviceInterfaces:
 
     def _port(self, name, direction):
         index = self.index
-        sites = index.scan.channel_declarations(name)
-        exact = [s for s in sites if s['path'].casefold() == name.casefold() and s.get('text')]
-        labels = {s['text'].strip(): s for s in exact if s['kind'] == 'element'}
-        if not labels and '[' not in name.rsplit('.', 1)[-1]:
-            labels = {s['text'].strip(): s for s in exact}
-        if len(labels) > 1:
+        field = name.rsplit('.', 1)[-1]
+        symbol = words(field)
+        if _PASSIVE.search(symbol):
             return None
-        label, declaration = next(iter(labels.items()), (name.rsplit('.', 1)[-1], {}))
-        semantic = words(label)
-        if _PASSIVE.search(semantic) or not (_COMMAND if direction == 'send' else _RESULT).search(semantic):
-            return None
+        exchange = declared_exchange(index.scan, name, direction)
         key = name.casefold()
         releases = index.releases
         path = []
@@ -91,17 +102,12 @@ class DeviceInterfaces:
             if path and path[-1]['signal'].casefold() in releases.destinations:
                 return None
         physical = path[-1]['address'] if path else ''
-        bus = re.match(r'(ECAT://[^/]+)/', physical, re.I)
-        # A declared message direction is evidence even when the exchange is
-        # via a published network structure without a numbered fieldbus PDO.
-        peers = {}
-        for s in exact:
-            if s['kind'] == 'declaration':
-                for match in (_TO if direction == 'send' else _FROM).finditer(words(s['text'])):
-                    peer = re.split(r'触发|反馈|信号|数据|回执', match[1])[0].casefold()
-                    if peer:
-                        peers[peer] = s
-        if len(peers) > 1 or not (path or peers):
+        bus = bus_id(physical)
+        identifier = _COMMAND if direction == 'send' else _RESULT
+        # Encoded PDO registers are often anonymous. A shaped register needs
+        # the opposite direction, same slave and a matching program exchange.
+        indexed = bool(bus and '.' in name and '[' in field)
+        if not (exchange or (path and (indexed or identifier.search(symbol)))):
             return None
         if direction == 'reply' and not path:
             # A PLC reset is acknowledgement housekeeping. A local producer or
@@ -111,23 +117,36 @@ class DeviceInterfaces:
                     any(k in releases.destinations for k in ancestors(key)) or
                     any(row['command'] != 'coil_reset' or row.get('negated') for row, _ in releases.coils.get(key, ()))):
                 return None
-        peer, direction_site = next(iter(peers.items()), ('', {}))
-        return dict(signal=name, label=label, direction=direction, owner=name.rpartition('.')[0].casefold(),
-                    peer=peer, bus=bus[1].casefold() if bus else '', mapping=path,
-                    declaration_line=declaration.get('line'), direction_line=direction_site.get('line'))
+        # Documentation is attached only after the executable port has qualified.
+        sites = [s for s in index.scan.channel_declarations(name) if s['path'].casefold() == key and s.get('text')]
+        exact = [s for s in sites if s['kind'] == 'element'] or ([] if '[' in field else sites)
+        labels = {s['text']: s for s in exact}
+        label, declaration = next(iter(labels.items())) if len(labels) == 1 else (name, {})
+        return dict(signal=name, label=label, direction=direction, bus=bus, mapping=path,
+                    declaration_line=declaration.get('line'), **(exchange or dict(
+                        owner=name.rpartition('.')[0].casefold(), peer='', member='', slot='', direction_line=None)))
+
+
+def same_exchange(send, reply):
+    return bool(send and reply and send['peer'] and (send['owner'], send['peer'], send['member'])
+                == (reply['owner'], reply['peer'], reply['member']))
 
 
 def paired(send, reply):
     if not send or not reply:
         return False
-    shared_task = bool(stem(send['label'])) and stem(send['label']) == stem(reply['label'])
-    if send['bus'] or reply['bus']:
-        if not send['bus'] or send['bus'] != reply['bus']:
-            return False
-        # Encoded target/position words have different literal values. The
-        # physical device and addressed register roles establish the exchange.
-        return shared_task or bool(re.search(r'目标(?:位置|点位)|target position', words(send['label']), re.I)
-                                   and re.search(r'到位|in position', words(reply['label']), re.I))
     if send['peer'] or reply['peer']:
-        return bool(send['peer'] == reply['peer'] and send['owner'] == reply['owner'] and shared_task)
-    return bool(send['mapping'] and reply['mapping'] and shared_task)
+        return same_exchange(send, reply) and send['slot'] == reply['slot']
+    if not send['mapping'] or not reply['mapping'] or send['bus'] != reply['bus']:
+        return False
+    a, b = (p['signal'].casefold() for p in (send, reply))
+    if send['bus'] and send['owner'] and reply['owner']:
+        # Distinct tx/rx banks of one device expose the same indexed member.
+        if (a.rpartition('.')[2] == b.rpartition('.')[2]
+                and re.sub(r'\[\d+\]$', '', send['owner']) == re.sub(r'\[\d+\]$', '', reply['owner'])):
+            return True
+    # Physical scalar ports with complementary program identifiers.
+    a, b = (words(p['signal']) for p in (send, reply))
+    if not (_COMMAND.search(a) and _RESULT.search(b)):
+        return False
+    return _COMMAND.sub('', a).strip().casefold() == _RESULT.sub('', b).strip().casefold()

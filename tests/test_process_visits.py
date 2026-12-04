@@ -48,7 +48,8 @@ class ProcessVisitTests(unittest.TestCase):
     def group(self, g, *, kind='wait', blocked=(), ids=(), observations=(7,96)):
         e, = g.outgoing['carrier',76]
         cache = dict(step_kinds={'carrier=76':dict(classification=kind, exit_kinds={
-                         e.id:dict(classification=kind, reasons=[], signals=['Permit'])})},
+                         e.id:dict(classification=kind, reasons=[], signals=['Permit'],
+                                   duty=dict(kind='等待', level='源码逻辑', basis='写步需许可'))})},
                      phase_plans=dict.fromkeys(ids), unpaired_writes=list(blocked))
         return visit_plans(g, {('carrier',76,n):{} for n in observations}, cache,
                            {'carrier':'Carrier'}, dispatch_annotations(g)[1])
@@ -198,7 +199,7 @@ class ProcessVisitTests(unittest.TestCase):
         ids = {e.id:e for e in graph.writes.values()}
         outcomes = {(e.channel,e.start,e.end):dict(branch=tag,state='分支已观测') for tag,e in ids.items()}
         cache = dict(step_kinds={'carrier=76':dict(classification='wait', exit_kinds={
-            graph.outgoing['carrier',76][0].id:dict(classification='wait')})})
+            graph.outgoing['carrier',76][0].id:dict(classification='wait', duty=dict(kind='等待', level='源码逻辑', basis='写步需许可'))})})
         cfg = self.root/'manual.json'
         cfg.write_text('{"Carrier=76":[96,15,-3,15]}')
         for manual in (False, True):

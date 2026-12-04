@@ -3,7 +3,7 @@ import re
 from decimal import Decimal
 
 from plc_trace.analysis.boundary_logic import IDENT, TRUE, combine, negate, substitute
-from plc_trace.analysis.branch_semantics import same_block, source_location, symbol_reading
+from plc_trace.analysis.branch_semantics import same_block, source_location
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.source_expressions import DECIMAL
@@ -72,10 +72,7 @@ def range_checks(gate):
 
 
 def fault_target(index, target, site):
-    # The operand identifies the actual write. Its declaration can establish
-    # the diagnostic role even when the PLC uses anonymous I/O arrays.
-    label = symbol_reading(index, target, site)['text']
-    name = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', target + ' ' + label)
+    name = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', target)
     return (re.search(r'报警|故障|超限|警告|\b(?:alarm|fault|trip|jam|warning)\b', name, re.I)
             and not re.search(r'屏蔽|使能|复位|消警|确认按钮|指示灯|蜂鸣器|\b(?:enable|reset|mask|ack|inhibit|lamp|indicator|buzzer)\b', name, re.I))
 

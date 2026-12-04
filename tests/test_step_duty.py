@@ -1,21 +1,16 @@
 import unittest
 from dataclasses import asdict
 
-from plc_trace.analysis.step_duty import exit_duty, heading_duty, start_duty
+from plc_trace.analysis.step_duty import exit_duty, start_duty
 
 
 class StepDutyTests(unittest.TestCase):
     start = 'Cell.Work[41]=73'
 
-    def test_wait_is_the_purpose_not_a_position_signal_name_or_a_subsequent_step(self):
-        for title in ('73-等待前站许可', '73-Wait for carrier', '工艺延时', '判断等待前站放行', '73 ****等待放行'):
-            self.assertEqual(heading_duty(title, self.start).kind, '等待')
-        for title in ('73-置位等待接料信号', '检查是否需要等待', '堵料报警复位', '将数据移动到缓存位', '73-判断流程\n74-等待交接'):
-            self.assertEqual(heading_duty(title, self.start).kind, '等待')
-        for title in ('气缸前往等待位', 'move to waiting position'):
-            self.assertEqual(heading_duty(title, self.start).kind, '动作')
-        for title in ('74-等待前站许可', '无需等待', 'Waiting position', '待料或堵料'):
-            self.assertIsNone(heading_duty(title, self.start))
+    def test_headings_cannot_supply_missing_evidence(self):
+        raw = {'classification':'review'}
+        for title in ('', '等待前站许可', '工艺延时', '机械手走取料上方位', '机器人到放料上方位', '气缸收回'):
+            self.assertEqual(exit_duty(dict(raw, comment=title), self.start), exit_duty(raw, self.start))
 
     def test_optional_feedback_keeps_action_and_a_separate_boundary_issue(self):
         e = dict(classification='review', phase_plan={'commands': [{'call': 'GenericDrive'}], 'review': ['完成反馈有并联旁路']},
@@ -36,7 +31,7 @@ class StepDutyTests(unittest.TestCase):
         last = write('beta', '73-等待另一工位许可', 'action')
         self.assertEqual((first['duty']['kind'], last['duty']['kind']), ('等待', '动作'))
         d = start_duty([first, last], self.start)
-        self.assertEqual((d.kind, d.level), ('等待', '源码注释'))
+        self.assertEqual((d.kind, d.level), ('等待', '暂定'))
         self.assertIn('不同职责', d.review)
         other = write('gamma', '73-夹具松开', 'action')
         d = start_duty([first, first, other], self.start)
@@ -49,13 +44,11 @@ class StepDutyTests(unittest.TestCase):
         d = exit_duty(e, self.start)
         self.assertEqual((d.kind, d.level), ('动作', '暂定'))
         self.assertIn('使能', d.review)
-        e['comment'] = '73-移动到接料位'
-        self.assertEqual(exit_duty(e, self.start).level, '源码注释')
-        e.update(comment='73-等待两侧冷却', evidence=['timer', 'wait_comment', 'actuator_command'])
-        self.assertEqual(exit_duty(e, self.start).kind, '等待')
-        e.update(classification='mixed', evidence=['wait_comment', 'actuator_command'])
-        self.assertEqual(exit_duty(e, self.start, only_exit=True).kind, '等待')
-        self.assertEqual(exit_duty(e, self.start).kind, '动作')
+        for title in ('73-移动到接料位', '73-等待两侧冷却'):
+            self.assertEqual(exit_duty(dict(e, comment=title), self.start), d)
+        mixed = exit_duty(dict(e, classification='mixed', evidence=['timer','actuator_command']),self.start)
+        self.assertEqual((mixed.kind,mixed.level), ('动作','暂定'))
+        self.assertIn('阶段边界',mixed.review)
 
     def test_unbound_signal_write_is_provisional_and_does_not_prove_stalling(self):
         e = dict(classification='review', review_reasons=['wait_or_entry_check_undetermined'],
@@ -87,4 +80,4 @@ class StepDutyTests(unittest.TestCase):
         e = dict(reading=receipt, classification='action', comment='73-请求同步文件')
         self.assertEqual((exit_duty(e,self.start).kind, exit_duty(e,self.start).level),('等待','暂定'))
         e['comment'] = '73-轴组走安全位'
-        self.assertEqual(exit_duty(e,self.start).kind,'动作')
+        self.assertEqual(exit_duty(e,self.start).kind,'等待')
