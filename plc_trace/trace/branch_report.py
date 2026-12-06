@@ -118,6 +118,8 @@ def delivery_evidence(run):
         return read_trace_evidence(run)
     data = json.loads(path.read_text(encoding='utf-8'))
     if 'start_steps' in data:
+        from plc_trace.description.hmi_delivery import attach_context
+        attach_context(run, data['branches'])
         return {**data['branches'], **data['start_steps'], **data.get('observation_descriptions', {})}
     # Re-render a saved branch run. Its exact-start notes can still support an A description.
     # Require agreement across the old branch writes too, even when only one row was measured.

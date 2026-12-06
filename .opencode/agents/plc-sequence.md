@@ -29,7 +29,7 @@ mode: primary
 
 ### 入口一　Trace 步序采集
 
-**输入**　`源码路径 Trace路径 -t [-output 输出根目录]`
+**输入**　`源码路径 Trace路径 [HMI工程路径] -t [-output 输出根目录]`
 
 源码支持 PLCopen、Sysmac IEC61131-10、SMC2 的 `.xml/.smc2/.txt`。Trace 支持 TwinCAT Scope `.trace`、Sysmac `.csv/.tsv/.txt` 及多次采集分卷目录。
 
@@ -38,6 +38,8 @@ mode: primary
 ```powershell
 python plc_cli.py "source/包mylar/PLC程序.xml" "source/包mylar/采集记录" -t -output "outputs"
 ```
+
+第三个位置参数是本次工序的可选 HMI 工程。用户给出该路径时，原样传给入口一，完整 CLI 使用 `--hmi "工程路径"`。用户明确给出已有的结构化索引时改用 `--hmi-index "索引.json"`。两个路径的用法继续执行原 XML 和 Trace 流程。HMI 由仓库自带的本地解码器处理；读取本轮 `workflow_status.json` 的 `hmi` 和 `evidence/hmi_bindings.json` 核对覆盖。续跑沿用首跑的 HMI 参数及实际运行目录。
 
 完整 CLI 使用 `trace --source "源码" --trace "采集" --out "实际运行子目录"`。按用户需要传入 `--pattern`、`--proc-name`、`--sample-interval-ms` 和 `--batch-size`。`--batch-size` 控制源码准备批次，B 档按 `cmd_build` 的既有协议生成。
 

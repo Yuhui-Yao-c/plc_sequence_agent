@@ -456,6 +456,9 @@ def _observation_sheets(book, run, rows):
 
 def _origin(desc):
     text, status, source = (desc.get(k, '') for k in ('动作描述', '描述状态', '描述来源'))
+    if source.endswith('+HMI'):
+        original = _origin({**desc, '描述来源':source.removesuffix('+HMI')})
+        return original + '+HMI' if original else ''
     if text and source == 'A档(源码逻辑)':
         return '源码逻辑'
     if text and (status == '源码注释' or (not status and source.startswith('A档') and '注释' in source)):
@@ -502,7 +505,7 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
             kind = phase['kind']
             note = timing_note(plan, phase)
             chain = f"阶段 {phase['id']}\n{phase_evidence(plan, phase)}\n有效计时 {phase['timed']} 次。{note}"
-            yield {'动作': kind, '动作描述': phase['description'], '描述来源': '源码逻辑',
+            yield {'动作': kind, '动作描述': phase['description'], '描述来源': '源码逻辑+HMI' if phase.get('hmi') else '源码逻辑',
                    '时长（ms）': phase['median_ms'], '开始标签': phase['capture_start'], '结束标签': phase['capture_end'],
                    '等待位标识（1：等待步）': 1 if kind == '等待' else None, '证据链': chain,
                    '备注': note, 'link': phase['id'], 'level': '源码逻辑', 'wait_role': '等待' if kind == '等待' else ''}
@@ -581,6 +584,8 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                 start, end = pair['开始标签'], pair['结束标签']
                 key = row_key(pair) if branch_mode else (start, end)
                 desc = descriptions.get(key, {})
+                if pair.get('状态') == 'trace_observation':
+                    desc = desc.get('观测描述', {}).get((start,end), desc)
                 info = evidence.get(key if branch_mode else f'{start}|||{end}', {})
                 if candidate := pair.get('同端点候选分支'):
                     source = evidence.get(candidate, {})
@@ -603,10 +608,11 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                     kind_counts[values['动作']] += 1
                     levels[values['level']] += 1
                     route_review_rows += int(bool(values.get('route_review')))
-                    b_rows += int(origin == 'LLM')
+                    base_origin = (origin or '').removesuffix('+HMI')
+                    b_rows += int(base_origin == 'LLM')
                     main_sources[origin or '待核'] += 1
                     review_rows += int(bool(values.get('pending')) or
-                                       (origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or origin not in ('注释', '注释+逻辑', '注释+采样'))))
+                                       (base_origin != '源码逻辑' and (pair.get('源码关系') != 'direct' or base_origin not in ('注释', '注释+逻辑', '注释+采样'))))
                     if role:
                         waits[role] += 1
                     if ms is None:
@@ -627,7 +633,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                             cell.number_format = '0.00##'
                         if heading in ('动作描述', '备注', '证据链'):
                             cell.alignment = LEFT
-                        if heading == '描述来源' and origin == 'LLM':
+                        if heading == '描述来源' and base_origin == 'LLM':
                             cell.font = RED
                         if heading == '动作' and values.get('duty_note'):
                             cell.comment = Comment(values['duty_note'], 'PLC Trace')

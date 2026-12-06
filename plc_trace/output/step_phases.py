@@ -27,12 +27,18 @@ def read_phase_plans(run, labels=None):
     if not path.is_file():
         return {}
     plans = json.loads(path.read_text(encoding='utf-8'))['branches']
+    from plc_trace.description.hmi_delivery import records, describe
+    terminology = records(run)
     for plan in plans.values():
         parent = f"{plan['channel']}={plan['step']}", f"{plan['channel']}={plan['to']}"
         start, end = (labels or {}).get(plan['branch'], parent)
         phases = plan['phases']
         if phases and (phases[0].get('capture_start') != start or phases[-1].get('capture_end') != end):
             plan['phases'] = list(capture_boundaries(plan, start, end))
+        for phase in plan['phases']:
+            if note := terminology.get(phase['id']):
+                phase['hmi'] = note
+                phase['description'] = describe(phase['description'], note)
     return plans
 
 
@@ -62,6 +68,9 @@ def phase_evidence(plan, phase):
     source = plan['source']
     lines = [f"{plan['branch']} · {source['scope']} · XML {source['source_line']}",
              f"完整出口条件 {plan['exit_guard']}", f"阶段使能 {phase['start']}", f"阶段完成 {phase['end']}"]
+    if note := phase.get('hmi'):
+        from plc_trace.description.hmi_delivery import evidence_text
+        lines.append(evidence_text(note))
     if phase['role'] == 'after':
         lines.append('追加等待计至独立许可满足。后续写步的扫描时间及其他门控耗时留在父记录。')
     if phase['kind'] == '动作':

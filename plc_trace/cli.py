@@ -46,7 +46,10 @@ _TRACE_STATS = ('variables_total', 'variables_active', 'total_jumps', 'cycles_de
 def _trace_inputs(src, trace, args):
  from plc_trace.trace.trace_to_pairs import trace_input_digest
  from plc_trace.description.trace_description_context import SCHEMA
+ from plc_trace.source.hmi_index import selected_input
+ selection = selected_input(getattr(args, 'hmi', None), getattr(args, 'hmi_index', None))
  return {
+     **({'hmi': {'kind':selection[0], 'path':str(selection[1]), 'sha256':fingerprint(selection[1])}} if selection else {}),
      'source': str(src), 'source_sha256': fingerprint(src),
      'trace': str(trace), 'trace_sha256': trace_input_digest(trace),
      'branch_index_sha256': fingerprint(Path(args.branch_index)) if args.branch_index else None,
@@ -66,6 +69,8 @@ def _trace_prepared_files(out):
               'source_transition_edges.csv', 'source_branch_index.json', 'indexed_candidates.csv', 'indexed_events.csv'):
   if (out/name).is_file():
    files.append(out/name)
+ from plc_trace.source.hmi_index import INDEX, BINDINGS
+ files += [out/p for p in (INDEX, BINDINGS) if (out/p).is_file()]
  files += sorted((out/'batches_desc').glob('*.input.json'))
  return {p.relative_to(out).as_posix(): fingerprint(p) for p in files}
 
@@ -89,6 +94,11 @@ def _run_trace_mode(src,out,args):
   raise ValueError('输出目录须与PLC源码和Trace输入分开')
  cache_path = out/_TRACE_PREPARED
  inputs = _trace_inputs(src, trace, args)
+ hmi = inputs.get('hmi')
+ if hmi and Path(hmi['path']) in (src, trace):
+  raise SystemExit('HMI 工程、PLC 源码和 Trace 需要各自的输入')
+ if hmi and any(Path(p).resolve().is_relative_to(out) for p in (hmi['path'], args.hmi or args.hmi_index)):
+  raise ValueError('HMI 输入须位于本次输出目录之外')
  cached = None
  if args.resume:
   try:
@@ -125,6 +135,11 @@ def _run_trace_mode(src,out,args):
                                  decision_reference=getattr(args, 'decision_reference', None),
                                  manual_decision_ends=getattr(args, 'manual_decision_ends', None))
    stats.update({k: trace_stats[k] for k in _TRACE_STATS})
+   if hmi:
+    stage = 'hmi'
+    from plc_trace.description.hmi_terms import prepare as prepare_hmi
+    stats['hmi'] = prepare_hmi((hmi['kind'], Path(hmi['path'])), src, out, inputs['source_sha256'],
+                               manifest['extraction']['format'] == 'plcopen')
    stage = 'description'
    print('Trace [4/4] 准备动作描述批次', file=sys.stderr, flush=True)
    from plc_trace.description.action_describe import cmd_a, cmd_build
@@ -133,7 +148,7 @@ def _run_trace_mode(src,out,args):
    if _trace_inputs(src, trace, args) != inputs:
     raise ValueError('准备过程中源码、Trace或程序发生变化，请重建')
    prepared = {'run_id': stats['run_id'], 'inputs': inputs, 'files': _trace_prepared_files(out),
-               'stats': {k: stats[k] for k in (*_TRACE_STATS, 'candidate_count')}}
+               'stats': {k: stats[k] for k in (*_TRACE_STATS, 'candidate_count', 'hmi') if k in stats}}
    tmp_path = cache_path.with_suffix('.tmp')
    tmp_path.write_text(json.dumps(prepared, ensure_ascii=False, indent=2), encoding='utf-8')
    tmp_path.replace(cache_path)
@@ -184,11 +199,13 @@ def _expand_trace_shorthand(parser, args):
     routes = {'-t': ('trace', '--trace'), '--trace-setup': ('trace-setup', '--pattern')}
     marker_index = next((i for i in range(1, len(args)) if args[i] in routes), None)
     if marker_index is None:
-        parser.error('Trace 简写须为 源码 Trace路径 -t 或 源码 [模式1 模式2 ...] --trace-setup')
+        parser.error('Trace 简写须为 源码 Trace路径 [HMI工程路径] -t 或 源码 [模式1 模式2 ...] --trace-setup')
     source, values, marker = args[0], args[1:marker_index], args[marker_index]
-    if ((marker == '-t' and marker_index != 2)
+    if ((marker == '-t' and len(values) not in (1, 2))
             or any(not value.strip() or value.startswith('-') for value in values)):
-        parser.error('Trace 采集输入一个路径；采集配置输入一个或多个独立匹配模式')
+        parser.error('Trace 采集输入 Trace 路径和可选 HMI 工程路径，采集配置输入匹配模式')
+    if marker == '-t' and len(values) == 2 and Path(values[1]).resolve() in (Path(source).resolve(), Path(values[0]).resolve()):
+        parser.error('HMI 工程、PLC 源码和 Trace 需要各自的输入')
     suffix = args[marker_index + 1:]
     root = Path('outputs')
     if '-output' in suffix:
@@ -205,7 +222,10 @@ def _expand_trace_shorthand(parser, args):
         sampling.parse_args(suffix)
 
     mode, option = routes[marker]
-    command = [mode, f'--source={source}', *(f'{option}={value}' for value in values), *suffix]
+    options = [f'{option}={value}' for value in values]
+    if marker == '-t' and len(values) == 2:
+        options[1] = f'--hmi={values[1]}'
+    command = [mode, f'--source={source}', *options, *suffix]
     if marker == '--trace-setup':
         return [*command, f'-output={root}']
 
@@ -223,11 +243,14 @@ def _expand_trace_shorthand(parser, args):
 def main():
  p=argparse.ArgumentParser(description='PLC Trace 步序采集与采集配置')
  p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
- p.epilog = ('Trace 简写可用 源码 Trace路径 -t [-output 输出根目录] '
+ p.epilog = ('Trace 简写可用 源码 Trace路径 [HMI工程路径] -t [-output 输出根目录] '
              '或 源码 [模式1 模式2 ...] --trace-setup [任务选项] [-output 输出根目录]')
  sub=p.add_subparsers(dest='mode',required=True)
  x=sub.add_parser('trace',help='trace步序采集模式：trace跳变→状态对→A/B档动作描述→交付表')
  x.add_argument('--source',required=True,help='PLC源码XML路径（用于动作变量映射/步注释/工位身份）')
+ hmi=x.add_mutually_exclusive_group()
+ hmi.add_argument('--hmi',help='可选 HMI 编译工程或工程目录，用于动作描述命名')
+ hmi.add_argument('--hmi-index',help='可选，复用独立的 plc.hmi-terms.v1 JSON 索引')
  endpoints=x.add_mutually_exclusive_group()
  endpoints.add_argument('--manual-decision-ends',metavar='JSON',help='将人工指定的终值表达式及其配对时长用于主表')
  endpoints.add_argument('--decision-reference',metavar='JSON',help='逐次对照人工终值，主表按源码选择写点计时')

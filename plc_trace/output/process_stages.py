@@ -12,13 +12,24 @@ from plc_trace.trace.process_visits import PLAN_FILE, VISIT_FILE
 
 def read_stages(run):
     path = Path(run) / PLAN_FILE
-    return json.loads(path.read_text(encoding='utf-8'))['plans'] if path.is_file() else {}
+    if not path.is_file():
+        return {}
+    plans = json.loads(path.read_text(encoding='utf-8'))['plans']
+    from plc_trace.description.hmi_delivery import records
+    terminology = records(run)
+    for plan in plans.values():
+        if note := terminology.get(plan['parent']['id']):
+            plan['parent']['hmi'] = note
+    return plans
 
 
 def stage_descriptions(plan):
     parent = plan['parent']['heading']
     if not parent:
         parent = '等待' + ('、'.join(plan['signals']) or '本步放行条件')
+    if note := plan['parent'].get('hmi'):
+        from plc_trace.description.hmi_delivery import describe
+        parent = describe(parent, note)
     region = plan['decision']
     if not region:
         return parent, ''
@@ -75,6 +86,10 @@ def stage_rows(plan):
     if fact.get('rule') in ('external_task', 'stable_feedback', 'peer_change', 'signal_handoff', 'timed_release'):
         from plc_trace.description.trace_description_report import annotation_evidence_text
         chain += '\n' + annotation_evidence_text(dict(outlet_reading=fact, description_refs=[parent['id']]))
+    if note := parent.get('hmi'):
+        from plc_trace.description.hmi_delivery import evidence_text
+        chain += '\n' + evidence_text(note)
+        parent_kind['描述来源'] = parent_kind.get('描述来源', base['描述来源']) + '+HMI'
     chain += '\n动作分类 ' + duty['level'] + '归属「' + duty['kind'] + '」。' + duty['basis']
     yield {**base, **parent_kind, '动作描述': descriptions[0], '开始标签': label, '结束标签': end,
            '时长（ms）': plan['parent_time']['median'], 'link': tag,

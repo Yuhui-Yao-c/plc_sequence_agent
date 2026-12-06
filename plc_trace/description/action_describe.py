@@ -577,6 +577,9 @@ def _validate_trace(run, a, evidence, allowed, stats):
     counts.update(a_sourced=0, b_candidates=0, unresolved_rows=0, b_tier_pending_rows=0,
                   b_tier_invalid_rows=0)
     rows, review = [], []
+    first_writes = {}
+    if any(item.get('hmi') for item in evidence.values()):
+        first_writes = {(row['开始标签'],row['结束标签']):row.get('首个源码分支') for row in read_observations(run)}
     for row in a.to_dict('records'):
         candidate = {}
         key = row_key(row)
@@ -632,6 +635,16 @@ def _validate_trace(run, a, evidence, allowed, stats):
             '证据': '\n'.join(filter(None, [action_evidence_text(info, candidate), *semantic_evidence(info)])) if candidate else annotation_evidence_text(info),
             '等待判定': wait, '等待依据': wait_ref, '待核原因': reason,
         })
+        confirmed = row.get('分支ID') or first_writes.get((row['开始标签'],row['结束标签']))
+        if desc and confirmed == key and (note := info.get('hmi')):
+            from plc_trace.description.hmi_delivery import describe, evidence_text
+            result = rows[-1]
+            result['动作描述'] = describe(desc, note)
+            result['描述来源'] = ('A档(源码逻辑)' if note.get('annotation_conflict') else source) + '+HMI'
+            if note.get('annotation_conflict'):
+                reason = '步注释与本出口的必要状态不一致，详见 HMI 命名依据'
+                result['待核原因'] = reason
+            result['证据'] = '\n'.join(filter(None, (result['证据'], evidence_text(note))))
         if reason:
             review.append({**record, '描述状态': status, '原因': reason})
     fields = ['行号', '开始标签', '结束标签', '动作变量'] + [k for k in ('分支ID', '描述ID') if k in a]

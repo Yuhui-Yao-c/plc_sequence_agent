@@ -1,6 +1,26 @@
 # PLC Trace 工作流
 
-本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **23.3.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **23.4.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+
+## 入口一使用现场屏幕名称
+
+在 OpenCode 选择项目的 `plc-sequence` Agent。可直接输入以下任一种形式，带空格的路径使用引号。HMI 是可选的第三个路径。
+
+```text
+"工序.xml" "采集目录" -t
+"工序.xml" "采集目录" "触摸屏工程目录" -t
+```
+
+提供 HMI 时，入口一在写点和阶段确定后解析本地工程，将有明确控件绑定的现场名称补入动作描述。查看主表「描述来源」中的 `+HMI` 和同行证据链，可追到 XML 写点、HMI 连接、变量、窗口、控件和原文。发生同状态异名或多连接同符号时，原 PLC 描述继续有效。程序按 XML 和 Trace 判定动作、等待、第三方动作、其它及计时。
+
+首个内置适配器支持威纶通 EasyBuilder Pro 的 MT8000 编译数据，可传 `mt8000/project`、含该文件的目录、MT8000 签名的 `.exob`，或有同名编译产物的 `.emtp`。原工程解码使用本地 Node.js 18+ 和仓库自带模块，运行时无需下载软件包或连接外部解析服务。常规 XML + Trace 以及复用索引均只需原 Python 环境。
+
+```sh
+python plc_cli.py trace --source "工序.xml" --trace "采集目录" --hmi "触摸屏工程目录" --out "outputs/本轮"
+python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-index "outputs/本轮/evidence/hmi_index.json" --out "outputs/另一轮"
+```
+
+`workflow_status.json` 的 `hmi` 记录适配器、输入摘要、直接补名的分支和阶段数。结果为 `no_match` 或 `unsupported` 时，仍生成原有描述和工作簿。使用 `--resume` 时传回同一 HMI 输入。更换工程或索引用新输出目录；旧批次有各自的依据指纹。[索引和绑定约定](plc_trace/resources/hmi/README.md)
 
 ## 入口一如何区分本步动作与对端等待
 
@@ -67,7 +87,7 @@ opencode
 
 | 入口 | 输入 |
 | --- | --- |
-| 一　Trace 步序采集 | `源码路径 Trace路径 -t [-output 输出根目录]` |
+| 一　Trace 步序采集 | `源码路径 Trace路径 [HMI工程路径] -t [-output 输出根目录]` |
 | 二　Trace 采集配置 | `源码路径 [模式1 模式2 ...] --trace-setup [任务选项] [-output 输出根目录]` |
 
 ```text

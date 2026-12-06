@@ -399,12 +399,17 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
             desc_text = r.get('动作描述', '')
             desc_text = '' if pd.isna(desc_text) or str(desc_text).strip().lower() in ('nan', 'none') else str(desc_text).strip()
             key = (cell_str(r.get('描述ID', '')) or cell_str(r.get('分支ID', ''))) if branch_mode else (str(r['开始标签']), str(r['结束标签']))
-            desc_map[key] = {
+            item = {
                 '动作描述': desc_text, '动作变量': vt,
                 **{field: cell_str(r.get(field, '')) for field in (
                     '描述来源', '描述状态', '推断依据', '证据等级', '注释补充', '证据',
                     '证据引用', '等待判定', '等待依据', '待核原因')},
             }
+            if branch_mode and key in desc_map and not cell_str(r.get('分支ID','')) and str(key).startswith('BR'):
+                endpoint = str(r['开始标签']), str(r['结束标签'])
+                desc_map[key].setdefault('观测描述', {})[endpoint] = item
+            else:
+                desc_map[key] = item
         desc_stats = dd['描述来源'].value_counts().to_dict()
     df = pd.read_csv(prediction, dtype=str, encoding='utf-8-sig')
     observations = None
