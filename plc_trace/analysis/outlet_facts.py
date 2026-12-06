@@ -131,10 +131,13 @@ def guarded_requests(edge, gate, effects):
             # and the same indexed operation. A different device or slot is unrelated.
             slot = re.search(r'\[(\d+)\]$', parts[2])
             answer = re.search(r'\[(\d+)\]$', reply[-1])
-            if (len(reply) == 3 and slot and answer and slot[1] == answer[1]
+            drive = data.get('drive') or {}
+            bound = drive.get('feedback', '').casefold() == response.casefold()
+            if bound or (len(reply) == 3 and slot and answer and slot[1] == answer[1]
                     and reply[0].casefold() == parts[0].casefold() and reply[1].casefold() != parts[1].casefold()):
                 pairs[response].append(dict(instance=parts[0], request=command, feedback=response,
-                                             control=control.text(), source=source_location(site)))
+                                             control=control.text(), source=source_location(site),
+                                             **({'drive': drive} if bound else {})))
     if (pairs and all(len(items) == 1 for items in pairs.values())
             and len({items[0]['request'] for items in pairs.values()}) == len(pairs)):
         return [items[0] for items in pairs.values()]
@@ -256,6 +259,11 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
                 r['handshake_peers'] or r['peer_step_controller'] for r in roles):
             text = title or '向' + '、'.join(p['instance'] for p in pairs) + '发出请求'
             feedback = ('各组到位' if len(pairs)>1 else '到位') if re.search(r'定位|走.*位|移.*位', text) else '对应反馈'
+            if all(p.get('drive') for p in pairs):
+                text = '、'.join(p['drive']['text'] for p in pairs)
+                return reading('request_feedback', '动作', text + '，确认到位',
+                               '本步按同一设备功能块的请求和完成反馈控制写步', mechanism=True,
+                               pairs=pairs, source=source_location(edge.site))
             mechanism = all(DEVICE.search(re.sub(r'(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|_', ' ', p['instance']))
                             and re.search(r'to(?:pos|position)|move|position|extend|retract|定位|伸出|缩回', p['request'], re.I)
                             and re.search(r'done|complete|inposition|到位|完成', p['feedback'], re.I) for p in pairs)

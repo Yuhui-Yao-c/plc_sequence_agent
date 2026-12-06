@@ -116,9 +116,11 @@ class TimeBreakdownTests(unittest.TestCase):
                 for part in ('样本索引 2', '207.974 ms', f'S[{i}]=10 → S[{i}]=20'):
                     self.assertIn(part, chain)
                 self.assertIn('XML行' if expected else '动作描述待核', chain)
-                self.assertEqual(row[13].value, 1)
+                # The fixture only shows the cursor and a comment, without an executable wait proof.
+                self.assertIsNone(row[13].value)
                 kind_cell = row[3]
-                self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFF0000'))
+                self.assertIn('暂定', kind_cell.number_format)
+                self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFFF2CC'))
                 for cell in row[4:]:
                     self.assertIsNone(cell.fill.patternType)
             book.close()
@@ -129,7 +131,7 @@ class TimeBreakdownTests(unittest.TestCase):
             with open(restored['out'], 'rb') as stream:
                 book = load_workbook(stream)
             cells = next(r for r in book.active.iter_rows(min_row=3) if r[8].value == 'S[0]=10')
-            self.assertEqual((cells[4].value, cells[5].value, cells[13].value), ('待料', '注释', 1))
+            self.assertEqual((cells[4].value, cells[5].value, cells[13].value), ('待料', '注释', None))
             self.assertIn('XML行', cells[15].value)
             book.close()
 

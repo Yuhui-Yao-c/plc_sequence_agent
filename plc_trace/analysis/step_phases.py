@@ -46,7 +46,14 @@ def source_plan(index, edge, gate, report, effects):
     resolved, unbound = [], []
     review = []
     for site, control, data in calls:
-        matches = list(index.contracts.resolve(site, lambda n: index.address(n, site), contacts))
+        drive = data.get('drive')
+        if drive:
+            feedback = drive['feedback']
+            matches = [dict(method='structured_drive', instance=drive['binding']['instance'], target=data['target'],
+                            feedback=feedback, ready_when=feedback, requests=[drive['request']], drive=drive,
+                            proof=[drive['binding']])] if feedback and feedback.casefold() in contacts else []
+        else:
+            matches = list(index.contracts.resolve(site, lambda n: index.address(n, site), contacts))
         if len(matches) > 1 and all(c['method'] == 'selected_request_sensor' for c in matches):
             # A ganged actuator may copy one sensor expression to several outputs.
             # Keep every alias the exit explicitly requires for this same command.
@@ -194,6 +201,8 @@ def source_plan(index, edge, gate, report, effects):
         add('等待', 'before', '等待'+permit_text(pre), combine('and', selector, mode).text(), full_active.text())
     desc = action_text(report['comment'], f'{channel}={step}') if report['comment'] else ''
     def command_text(c):
+        if 'drive' in c:
+            return c['drive']['text']
         obj = c['instance']
         def object_note(name):
             root = re.split(r'[.\[]', name, 1)[0]

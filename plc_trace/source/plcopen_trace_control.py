@@ -227,6 +227,7 @@ class EvidenceWire(WireBody):
         self.output_models = output_models
         self.output_provenance = {}
         self.enable_outputs = {}
+        self.ton_outputs = {}
 
     def exit_sources(self, expression, state_writers):
         """State writes on whose ENO the command is wired, within this LD body and call."""
@@ -310,6 +311,10 @@ class EvidenceWire(WireBody):
             refs = connections(pin(node, 'inputVariables', 'EN'))
         return tuple(ports)
 
+    def required_timers(self, guard):
+        atoms = required_atoms(guard, {'opaque_cmp'})
+        return tuple(self.ton_outputs[a.args[0]] for a in atoms.values() if a.args[0] in self.ton_outputs)
+
     def dependencies(self, guard):
         raw = guard.text()
         return tuple(value for key, value in self.output_provenance.items() if key in raw)
@@ -375,6 +380,12 @@ class EvidenceWire(WireBody):
                 label = node.get('instanceName') or kind
                 output = port.upper() or (template[1].upper() if template else ('Q' if timer else 'ENO'))
                 opaque = f'{_UNKNOWN}{label}#{ref}.{output})'
+                if timer and kind == 'TON' and 'ton' not in self.templates and output == 'Q' and node.get('instanceName'):
+                    try:
+                        preset = self.value(pin(node, 'inputVariables', 'PT'))
+                    except ERRORS:
+                        preset = ''
+                    self.ton_outputs[opaque] = dict(instance=label, node=ref, source_line=node.sourceline, preset=preset)
                 if output == 'ENO':
                     self.enable_outputs[opaque] = ref
                 if template:
@@ -484,6 +495,7 @@ class Site:
     note_st_line: int = 0
     program: str = ''
     output_dependencies: tuple = ()
+    exit_timers: tuple = ()
     frames: tuple = ()
     offset: int = -1
     selector_ports: tuple = ()
@@ -497,7 +509,7 @@ class Site:
                 'node': self.node, 'source_line': self.line, 'st_line': self.st_line,
                 'instance_path': self.chain, 'guard': condition,
                 'guard_complete': _UNKNOWN not in condition and _ST_UNKNOWN not in condition,
-                'output_dependencies': self.output_dependencies,
+                'output_dependencies': self.output_dependencies, **({'exit_timers': self.exit_timers} if self.exit_timers else {}),
                 'frames': self.frames, 'offset': self.offset, 'selector_ports': self.selector_ports,
                 'operating_guard': self.operating_guard, 'commit': dict(self.commit), 'selectors': self.selectors,
                 'comment': self.raw if comment_text(self.raw) else ''}
@@ -809,7 +821,8 @@ class ControlIndex:
                 default = TRUE if operator else None
                 wired = wire.cp(control, default)
                 gate = combine_wiring('and', outer, _bound_guard(wired, actuals))
-                site = replace(site, output_dependencies=wire.dependencies(wired), selector_ports=wire.selector_ports(control, actuals))
+                site = replace(site, output_dependencies=wire.dependencies(wired), exit_timers=wire.required_timers(wired),
+                               selector_ports=wire.selector_ports(control, actuals))
             except ERRORS as exc:
                 watched = {bound_expr(name, actuals).casefold() for name in targets} & self.wanted
                 if typ == 'EXECUTE':

@@ -1,3 +1,4 @@
+import csv
 import io
 import json
 import subprocess
@@ -268,7 +269,11 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertTrue(status['preparation_reused'])
         self.assertEqual(status['run_id'], new['run_id'])
         self.assertEqual(status['b_tier_pending_rows'], 0)
-        self.assertEqual(status['unresolved_rows'], 1)
+        self.assertEqual(status['unresolved_rows'], 0)
+        with (self.out / 'action_desc_final.csv').open(encoding='utf-8-sig') as stream:
+            record, = csv.DictReader(stream)
+        self.assertIn('Ready', record['动作描述'])
+        self.assertEqual(record['描述来源'], 'A档(源码逻辑)')
 
         with patch('plc_trace.cli.pipeline_fingerprint', return_value='changed-version'):
             with self.assertRaisesRegex(SystemExit, '无法续跑'):

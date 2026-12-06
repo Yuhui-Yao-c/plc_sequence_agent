@@ -16,7 +16,7 @@ import pandas as pd
 from plc_trace.paths import RESOURCE_ROOT
 from plc_trace.output.gen_workstation_xlsx import load_action_map, var_of, load_var_docs
 from plc_trace.trace.trace_source_evidence import RELATION_TEXT
-from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key
+from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key, use_reading
 from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.branch_readings import branch_reading
 from plc_trace.description.trace_description_report import (
@@ -615,6 +615,19 @@ def _validate_trace(run, a, evidence, allowed, stats):
             reason = ('缺少可用于描述的本网络证据' if relation == 'direct'
                       else RELATION_TEXT.get(relation, '缺少Trace源码证据，需重跑'))
             counts['unresolved_rows'] += 1
+        # Keep the normal B review and its evidence contract. Only a completed
+        # negative review (or no B context) can fall back to a literal XML fact.
+        fallback = info.get('source_fallback')
+        result = results.get(key)
+        reviewed = (isinstance(result, dict) and result.get('basis') == info.get('basis')
+                    and result.get('ok') is False and isinstance(result.get('reason'), str) and result['reason'].strip())
+        if status == '证据待核验' and fallback and (reviewed or not (info.get('description_context') or info.get('b_evidence'))):
+            info = dict(info)
+            use_reading(info, fallback['reading'], fallback['refs'])
+            desc, source, refs = info['description'], info['description_source'], info['description_refs']
+            status, reason = '源码注释', ''
+            counts['a_sourced'] += 1
+            counts['unresolved_rows'] -= 1
         wait, wait_ref = waiting_role(info, row['开始标签'], candidate, results.get(key))
         if candidate and (profile := info.get('branch_semantic')):
             note = branch_reading(profile, desc, inferred=True)

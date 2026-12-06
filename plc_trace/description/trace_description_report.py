@@ -169,6 +169,23 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        for drive in [*fact.get('drives', ()), *(p['drive'] for p in fact.get('pairs', ()) if p.get('drive'))]:
+            block = drive['binding']
+            call = f"XML行{block['line']}" + (f"，ST行{block['st_line']}" if block['st_line'] else '')
+            location = _location(drive['source']) if drive.get('source') else ''
+            feedback = '，必要反馈 ' + drive['feedback'] if drive.get('feedback') in fact.get('done', ()) else ''
+            lines.append(f"{drive['request']}{location} → {block['instance']}（{block['type']}），"
+                         f"输入 {block['inputs']}，输出 {block['outputs']}{feedback}，调用使能 {block['enable']}〔{block['scope']}，{call}〕")
+            if block.get('bus_output'):
+                lines.append(f"发送 {block['bus_output']}，回读 {block['bus_input']}，编码关系见功能块定义 XML行{block['definition_line']}")
+        for data in fact.get('data_writes', ()):
+            lines.append(f"{data['target']} := {data['value']}" + _location(data['source']))
+        if fact.get('rule') == 'source_exit_gate':
+            lines.append('完整放行条件 ' + fact['guard'])
+        for timer in fact.get('exit_timers', ()):
+            lines.append(f"定时放行 {timer['instance']}.Q，预置 {timer['preset']}〔XML行{timer['source_line']}〕")
+        for route in fact.get('routes', {}).values() if fact.get('rule') == 'source_routes' else ():
+            lines.append(f"步{route['to']} 的写入条件 {route['guard']}" + _location(route['source']))
         for name in fact.get('wording_refs', ()):
             lines.append(f"描述取词 {name.get('signal') or name['source']}「{name['text']}」（XML行{name['line']}）")
         for task in fact.get('tasks', ()):

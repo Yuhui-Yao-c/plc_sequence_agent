@@ -55,7 +55,7 @@ def exit_duty(item, start, *, only_exit=False):
     signals = '、'.join(signals)
     effects = item.get('compatible_effects', ())
     commands = list(dict.fromkeys(f"{e['kind']} {e['output']['symbol']} ({e['output']['address']})"
-                                  if e.get('output') else e['kind'] for e in effects if e['role'] == 'actuator_command'))
+                                  if e.get('output') else e.get('drive', {}).get('request', e['kind']) for e in effects if e['role'] == 'actuator_command'))
     issues = [REASONS.get(r, r) for r in item.get('review_reasons', item.get('reasons', ()))]
     issues.extend(plan.get('review', ()))
     fact = item.get('reading') or {}

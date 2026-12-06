@@ -152,7 +152,7 @@ def _ordered_action_calls(root,pous):
     return result
 
 
-def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None, on_releases=None, on_register_write=None):
+def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=None, on_symbols=None, on_releases=None, on_register_write=None, on_interfaces=None):
     root = etree.parse(str(source), etree.XMLParser(huge_tree=True, no_network=True, resolve_entities=False)).getroot()
     names = _nominations(root)
     def recover(code, parser, error):
@@ -168,6 +168,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             timer_names.update(unit.get('name').casefold()+'.'+n for n in timers(ci.types.locals.get(scope, {})))
         on_symbols(set(ci.types.globals), {scope: (unit.get('name'), set(ci.types.locals.get(scope, {})))
                                            for scope, unit in pous.items()}, timer_names)
+    if on_interfaces is not None:
+        on_interfaces(root, ci.types)
     if on_releases is not None:
         on_releases(root)
     calls = _ordered_action_calls(root,pous) if on_transition else {}
@@ -234,7 +236,7 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             site['co_cursors'] = sorted({resolve(peer, item).name.casefold() for peer in required})
         if on_transition is not None:
             on_transition(candidate.name, item['from'], item['to'], {
-                **site, 'selector': names[key], 'source_id': item['source_id'], **{k: item[k] for k in ('body', 'network', 'node', 'write_value',
+                **site, 'selector': names[key], 'source_id': item['source_id'], **({'exit_timers': item['exit_timers']} if item.get('exit_timers') else {}), **{k: item[k] for k in ('body', 'network', 'node', 'write_value',
                                                  'condition_symbols', 'output_dependencies', 'offset', 'frames', 'selector_ports', 'operating_guard', 'commit', 'selectors')}})
         for kind, decision, _, selector in item['frames']:
             if kind == 'case' and decision in item['selectors']:

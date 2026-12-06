@@ -7,6 +7,7 @@ from pathlib import Path
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.branch_semantics import audit_writes
 from plc_trace.analysis.external_tasks import shared_task_reading
+from plc_trace.description.source_readings import outlet_description, routing_description
 from plc_trace.description.branch_readings import branch_reading, common_reading
 from plc_trace.trace.branch_visits import BranchVisits, route_difference
 from plc_trace.analysis.phase_coverage import COVERAGE_FILE, FIELDS as COVERAGE_FIELDS, UNPAIRED_FILE, UNPAIRED_FIELDS
@@ -364,6 +365,13 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             reading = dict(rule='phase_sequence', kind=phases[0]['kind'],
                 text='，'.join(p['description'] for p in phases), basis='本步各阶段按源码命令和放行条件排列',
                 phases=[p['id'] for p in phases], source=plan['source'])
+        if not reading and not info.get('description'):
+            duty = step.get('exit_kinds', {}).get(ident, {}).get('duty')
+            fact = outlet_description(edge, info, duty, index.outgoing.get((edge.channel, edge.start), ()))
+            if fact and fact['rule'] == 'source_write':
+                reading = fact
+            elif fact:
+                info['source_fallback'] = dict(reading=fact, refs=[ident])
         if reading:
             use_reading(info, reading, [ident])
             return info
@@ -458,7 +466,15 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                     use_reading(info, shared, refs)
                 elif len({r['text'] for r in readings}) == 1:
                     use_reading(info, readings[0], refs)
-            bind_description_duty(info, cached['step_kinds'].get(f'{key[0]}={key[1]}', {}).get('duty'))
+            duty = cached['step_kinds'].get(f'{key[0]}={key[1]}', {}).get('duty')
+            if not info.get('description') and duty and not (set(info.get('source_issues', ())) - {'conflicting_comments'}) and (
+                    key[:2] not in unresolved and (key[0], None) not in unresolved):
+                route = routing_description(possible, *key[:2])
+                if route:
+                    info['source_fallback'] = dict(reading=dict(route, kind=duty['kind']), refs=list(route['routes']))
+                elif len(possible) == 1 and (fallback := fact(possible[0].id).get('source_fallback')):
+                    info['source_fallback'] = fallback
+            bind_description_duty(info, duty)
             start_steps[ident] = info
         if event_counts[key] != row['发生次数']:
             raise ValueError(f'原始跳变与状态对计数不一致 {key}')

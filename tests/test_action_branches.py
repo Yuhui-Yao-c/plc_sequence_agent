@@ -334,7 +334,12 @@ class ActionBranchTests(unittest.TestCase):
             row = sampled['Phase=50', f'Phase={end}']
             self.assertEqual((row['动作描述'], row['描述来源']), ('判断放行许可是否置位', 'LLM'))
             self.assertIn('Release', row['证据链'])
-        self.assertIsNone(sampled['Phase=90', 'Phase=99']['动作描述'])
+        # Different branch titles do not invalidate a common, executable routing fact.
+        route = sampled['Phase=90', 'Phase=99']['动作描述']
+        for term in ('Left', 'Right', '91', '92'):
+            self.assertIn(term, route)
+        for term in ('99', '夹紧', '松开'):
+            self.assertNotIn(term, route)
 
     def test_start_step_keeps_only_common_branch_selectors_and_requires_neutral_wording(self):
         from plc_trace.description.trace_description_context import _branch_selectors, validate_context_result

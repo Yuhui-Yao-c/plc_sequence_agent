@@ -28,7 +28,7 @@ from plc_trace.trace.trace_source_evidence import EVIDENCE_FILE, RELATION_TEXT
 # Widths, palette, freeze and data height follow the BIFF template.
 COLUMNS = (
     ('构成要素', 18.796875), ('动作时间', 6.3984375), ('完成时间', 7.19921875),
-    ('动作', 9), ('动作描述', 39.3984375), ('描述来源', 10), ('时长（ms）', 15.8984375),
+    ('动作', 16), ('动作描述', 39.3984375), ('描述来源', 10), ('时长（ms）', 15.8984375),
     ('目标时长', 15.8984375), ('开始标签', 24.09765625), ('结束标签', 29),
     ('动作号', 7.19921875), ('同步号', 7.19921875), ('工序号', 12.19921875),
     ('等待位标识（1：等待步）', 16.296875), ('备注', 33.296875), ('证据链', 72),
@@ -44,7 +44,7 @@ LEFT = Alignment(horizontal='left', vertical='center')
 GROUP = Alignment(horizontal='center', vertical='center', wrap_text=True)
 FILLS = {name: PatternFill('solid', fgColor='FF'+color) for name, color in (
     ('表头', 'CCFFFF'), ('端列', 'CC99FF'), ('构成要素', 'FFCC99'),
-    ('等待', 'FF0000'), ('待料', 'FFFF00'), ('堵料', '969696'))}
+    ('等待', 'FF0000'), ('暂定', 'FFF2CC'), ('待料', 'FFFF00'), ('堵料', '969696'))}
 
 
 def _cell(sheet, row, col, value=None):
@@ -517,7 +517,7 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
     elif plan and plan['review']:
         duty = duty.with_review(*plan['review'])
     kind = duty.kind
-    role = '等待' if kind == '等待' else ''
+    role = '等待' if kind == '等待' and duty.level != '暂定' else ''
     remark = _remark(pair, desc, info, owner, role) or ''
     if pair.get('同端点候选分支') and not pair.get('首个源码分支'):
         remark = '。'.join(filter(None, [remark.rstrip('。'), '该端点的源码写点为候选，时长按两个步号采计']))
@@ -625,7 +625,11 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                         cell = _cell(sheet, r, col, value)
                         if heading == '动作' and value and values['link']:
                             phase_links[values['link']] = cell
-                        if heading == '动作' and value == '等待':
+                        if heading == '动作' and values['level'] == '暂定':
+                            # Retain the four machine-readable kinds, show uncertainty in Excel.
+                            cell.number_format = ';;;@"（暂定）"'
+                            cell.fill = FILLS['暂定']
+                        elif heading == '动作' and value == '等待':
                             cell.fill = FILLS['等待']
                         elif col >= 4 and role in ('待料', '堵料'):
                             cell.fill = FILLS[role]

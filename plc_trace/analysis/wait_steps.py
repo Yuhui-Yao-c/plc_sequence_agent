@@ -3,8 +3,9 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
-from plc_trace.analysis.branch_semantics import compare_exits, symbol_reading
-from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, substitute
+from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
+from plc_trace.analysis.branch_semantics import compare_exits, same_block, symbol_reading
+from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, negate, substitute
 from plc_trace.analysis.decision_checks import routing_decision
 from plc_trace.analysis.external_tasks import ExternalTasks
 from plc_trace.analysis.feedback_successor import implies_at
@@ -14,11 +15,12 @@ from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_comm
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.step_duty import DEVICE, exit_duty, start_duty
-from plc_trace.analysis.step_phases import source_plan
+from plc_trace.analysis.step_phases import source_plan, without
 from plc_trace.analysis.structural_releases import review_structure, structural_reading
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
+from plc_trace.description.source_readings import drive_reading
 from plc_trace.description.branch_readings import structural_wording
 from plc_trace.source.plcopen_trace_control import step_comment_text
 from plc_trace.source.source_expressions import source_condition
@@ -88,6 +90,7 @@ class WaitIndex:
         self.timers = {((unit[1]+'.') if unit else '').casefold()+name
                        for (unit, name), types in self.scan.declarations.items()
                        if types == {'TON'} and (unit is None or unit[0] == 'program')}
+        self.actuators = ActuatorInterfaces()
         self.contracts = CompletionContracts(self.scan)
         self.releases = ReleaseIndex()
         self.raw_move_sites = []
@@ -97,6 +100,7 @@ class WaitIndex:
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
             options['on_symbols'] = self.set_symbols
+            options['on_interfaces'] = lambda root, types: self.actuators.read(root, types, self.address)
             options['on_register_write'] = lambda *w: self.register_writes.append(w)
             options['on_releases'] = lambda root: self.releases.read_plcopen(root, self.address, self.timers)
         else:
@@ -176,6 +180,10 @@ class WaitIndex:
                     if DEVICE.search(label) and not INDICATOR.search(label):
                         effect.update(role='actuator_command', output=dict(symbol=target, address=mapped[1],
                                       declaration_line=mapped[2], label=declaration['text']))
+                if is_write and level is True:
+                    request = self.address(site['target'], site)
+                    if drive := self.actuators.command(request):
+                        effect.update(role='actuator_command', drive=drive, target=request)
                 self.effects[key, site['step']].append((site, gate, effect))
 
         self.releases.bind(self)
@@ -396,8 +404,24 @@ class WaitIndex:
             note = step_comment_text(edge.site.get('comment') or '', step, single_step=True)
             if note:
                 notes.add(note)
-            matched = [(site, control, data) for site, control, data in effects if context(site)==context(edge.site)
-                and compatible(combine('and', gate, control), name, step, check_remaining=True)]
+            matched = []
+            for site, control, data in effects:
+                if context(site) != context(edge.site):
+                    continue
+                if compatible(combine('and', gate, control), name, step, check_remaining=True):
+                    matched.append((site, control, data))
+                    continue
+                # A device may be requested only while incomplete. Its own Done
+                # then enables the exit on a later scan of this same step.
+                feedback = (data.get('drive') or {}).get('feedback')
+                if not feedback or not same_block(site, edge.site):
+                    continue
+                done = Expr('signal', (feedback,))
+                pending = negate(done).key()
+                if done.key() in necessary and pending in required(control):
+                    enable = without(factor(control), {pending})
+                    if enabled_on_exit(edge, gate, site, enable):
+                        matched.append((site, enable, dict(data, when_incomplete=True)))
             local_effects = [data for _, _, data in matched]
             has_action = any(e['role']=='actuator_command' for e in local_effects)
             has_unknown_call = any(e['role']=='source_call' for e in local_effects)
@@ -470,8 +494,9 @@ class WaitIndex:
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('actuator_command',has_action)] if ok])
             if has_action:
-                report['command_required_on_exit'] = gate_known(edge) and any(
-                    site.get('guard_complete') and implies_at(gate, control, name, step)
+                report['command_required_on_exit'] = any(
+                    enabled_on_exit(edge, gate, site, control) if data.get('drive') else
+                    gate_known(edge) and site.get('guard_complete') and implies_at(gate, control, name, step)
                     for site, control, data in matched if data['role'] == 'actuator_command')
             plan = source_plan(self, edge, gate, report, matched)
             if plan is not None:
@@ -543,6 +568,7 @@ class WaitIndex:
                 display = direct_write_description(edge, note)
             else:
                 display = structural_wording(self, edge, note, report.get('reading'))
+            display = drive_reading(edge, gate, matched, report['duty']) or display
             if display:
                 report['reading'] = display
             if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')
