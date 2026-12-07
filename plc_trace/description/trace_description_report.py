@@ -169,6 +169,16 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        if fact.get('rule') == 'production_with_bypass':
+            for command in fact['commands']:
+                lines.append(f"{command['call']}（{command['target']}） → {command['feedback']}" + _location(command['source']))
+            lines.append(f"{fact['selector']} 接通时直接写步{fact['target']}" + _location(fact['bypass_source'], fact['bypass']))
+        if fact.get('rule') == 'timer_completion':
+            instruction = fact['instruction']
+            lines.append(f"{instruction['definition']['input']} → {instruction['expression']}〔XML行{instruction['source_line']}〕")
+        if fact.get('rule') == 'data_handoff' and fact.get('assignment'):
+            lines.append(f"{fact['member']} 本步写入" + _location(fact['assignment']) +
+                         '，出口触点见 XML 行 ' + '、'.join(map(str, fact['read_lines'])))
         for drive in [*fact.get('drives', ()), *(p['drive'] for p in fact.get('pairs', ()) if p.get('drive'))]:
             block = drive['binding']
             call = f"XML行{block['line']}" + (f"，ST行{block['st_line']}" if block['st_line'] else '')

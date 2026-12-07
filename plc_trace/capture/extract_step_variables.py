@@ -542,7 +542,8 @@ class _SourceScan:
             return None
         return self.type_spellings.get(owner, owner), parts[-1], owner.casefold() not in self.type_bodies
 
-    def sysmac_channel(self, name, unit):
+    def declared_operand(self, name, unit=None):
+        """Resolve a fixed operand, including array bounds, member types and local scope."""
         parts = name.split('.')
         first = _MEMBER_NAME.match(parts[0])[0].casefold()
         if len(parts) > 1 and (program := self.programs.get(parts[0].casefold())):
@@ -562,9 +563,13 @@ class _SourceScan:
                 break
             member = _MEMBER_NAME.match(part)[0].casefold()
             kind, problem = self._peel_type(self.member(kind, member)[0], part)
+        return channel, kind, problem, False
+
+    def sysmac_channel(self, name, unit):
+        channel, kind, problem, missing = self.declared_operand(name, unit)
         if kind in INTEGER_TYPES or (self.matcher is None and kind in REAL_TYPES):
             return channel, kind, '', False
-        return channel, None, problem or f'采集分析不支持声明类型 {kind}', False
+        return channel, None, problem or f'采集分析不支持声明类型 {kind}', missing
 
 
 def _sort_key(name):

@@ -31,6 +31,41 @@ def capture_boundaries(plan, start, end):
             active = combine('and', active, milestone)
 
 
+def command_text(index, c):
+    if 'drive' in c:
+        return c['drive']['text']
+    obj = c['instance']
+    def object_note(name):
+        root = re.split(r'[.\[]', name, 1)[0]
+        scope = c['source']['scope'].partition('::')[0]
+        unit = index.scan.programs.get(scope.casefold())
+        owner = unit if (unit, root.casefold()) in index.scan.declarations else None
+        definition = index.scan.declaration_sites.get(('variable', owner, root.casefold()))
+        if definition:
+            suffix = name[len(root):].casefold()
+            if not suffix:
+                return definition[0]['text']
+            notes = {v['text'] for v in definition[1].get(suffix, ()) if v['text']}
+            if len(notes) == 1:
+                return notes.pop()
+        return ''
+    if c['method'] == 'selected_request_sensor':
+        call = {'command': c['call']}
+        actuals = named_arguments(c['target'])
+        writes = index.contracts.calls.effects(call, actuals)
+        phrases = [action_details(actual, mechanism, operation, target, object_note(actual), None)[2]
+                   for actual, mechanism, operation, target, _ in action_specs(call, actuals, writes)]
+        if phrases:
+            return '、'.join(phrases)
+    obj = device_label(object_note(obj)) or obj
+    position = named_arguments(c['target']).get('_position', '')
+    if c['call'].casefold()=='axismove' and re.fullmatch(r'\d+',position):
+        return f'{obj}定位至{position}号位'
+    if c['method']=='selected_request_sensor':
+        return f"{obj}执行换向并确认到位"
+    return f"{obj}执行{c['call']}"
+
+
 def source_plan(index, edge, gate, report, effects):
     channel = index.channels[edge.channel]
     step = edge.start
@@ -200,42 +235,9 @@ def source_plan(index, edge, gate, report, effects):
     if pre:
         add('等待', 'before', '等待'+permit_text(pre), combine('and', selector, mode).text(), full_active.text())
     desc = action_text(report['comment'], f'{channel}={step}') if report['comment'] else ''
-    def command_text(c):
-        if 'drive' in c:
-            return c['drive']['text']
-        obj = c['instance']
-        def object_note(name):
-            root = re.split(r'[.\[]', name, 1)[0]
-            scope = c['source']['scope'].partition('::')[0]
-            unit = index.scan.programs.get(scope.casefold())
-            owner = unit if (unit, root.casefold()) in index.scan.declarations else None
-            definition = index.scan.declaration_sites.get(('variable', owner, root.casefold()))
-            if definition:
-                suffix = name[len(root):].casefold()
-                if not suffix:
-                    return definition[0]['text']
-                notes = {v['text'] for v in definition[1].get(suffix, ()) if v['text']}
-                if len(notes) == 1:
-                    return notes.pop()
-            return ''
-        if c['method'] == 'selected_request_sensor':
-            call = {'command': c['call']}
-            actuals = named_arguments(c['target'])
-            writes = index.contracts.calls.effects(call, actuals)
-            phrases = [action_details(actual, mechanism, operation, target, object_note(actual), None)[2]
-                       for actual, mechanism, operation, target, _ in action_specs(call, actuals, writes)]
-            if phrases:
-                return '、'.join(phrases)
-        obj = device_label(object_note(obj)) or obj
-        position = named_arguments(c['target']).get('_position', '')
-        if c['call'].casefold()=='axismove' and re.fullmatch(r'\d+',position):
-            return f'{obj}定位至{position}号位'
-        if c['method']=='selected_request_sensor':
-            return f"{obj}执行换向并确认到位"
-        return f"{obj}执行{c['call']}"
     if not desc or desc.startswith(('等待', '等待位')):
         desc = '，'.join(dict.fromkeys((f"在{c['when']}使能时" if c['when']!='TRUE' else '')
-                                     + command_text(c) for c in contracts))
+                                     + command_text(index, c) for c in contracts))
     elif len(contracts)==1 and contracts[0]['call'].casefold()=='axismove':
         position = named_arguments(contracts[0]['target']).get('_position', '')
         if re.fullmatch(r'\d+', position) and f'{position}号位' not in desc:

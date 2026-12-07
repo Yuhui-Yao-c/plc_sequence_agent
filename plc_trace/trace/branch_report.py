@@ -54,7 +54,8 @@ def row_key(row):
 def observation_display_rows(observations):
     """Keep each measured pair once. An assigned branch already carries that measurement."""
     fields = ('构成要素', '控制器', '证据POU', '开始标签', '结束标签', '分支判定', '跳变来源',
-              '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', '分支核对', '同端点候选分支', '端点唯一源码写点', *TIME_FIELDS)
+              '源码步序路径', '所属程序段', '其他写入来源', '首个源码分支', '分支核对', '同端点候选分支', '端点唯一源码写点',
+              '同端点工序写点', '采样归属分支', *TIME_FIELDS)
     for row in observations:
         if not row['分支ID']:
             branch = row.get('出口注释分支')
@@ -302,6 +303,19 @@ def observation_reading(selected, supported, fact, base, label):
             'description_source': 'A档(注释与分支采样)' if supported else 'A档(注释与分支条件)'}
 
 
+def production_writes(production, outcome, first, end):
+    """Only direct, exhaustive routes may share a production accounting interval."""
+    if not production or production['target'] != end or outcome.get('pending_exits') or outcome.get('unresolved'):
+        return ()
+    expected = production['normal'], production['bypass']
+    origin = outcome['origin']
+    if (set(first) != set(expected) or set(outcome['candidates']) != set(expected)
+            or any(origin.get(k) for k in ('other_routes', 'local_search_limited', 'entry_writers', 'intermediate_writers'))
+            or not origin['routes'] or any(len(r['hops']) != 1 for r in origin['routes'])):
+        return ()
+    return expected
+
+
 def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, source_writes=None, *, trace_path=None, sample_interval_ms=None,
             decision_reference=None, manual_decision_ends=None):
     from plc_trace.trace.trace_to_pairs import PAIR_FIELDS
@@ -506,7 +520,19 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         if first and (difference := route_difference(outcome['origin'])):
             audit.append(difference)
         reading_id, sampled_branch = '', ''
-        if len(first) > 1:
+        production = cached['step_kinds'].get(f'{key[0]}={key[1]}', {}).get('production_route')
+        group = production_writes(production, outcome, first, key[2])
+        sampled_duty = ''
+        if group:
+            reading_id = observation_id(label, row['结束标签'])
+            if len(supported) == 1 and supported.total() == counts.total():
+                sampled_duty = next(iter(supported))
+                observation_readings[reading_id] = dict(fact(sampled_duty), semantic_candidates=[sampled_duty])
+            else:
+                reading = dict(start_steps[step_id(label)], semantic_candidates=list(group))
+                use_reading(reading, production, list(group))
+                observation_readings[reading_id] = reading
+        elif len(first) > 1:
             base = start_steps.get(step_id(label), {})
             selected = tuple(supported) if supported and not counts['分支待辨'] else first
             reading = observation_reading(selected, supported, fact, base, label)
@@ -534,6 +560,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                 observation_readings[reading_id] = dict(local, relation='observation_candidate',
                     semantic_candidates=[candidate], endpoint_candidate=candidate)
         comparison.append({**row, **origin_columns(outcome['origin']), '待核写入': detail, '同端点候选分支': candidate, '端点唯一源码写点': candidate if sole_route else '',
+                           '同端点工序写点': '、'.join(group), '采样归属分支': sampled_duty,
                            '待核出口': '、'.join(f"{e.start} → {e.end} {location(e.site)}" for e in pending),
                            '工况核对信号': '、'.join(signals), '分支判定': outcome['state'], '分支ID': outcome.get('branch', ''),
                            '首个源码分支': first_hop, '观测描述ID': reading_id, '采样描述分支': sampled_branch, '分支核对': '。'.join(audit),
@@ -541,7 +568,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                            '出口注释分支': first_hop if use_exit_note else '',
                            '候选写点': '、'.join(outcome['candidates'])})
     dump_rows(run / OBSERVATIONS_FILE, [*PAIR_FIELDS, '分支判定', '分支ID', '候选写点', '待核写入', '待核出口', '工况核对信号', '首个源码分支', '出口注释分支', '观测描述ID', '采样描述分支', '分支核对', '同端点候选分支', '端点唯一源码写点', '源码唯一次数', '采样支持次数', '首写点待辨次数',
-              '跳变来源','源码步序路径','所属程序段','其他写入来源'], comparison)
+              '跳变来源','源码步序路径','所属程序段','其他写入来源','同端点工序写点','采样归属分支'], comparison)
     branch_audit = audit_writes(cached['writes'], profiles, evidence)
     (run / 'trace_branch_semantics.json').write_text(json.dumps(
         dict(schema=1, writes=branch_audit), ensure_ascii=False, separators=(',', ':')), encoding='utf-8')

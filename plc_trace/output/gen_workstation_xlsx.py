@@ -428,6 +428,8 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
             # A candidate with the same endpoints adds evidence to the observed
             # interval. Its source row and unassigned timing stay in the ledgers.
             combined = set(measured['同端点候选分支']) - {''} - splits
+            for group in measured['同端点工序写点']:
+                combined.update(ident for ident in group.split('、') if ident and ident not in splits)
             df = df[~df['分支ID'].isin(combined)]
             df = pd.concat([measured, df], ignore_index=True)
     for col in ('开始标签', '结束标签'):

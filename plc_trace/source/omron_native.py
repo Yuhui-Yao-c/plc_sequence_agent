@@ -226,8 +226,10 @@ class NativeRung:
                 elif self.symbolic and name=='TIMER' and name not in self.contracts and port.upper() in ('','Q','OUT'):
                     timer=self.value(pin(n,'TimerDat','InOutVariables'))
                     preset=self.value(pin(n,'PT'))
-                    timed=self.runtime_predicate('timer_return',f'Timer({timer}, {preset}).Out',n,[timer,preset])
-                    e=combine('and',self.gate(pin(n,'In')),timed)
+                    active=self.gate(pin(n,'In'))
+                    timed=self.runtime_predicate('timer_return',f'Timer({timer}, {preset}).Out',n,[timer,preset],
+                                                 {'input': active.text(), 'timer': timer, 'preset': preset})
+                    e=combine('and',active,timed)
                 elif self.symbolic and name=='TON' and name not in self.contracts and port.upper()=='Q':
                     # Preserve temporal output, NEVER replace TON.Q by its input.
                     inst=n.get('instanceName','').strip()
@@ -618,15 +620,19 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                     if val is not None:observe(v,val,'assignment',scope,network,node,n.sourceline or line,comment,bs)
                     raw = None
                     if include_scalar_writes:
-                        raw = dict(scope=scope, node=node, source_line=n.sourceline or line, variable=v,
+                        raw = dict(scope=scope, network=str(network), node=node, source_line=n.sourceline or line, variable=v,
                                    target=val, starts=[], guard='', issue='', comment=comment)
                         if val is None and re.fullmatch(IDENT, source_value):
-                            raw.update(copy_from=source_value, network=str(network))
+                            raw['copy_from'] = source_value
                         raw_move_sites.append(raw)
                     upstream=[];g=None;control=None;issues=[]
                     try:
                         control=wire.input_gate(n);upstream,issues=wire.ancestors(control)
                         if raw is not None:
+                            readbacks = [(x.get('operand'), x.sourceline) for x in upstream if kind(x) == 'Contact'
+                                         and x.get('operand', '').casefold() in wire.contact_writes]
+                            if readbacks:
+                                raw['contact_reads'] = readbacks
                             raw['starts'] = sorted({atom.args[1] for x in upstream if (atom := cmps.get(wire.node_id(x)))
                                 and atom.kind == 'eq' and atom.args[0].casefold() == v.casefold()})
                         if name.startswith('@'):raise NativeWireError('edge_MOVE_instruction')

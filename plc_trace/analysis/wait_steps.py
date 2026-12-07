@@ -12,9 +12,10 @@ from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
 from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, direct_write_description, outlet_reading
+from plc_trace.analysis.operator_routes import production_route
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
-from plc_trace.analysis.step_duty import DEVICE, exit_duty, start_duty
+from plc_trace.analysis.step_duty import DEVICE, Duty, exit_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan, without
 from plc_trace.analysis.structural_releases import review_structure, structural_reading
 from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
@@ -96,11 +97,15 @@ class WaitIndex:
         self.raw_move_sites = []
         self.register_writes = []
         self.data_copies = defaultdict(list)
+        self.network_moves = defaultdict(list)
         options = {}
         if self.dialect == 'plcopen':
             from plc_trace.capture.plcopen_discovery import discover
             options['on_symbols'] = self.set_symbols
-            options['on_interfaces'] = lambda root, types: self.actuators.read(root, types, self.address)
+            def read_interfaces(root, types):
+                self.plcopen_types = types
+                self.actuators.read(root, types, self.address)
+            options['on_interfaces'] = read_interfaces
             options['on_register_write'] = lambda *w: self.register_writes.append(w)
             options['on_releases'] = lambda root: self.releases.read_plcopen(root, self.address, self.timers)
         else:
@@ -109,6 +114,7 @@ class WaitIndex:
             def read_commands(model):
                 self.raw_move_sites = model.get('raw_move_sites', [])
                 for site in self.raw_move_sites:
+                    self.network_moves[site['scope'], site.get('network')].append(site)
                     if site.get('copy_from') and not site['issue'] and site['guard']:
                         self.data_copies[site['scope'], site['network']].append(site)
                 self.contracts.read(model)
@@ -208,6 +214,18 @@ class WaitIndex:
         self.units = units
         self.program_names = {name.casefold() for name, _ in units.values()}
 
+    def operand_type(self, name, site):
+        if self.dialect != 'plcopen':
+            return self.scan.declared_operand(name)[1]
+        scope = site.get('program') or site['scope']
+        owner, locals_ = self.units.get(scope, (scope, ()))
+        if name.casefold().startswith(owner.casefold() + '.'):
+            local = name[len(owner) + 1:]
+            if re.split(r'[.\[]', local, 1)[0].casefold() in locals_:
+                name = local
+        node, _ = self.plcopen_types.resolve(name, scope)
+        return node.tag.rsplit('}', 1)[-1].upper() if node is not None else None
+
     def address(self, name, site):
         program = site.get('program') or site['scope'].split('::')[0]
         root = re.split(r'[.\[]', name, 1)[0].casefold()
@@ -305,6 +323,8 @@ class WaitIndex:
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=e['signals'], **({'structure':e['structure']} if e.get('structure') else {}), **({'decision':e['decision']} if e.get('decision') else {}))
                                       for e in report['exits']})
+            if report.get('production_route'):
+                record['production_route'] = report['production_route']
             result[f'{channel}={step}'] = record
             for alias in aliases.get(self.channels[channel], ()):
                 if alias not in self.channels:
@@ -525,7 +545,7 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'unclassified_call']
-                    if fact['rule'] == 'limit_inspection':
+                    if fact['rule'] in ('limit_inspection', 'timer_completion', 'mode_dispatch'):
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'incomplete_guard']
             if edge.id in routes and not report.get('reading') and not intentional:
                 report['decision'] = routes[edge.id]
@@ -575,6 +595,22 @@ class WaitIndex:
                     and report.get('command_required_on_exit') is False and report['duty']['kind'] == '动作'):
                 report['reading'] = conditional_commands(self, edge, local_effects)
             exits.append(Exit(edge, gate, report))
+        unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]
+        production = production_route(self, exits) if not unresolved else None
+        if production:
+            for outlet in exits:
+                bypass = outlet.write.id == production['bypass']
+                kind = '其它' if bypass else '动作'
+                text = production['bypass_text'] if bypass else production['action_text']
+                basis = '选项接通直接写入同一目标步号' if bypass else '选项断开时执行本步机构指令并核对完成反馈'
+                outlet.report['reading'] = dict(rule='operator_bypass' if bypass else 'bound_production_action',
+                    kind=kind, text=text, basis=basis, selector=production['selector'], source=outlet.report['source'])
+                if bypass:
+                    outlet.report.update(classification='decision', duty=asdict(Duty(kind, basis)))
+                    outlet.report['review_reasons'] = [r for r in outlet.report['review_reasons']
+                                                       if r != 'wait_or_entry_check_undetermined']
+                else:
+                    outlet.report['phase_plan']['phases'][0]['description'] = text
         classes = {e.report['classification'] for e in exits}
         if 'mixed' in classes:
             intent = 'mixed'
@@ -588,9 +624,9 @@ class WaitIndex:
             intent = 'transition'
         else:
             intent = 'review'
-        unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]
         reports = [e.report for e in exits]
-        duty = start_duty(reports, f'{name}={step}', bool(unresolved))
+        duty = (Duty('动作', production['basis'], '工时口径') if production
+                else start_duty(reports, f'{name}={step}', bool(unresolved)))
         actuator = any('actuator_command' in e['evidence'] or e.get('phase_plan', {}).get('commands') or
                        (e.get('reading', {}).get('rule') == 'request_feedback' and e['duty']['kind'] == '动作')
                        for e in reports)
@@ -600,4 +636,4 @@ class WaitIndex:
                 ('actuator_command', actuator))
                 if present], comments=sorted(notes), entries=entries, exits=reports,
             effects=[e for _,_,e in effects], signal_writers=signals, peer_controllers=sorted(peers),
-            unresolved_exits=unresolved))
+            unresolved_exits=unresolved, **({'production_route': production} if production else {})))

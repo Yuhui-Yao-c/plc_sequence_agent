@@ -166,6 +166,8 @@ def _evidence(pair, desc, info, audits):
         details = [f'{field}　{pair[field]}' for field in ('分支判定', '跳变来源', '源码步序路径', '所属程序段', '其他写入来源', '分支核对')
                    if pair.get(field)]
         parts = list(filter(None, [obs, audit, *details]))
+        if group := pair.get('同端点工序写点'):
+            parts.append(f'工序动作与选项旁路的写点 {group}，各自的放行条件和归属见「源码分支」')
         if candidate := pair.get('同端点候选分支'):
             first = '首个写点已定位' if pair.get('首个源码分支') else '本次首个写点待辨'
             parts.append(f'同端点源码候选 {candidate}。{first}。时长归整段观测，详见源码分支表。')
@@ -402,18 +404,23 @@ def _write_sampling_gaps(book, run):
     ws.auto_filter.ref = f'A2:K{ws.max_row}'
 
 
-def _branch_sheet(book, run):
+def _branch_sheet(book, run, kinds):
     path = Path(run) / BRANCH_FILE
     if not path.is_file():
         return
     sheet = book.create_sheet('源码分支')
     fields = ('分支ID', '开始标签', '结束标签', '本次状态', '转移条件', '关联实测跳变', '源码位置', '适用工况',
-              '发生次数', '有效计时次数', '中位数时长ms')
+              '发生次数', '有效计时次数', '中位数时长ms', '动作', '归属依据')
     sheet.append(fields)
     aliases = {'转移条件': '原始条件', '关联实测跳变': '关联实测'}
     numeric = {'发生次数': int, '有效计时次数': int, '中位数时长ms': float}
     with path.open(encoding='utf-8-sig', newline='') as stream:
         for row_index, row in enumerate(csv.DictReader(stream), 2):
+            step = kinds.get(row['开始标签'].casefold(), {})
+            duty = step.get('exit_kinds', {}).get(row['分支ID'], {}).get('duty')
+            if duty:
+                row['动作'] = duty['kind'] + ('（暂定）' if duty['level'] == '暂定' else '')
+                row['归属依据'] = duty['basis']
             for col, key in enumerate(fields, 1):
                 value = row.get(aliases.get(key, key))
                 if value and key in numeric:
@@ -421,7 +428,7 @@ def _branch_sheet(book, run):
                 _cell(sheet, row_index, col, value if value != '' else None)
     for cell in sheet[1]:
         cell.fill = FILLS['表头']
-        sheet.column_dimensions[cell.column_letter].width = 54 if cell.value in ('源码位置', '转移条件', '适用工况') else 23
+        sheet.column_dimensions[cell.column_letter].width = 54 if cell.value in ('源码位置', '转移条件', '适用工况', '归属依据') else 23
     sheet.freeze_panes = 'D2'
     sheet.auto_filter.ref = sheet.dimensions
 
@@ -474,10 +481,26 @@ def _row_duty(pair, source, plan=None):
     if 'fact_schema' in step and step['fact_schema'] < 6:
         return provisional('旧版分类依据需由当前源码重新生成', flow_default=True)
     branch = pair.get('分支ID') or pair.get('首个源码分支')
+    production = step.get('production_route')
+    if not branch and production:
+        group = set((pair.get('同端点工序写点') or '').split('、'))
+        if (group != {production['normal'], production['bypass']} or
+                pair.get('结束标签', '').casefold() != f"{start.rsplit('=', 1)[0]}={production['target']}".casefold()):
+            return provisional('本次区间尚未绑定至已核对的生产出口或旁路', flow_default=True)
+        sampled = pair.get('采样归属分支')
+        if sampled in group:
+            return Duty(**step['exit_kinds'][sampled]['duty']).with_review('该区间全部退出窗口的采样均支持此分支')
+        return Duty(**step['duty']).with_review('按生产动作计，时长为整个步号区间，逐次支路见实测记录')
     candidate_id = pair.get('端点唯一源码写点')
     if (not branch and candidate_id and candidate_id == pair.get('同端点候选分支') and step.get('fact_schema') == 6
             and (record := step.get('exit_kinds', {}).get(candidate_id, {}).get('duty'))):
         candidate = Duty(**record)
+        shared = step.get('duty', {})
+        if (shared.get('kind') == candidate.kind and shared.get('level') in ('源码逻辑', '工时口径')
+                and not pair.get('其他写入来源') and not pair.get('待核写入')
+                and all(e.get('duty', {}).get('kind') == candidate.kind and e['duty'].get('level') in ('源码逻辑', '工时口径')
+                        for e in step['exit_kinds'].values())):
+            return Duty(**shared).with_review('起始步各出口归属一致，本次具体写点待核')
         return Duty(candidate.kind, candidate.basis, '暂定', candidate.review).with_review('按该端点唯一源码路径归属，实际写点待核')
     # An exact exit can differ from the shared heading or from another exit
     # with identical endpoints. Never transfer a sibling's classification.
@@ -679,7 +702,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         write_phase_sheet(book, run, phase_links, plans)
         write_sheets(book, run, stages, phase_links)
         _observation_sheets(book, run, observations)
-        _branch_sheet(book, run)
+        _branch_sheet(book, run, kinds)
         write_coverage_sheet(book, run)
     _write_sampling_gaps(book, run)
     book.save(out)

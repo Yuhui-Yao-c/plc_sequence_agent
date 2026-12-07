@@ -2,15 +2,17 @@
 import re
 from collections import defaultdict
 
-from plc_trace.analysis.boundary_logic import Expr, TRUE, negate
+from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, integer, negate, substitute
 from plc_trace.analysis.branch_semantics import position, same_block, source_location, symbol_reading
 from plc_trace.analysis.decision_checks import boolean_inspection, inspection_proof, range_checks, terms
 from plc_trace.analysis.feedback_successor import implies_at
+from plc_trace.analysis.operator_routes import mode_dispatch, only_step_moves, selector_enable
 from plc_trace.analysis.step_duty import DEVICE
 from plc_trace.analysis.permission_proofs import forwarded_permission, monitored_input
 from plc_trace.analysis.wait_conditions import bool_test, leaves, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.description.trace_description_report import action_text
+from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.trace_call_evidence import action_specs, device_label, named_arguments
 
 
@@ -73,12 +75,13 @@ def bound_axis_reading(index, edge, note, plan):
 
 
 def data_handoff(index, edge, gate, effects):
-    if gate != TRUE or not edge.complete or edge.site.get('binding') or index.scan.units.get('clear'):
+    if not edge.complete or edge.site.get('binding') or index.scan.units.get('clear'):
         return None
-    if len(effects) != 1:
+    clears = [item for item in effects if item[2]['kind'].casefold() == 'clear']
+    if len(clears) != 1:
         return None
-    call, control, data = effects[0]
-    if (data['kind'].casefold() != 'clear' or not call.get('guard_complete') or not same_block(call, edge.site)
+    call, control, data = clears[0]
+    if (not call.get('guard_complete') or not same_block(call, edge.site)
             or not implies_at(TRUE, control, edge.channel, edge.start)):
         return None
     value = named_arguments(data['target']).get('inout', '')
@@ -86,11 +89,65 @@ def data_handoff(index, edge, gate, effects):
                if c['copy_from'].casefold() == value.casefold() and c['variable'].casefold() != value.casefold()
                and position(c) < position(call) < position(edge.site)
                and fixed_path(c['variable']) and implies_at(TRUE, index.bound(c, edge.channel), edge.channel, edge.start)]
-    if len(matches) == 1:
-        copy = matches[0]
-        return reading('data_handoff', '动作', f"将{value}移交至{copy['variable']}，清理源记录",
-                       '步号比较分别使能数据复制、清理及写步，出口没有额外放行触点',
-                       copy=source_location(copy), clear=source_location(call), source=source_location(edge.site))
+    if len(matches) != 1:
+        return None
+    copy = matches[0]
+    note = f"将{value}移交至{copy['variable']}，清理源记录"
+    basis = '步号比较分别使能数据复制、清理及写步，出口没有额外放行触点'
+    detail = {}
+    if gate != TRUE or len(effects) != 1:
+        test = bool_test(gate)
+        if not test or len(effects) != 2:
+            return None
+        name, level = test
+        dest = index.address(copy['variable'], edge.site)
+        write, enabled, field = next(item for item in effects if item[2]['kind'].casefold() != 'clear')
+        if (not name.casefold().startswith(dest.casefold() + '.') or field['target'].casefold() != name.casefold()
+                or field['role'] != 'signal_write' or field['kind'].casefold() != ('coil_set' if level else 'coil_reset')
+                or not same_block(write, edge.site) or not write.get('guard_complete')
+                or not implies_at(TRUE, enabled, edge.channel, edge.start)):
+            return None
+        moves = index.network_moves[edge.site['scope'], edge.site['network']]
+        reads = [line for m in moves if position(m) == position(edge.site)
+                 for raw, line in m.get('contact_reads', ()) if index.address(raw, edge.site).casefold() == name.casefold()]
+        if (not reads or not position(copy) < position(write) or not all(
+                position(write)[0] < line < position(edge.site)[0] for line in reads)
+                or any(m is not copy and index.address(m['variable'], edge.site).casefold() != edge.channel for m in moves)):
+            return None
+        note += f'，{"置位" if level else "复位"}并复核{name}'
+        basis = '记录复制及源记录清理共用步号使能，放行触点回读本步刚写入的目标记录成员'
+        detail = dict(member=name, level=level, assignment=source_location(write), read_lines=reads)
+    return reading('data_handoff', '等待', note, basis, copy=source_location(copy),
+                   clear=source_location(call), source=source_location(edge.site), **detail)
+
+
+def timer_outlet(index, edge, gate, effects):
+    deps = edge.site.get('dependencies', ())
+    if (len(deps) != 1 or deps[0]['kind'] != 'timer_return' or effects or index.scan.units.get('timer')
+            or edge.site.get('write_conflict') or not only_step_moves(index, edge)):
+        return None
+    dep = deps[0]
+    pins = dep.get('definition') or {}
+    if not all(pins.get(key) for key in ('input', 'timer', 'preset')) or not fixed_path(pins['timer']):
+        return None
+    timer = index.address(pins['timer'], edge.site)
+    preset = pins['preset']
+    value = integer(preset)
+    if (index.scan.declared_operand(timer)[1] != '_STIMER' or
+            (value is not None and value <= 0) or (value is None and (not fixed_path(preset) or
+             index.scan.declared_operand(index.address(preset, edge.site))[1] != 'UINT'))):
+        return None
+    active = index.bound(dict(edge.site, guard=pins['input']), edge.channel)
+    selector = Expr('eq', (edge.channel, edge.start))
+    if selector.key() not in required(active):
+        return None
+    enable = selector_enable(index, edge)
+    if (substitute(active, edge.channel, edge.start).key() != enable.key()
+            or gate.key() != combine('and', enable, source_condition(dep['expression'])).key()):
+        return None
+    return reading('timer_completion', '等待', f"等待{pins['timer']}定时完成（预置 {preset}），转步{edge.end}",
+                   '本步使能内置 Timer，具体写点必须通过该次调用的完成输出', timer=timer,
+                   preset=preset, instruction=dep, source=source_location(edge.site))
 
 
 def conditional_commands(index, edge, effects):
@@ -202,6 +259,8 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
     if has_action:
         return None
     if result := data_handoff(index, edge, gate, effects):
+        return result
+    if result := mode_dispatch(index, edge, gate, effects) or timer_outlet(index, edge, gate, effects):
         return result
     if result := _received_result(index, edge, gate, title):
         return result
