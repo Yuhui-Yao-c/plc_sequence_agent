@@ -83,10 +83,14 @@ class PhaseTiming:
                          for c in plan['commands']]
         self.participation = [source_condition(c.get('when','TRUE')) for c in plan['commands']]
         self.base_required = {n for expr in [*self.gates.values(), *self.participation] for n in operands(expr)}
-        self.required = self.base_required | {n for d,_ in self.feedback for n in operands(d)}
+        self.required = self.base_required.copy()
+        if not plan.get('process_hold'):
+            self.required.update(n for d, _ in self.feedback for n in operands(d))
         self.other_writers = [[source_condition(w['guard']) if w['complete'] else None
                                for w in c.get('other_writers', ())] for c in plan['commands']]
-        self.concurrent = [guard for group in self.other_writers for guard in group]
+        self.hold_writers = [source_condition(w['guard']) if w['complete'] else None
+                             for w in plan.get('process_hold', {}).get('other_writers', ())]
+        self.concurrent = [guard for group in self.other_writers for guard in group] + self.hold_writers
         self.optional = {n for expr in [*(r for _, r in self.feedback), *self.concurrent] if expr for n in operands(expr)}
 
     def measure(self, frame, a, b, relation):
@@ -98,6 +102,8 @@ class PhaseTiming:
             for role in phases:
                 phases[role] = {'status': status}
             return phases, missing, None
+        if self.plan.get('process_hold') and relation != 'direct':
+            return stop('unobserved_source_exit')
         signals = VisitSignals(frame, b)
         active = []
         for i, predicate in enumerate(self.participation):
@@ -111,7 +117,8 @@ class PhaseTiming:
             if level:
                 active.append(i)
         feedback = [self.feedback[i] for i in active]
-        missing = sorted((self.base_required | {n for d,_ in feedback for n in operands(d)})-frame.columns.keys())
+        if not self.plan.get('process_hold'):
+            missing = sorted((self.base_required | {n for d,_ in feedback for n in operands(d)})-frame.columns.keys())
         if relation != 'direct':
             # A sampled later state cannot date an intermediate write. A unique
             # first hop can support boundaries visible strictly inside the parent.
@@ -129,7 +136,7 @@ class PhaseTiming:
                 phases['before'] = zero(frame, a)
             else:
                 phases['before'] = interval(frame, a, enabled)
-        for guard in (g for i in active for g in self.other_writers[i]):
+        for guard in [g for i in active for g in self.other_writers[i]] + self.hold_writers:
             if guard is None:
                 return stop('owner_unverified')
             for i in range(enabled,b):
@@ -138,6 +145,9 @@ class PhaseTiming:
                     return stop('concurrent_writer')
                 if level is None or any(i in frame.signal_cuts.get(n, ()) for n in operands(guard)):
                     return stop('owner_unverified')
+        if self.plan.get('process_hold'):
+            # The process ends at the observed step change. Device readiness only starts its dwell.
+            return {'action': interval(frame, enabled, b)}, [], None
         completions = []
         terminal_completion = False
         for signal, ready in feedback:

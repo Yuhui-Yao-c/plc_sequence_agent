@@ -3,19 +3,11 @@ import re
 
 from plc_trace.analysis.boundary_logic import TRUE, Expr, combine, compatible, negate, substitute
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, required, operands
+from plc_trace.analysis.process_holds import process_hold
+from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, required, operands, without
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.trace_call_evidence import action_details, action_specs, device_label, named_arguments
-
-
-def without(expr, keys):
-    """Remove only proven conjuncts (never distribute over an alternative path)."""
-    if expr.key() in keys:
-        return TRUE
-    if expr.kind == 'and':
-        return combine('and', *(without(term, keys) for term in expr.args))
-    return expr
 
 
 def capture_boundaries(plan, start, end):
@@ -202,6 +194,18 @@ def source_plan(index, edge, gate, report, effects):
                 remaining=residual.text(), writers=writers, releases=releases, review=sorted(set(review)), phases=[])
     if review:
         return plan
+
+    if not pre and len(post) == 1 and residual == TRUE:
+        term, = post.values()
+        timer = releases.get(term.text(), {})
+        if timer.get('kind') == 'on_delay':
+            hold = process_hold(index, edge, activation, boundary, term, timer, contracts)
+            if hold:
+                plan['process_hold'] = hold
+                plan['done'] = combine('and', done, term).text()
+                plan['after'] = 'TRUE'
+                boundary = combine('and', boundary, term)
+                post.clear()
 
     def add(kind, role, description, start, end):
         plan['phases'].append(dict(id=f'{edge.id}/{role}', kind=kind, role=role, description=description,

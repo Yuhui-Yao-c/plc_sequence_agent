@@ -18,6 +18,17 @@ def bool_test(atom):
     return None
 
 
+def asserted(site):
+    """A source write that assigns a definite Boolean level when its guard holds."""
+    kind = site['kind'].casefold()
+    if kind in ('coil_set', 'coil_reset'):
+        return kind == 'coil_set'
+    value = str(site.get('value', '')).strip().upper()
+    if value in ('TRUE', 'FALSE', 'BOOL#TRUE', 'BOOL#FALSE'):
+        return value.endswith('TRUE')
+    return None
+
+
 def variable_rhs(expr):
     return expr.kind in ('veq', 'vne') and not re.fullmatch(DECIMAL, str(expr.args[1]))
 
@@ -54,6 +65,15 @@ def factor(expr):
     if expr.kind not in ('and', 'or'):
         return expr
     return combine_wiring(expr.kind, *(factor(x) for x in expr.args))
+
+
+def without(expr, keys):
+    """Remove only proven conjuncts, retaining alternative paths intact."""
+    if expr.key() in keys:
+        return TRUE
+    if expr.kind == 'and':
+        return combine('and', *(without(term, keys) for term in expr.args))
+    return expr
 
 
 def required(expr):

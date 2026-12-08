@@ -139,3 +139,98 @@ class StructuralReleaseTests(unittest.TestCase):
         self.assertTrue(all(e['reading']['competing_write'] for e in result))
         two = get('T#0ms')
         self.assertEqual(sum(r.get('reading',{}).get('rule')=='timed_release' for r in two),1)
+
+    def publication(self, *, side=True, repeated=True, outlet='direct', add_ack=False, local_button='HMI_Button8',
+                    conditional=False, extra_work=False, receiver=True):
+        def contact(name, inp, out, negated=False):
+            attrs = f'operand="{name}"' + (' negated="true"' if negated else '')
+            return element('Contact', attrs, incoming(inp)+outgoing(out))
+        def latch(name, port, op='set'):
+            return element('Coil', f'operand="{name}" latch="{op}"', incoming(port))
+        local = contact('SingleCycle',4,12)+latch('StopHere',12)
+        first = rung(1,13,29)
+        if repeated:
+            first = first.replace('</Rung>',local+'</Rung>')
+        publish = contact('Branch',4,9)+latch('Ticket',9 if conditional else 4)
+        if extra_work:
+            publish += latch('LocalData',4)
+        publish += contact('Ticket' if outlet == 'readback' else 'Reply',4,10)
+        step = rung(2,29,47,publish,(4,) if outlet == 'direct' else (10,))
+        if side:
+            step = step.replace('</Rung>',local+'</Rung>')
+        receive = rung(3,47,13,contact('Ticket',4,8,True),(8,))
+        if add_ack:
+            receive = receive.replace('</Rung>',contact(local_button,4,18)+latch('Ticket',18,'reset')+'</Rung>')
+        peer = (rung(4,61,73,contact('Ticket',4,10),(10,))+rung(5,73,61,latch('Ticket',4,'reset')))
+        peer = peer.replace('identifier="Cursor"', 'identifier="Other"') if receiver else ''
+        vars_ = variable('Cursor','INT')+variable('Other','INT')+''.join(variable(n,'BOOL') for n in
+            ('Ticket','Reply','SingleCycle','StopHere','HMI_Button8','LocalData','Branch'))
+        return self.native_program(first+step+receive+peer, vars_)
+
+    def test_only_dispatch_and_unconditional_peer_publication_count_as_other(self):
+        for side in (True, False):
+            report, = self.analyze(self.publication(side=side),29,'cursor')
+            self.assertEqual((report['duty']['kind'], report['classification'], report['reading']['rule']),
+                             ('其它','transition','publish_permission'))
+            self.assertEqual(bool(report['reading']['side_flags']), side)
+        for changes in (dict(outlet='reply'), dict(outlet='readback'), dict(repeated=False), dict(conditional=True),
+                        dict(extra_work=True), dict(receiver=False)):
+            with self.subTest(changes=changes):
+                report, = self.analyze(self.publication(**changes),29,'cursor')
+                self.assertNotEqual(report.get('reading',{}).get('rule'), 'publish_permission')
+
+    def test_receipt_with_a_separate_local_override_retains_the_normal_producer(self):
+        report, = self.analyze(self.publication(add_ack=True),47,'cursor')
+        self.assertEqual((report['duty']['kind'], report['duty']['level']), ('等待','源码逻辑'))
+        ack, = next(iter(report['reading']['acknowledgements'].values()))
+        self.assertEqual(ack['controller'], 'Other')
+        self.assertEqual(ack['local_overrides'][0]['condition'], 'HMI_Button8')
+        for changes in (dict(conditional=True), dict(local_button='Branch'), dict(receiver=False)):
+            report, = self.analyze(self.publication(add_ack=True, **changes),47,'cursor')
+            self.assertNotEqual(report.get('reading',{}).get('rule'), 'peer_ack')
+
+    def test_structured_text_publication_requires_a_literal_boolean(self):
+        ports = declared('Ticket', 'BOOL', '等待气缸') + declared('Choice', 'BOOL', '到位')
+        for value, publish in [('TRUE', True), ('BOOL#FALSE', True), ('Choice', False)]:
+            low = value == 'BOOL#FALSE'
+            peer = ('CASE Peer OF 2: IF ' + ('NOT Ticket' if low else 'Ticket') + ' THEN Peer:=7; END_IF; '
+                    + '7: Ticket:=' + ('TRUE' if low else 'FALSE') + '; Peer:=2; END_CASE;')
+            sender = f'CASE Phase OF 13: Ticket:={value}; Phase:=40; 40: Phase:=13; END_CASE;'
+            xml = project(sender,peer).replace('</globalVars>', ports+'</globalVars>')
+            report, = self.analyze(xml,13)
+            self.assertEqual(report.get('reading',{}).get('rule') == 'publish_permission', publish)
+
+    def test_shared_state_observers_and_record_transfers_are_not_permission_publications(self):
+        ticket = declared('Ticket','BOOL','取料许可')
+        sender = 'CASE Phase OF 13: Ticket:=TRUE; Phase:=40; 40: Phase:=13; END_CASE;'
+        for opposite in ('Peer:=2;', 'Ticket:=TRUE; Ticket:=FALSE; Peer:=2;'):
+            peer = 'CASE Peer OF 2: IF Ticket THEN Peer:=7; END_IF; 7: '+opposite+' END_CASE;'
+            report, = self.analyze(project(sender,peer).replace('</globalVars>',ticket+'</globalVars>'),13)
+            self.assertNotEqual(report.get('reading',{}).get('rule'), 'publish_permission')
+        data = self.publication(side=False)
+        data = data.replace('operand="Ticket"', 'operand="RackA.Occupied"')
+        data = data.replace(operand(47,28).replace('><','>\n<'),
+                            (element('Coil','operand="RackB.Occupied" latch="reset"',incoming(4))+operand(47,28)).replace('><','>\n<'),1)
+        peer = (rung(9,80,90,element('Contact','operand="RackB.Occupied" negated="true"',incoming(4)+outgoing(7)),(7,))
+                +rung(10,90,80,element('Coil','operand="RackB.Occupied" latch="set"',incoming(4))))
+        data = data.replace('</BodyContent>',peer.replace('identifier="Cursor"','identifier="Other"').replace('><','>\n<')+'</BodyContent>')
+        report, = self.analyze(data,29,'cursor')
+        self.assertEqual(report['reading']['rule'], 'signal_handoff')
+
+    def test_peer_can_consume_and_revoke_the_permission_through_a_scalar_comparison(self):
+        def contact(name, inp, out):
+            return element('Contact', f'operand="{name}"', incoming(inp)+outgoing(out))
+        base = self.publication(side=False, receiver=False)
+        base = base.replace('</GlobalVars>', variable('Count','INT') + variable('Limit','INT') + '</GlobalVars>')
+        for require_ticket in (True, False):
+            condition = contact('Ticket',4,8) + operand('Count',10) + operand('Limit',11)
+            condition += block('&gt;=', [('EN',[8 if require_ticket else 4]),('In1',[10]),('In2',[11])], [('',12)])
+            condition += element('Coil','operand="Ticket" latch="reset"', incoming(12))
+            peer = (rung(4,61,73,condition,(8,))+rung(5,73,61)).replace('identifier="Cursor"','identifier="Other"')
+            report, = self.analyze(base.replace('</BodyContent>',peer.replace('><','>\n<')+'</BodyContent>'),29,'cursor')
+            if require_ticket:
+                receipt, = report['reading']['writes'][0]['consumers']
+                self.assertEqual((receipt['controller'], receipt['step']), ('Other',61))
+                self.assertIn('Limit', receipt['guard'])
+            else:
+                self.assertNotEqual(report.get('reading',{}).get('rule'), 'publish_permission')

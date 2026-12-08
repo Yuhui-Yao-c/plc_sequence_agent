@@ -11,7 +11,7 @@ from plc_trace.trace.trace_call_evidence import named_arguments
 
 def structural_wording(index, edge, note, fact):
     """Attach business names after the executable duty and its evidence are fixed."""
-    if not fact or fact['rule'] not in ('stable_feedback', 'peer_change', 'signal_handoff'):
+    if not fact or fact['rule'] not in ('stable_feedback', 'peer_change', 'signal_handoff', 'publish_permission'):
         return None
     wording = []
     def label(signal):

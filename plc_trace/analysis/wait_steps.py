@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 import re
 
 from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
-from plc_trace.analysis.branch_semantics import compare_exits, same_block, symbol_reading
+from plc_trace.analysis.branch_semantics import compare_exits, position, same_block, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, negate, substitute
 from plc_trace.analysis.decision_checks import routing_decision
 from plc_trace.analysis.external_tasks import ExternalTasks
@@ -12,17 +12,18 @@ from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_coverage import coverage_record
 from plc_trace.analysis.phase_contracts import CompletionContracts
 from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_commands, direct_write_description, outlet_reading
-from plc_trace.analysis.operator_routes import production_route
+from plc_trace.analysis.operator_routes import operator_bit, production_route, selector_enable
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.step_duty import DEVICE, Duty, exit_duty, start_duty
-from plc_trace.analysis.step_phases import source_plan, without
+from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.structural_releases import review_structure, structural_reading
-from plc_trace.analysis.wait_conditions import bind, bool_test, factor, leaves, operands, required, wire_tree
+from plc_trace.analysis.wait_conditions import asserted, bind, bool_test, factor, leaves, operands, required, wire_tree, without
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.description.source_readings import drive_reading
 from plc_trace.description.branch_readings import structural_wording
+from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import step_comment_text
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.source.source_format import detect_source_format
@@ -47,16 +48,6 @@ def context(site):
     return (site.get('program'), site['scope'],
             tuple((c['scope'], c['instance'], c['source_line'], c.get('node'), c.get('offset'))
                   for c in site.get('binding', ())))
-
-
-def asserted(effect):
-    kind = effect['kind'].casefold()
-    if kind in ('coil_set', 'coil_reset'):
-        return kind == 'coil_set'
-    value = str(effect.get('value', '')).strip().upper()
-    if value in ('TRUE', 'FALSE', 'BOOL#TRUE', 'BOOL#FALSE'):
-        return value.endswith('TRUE')
-    return None
 
 
 def contact_paths(expr):
@@ -399,12 +390,32 @@ class WaitIndex:
                    and implies_at(self.guards[p.id], source_condition(w['guard']), edge.channel, p.start)
                    for w in setters) for p in entries):
             return []
-        if any(w['level'] is None or (w['level'] is False and w['controller'].casefold() == edge.channel)
-               for w in writes):
+        if any(w['level'] is None for w in writes):
+            return []
+        overrides = []
+        for w in writes:
+            if w['level'] or w['controller'].casefold() != edge.channel:
+                continue
+            if (not w['guard_complete'] or w['step'] != edge.start or not same_block(w['source'], edge.site)
+                    or position(w['source']) <= position(edge.site) or not self.releases.owns_coils(name, writes)):
+                return []
+            control = factor(substitute(source_condition(w['guard']), edge.channel, edge.start))
+            enable = selector_enable(self, edge)
+            button = without(control, {enable.key(), *required(enable)})
+            if (button.kind != 'signal' or combine('and', enable, button).key() != control.key()
+                    or not operator_bit(self, button.args[0], edge.site, r'\b(button|override|bypass)\d*\b|按钮|旁路', read_only=True)):
+                return []
+            overrides.append(dict(condition=button.text(), source=w['source']))
+        if overrides and not all(any(s['step'] == p.start and same_block(s['source'], p.site)
+                                     and position(s['source']) < position(p.site)
+                                     and implies_at(self.guards[p.id], source_condition(s['guard']), edge.channel, p.start)
+                                     for s in setters) for p in entries):
             return []
         readers = {r.channel for r in self.possible_readers[key, True]}
-        return [dict(w, requests=[s for s in setters if s['step'] in {p.start for p in entries}])
-                for w in writes if w['level'] is False and w['guard_complete'] and w['controller'].casefold() in readers]
+        return [dict(w, requests=[s for s in setters if s['step'] in {p.start for p in entries}],
+                     **({'local_overrides': overrides} if overrides else {}))
+                for w in writes if w['level'] is False and w['guard_complete']
+                and w['controller'].casefold() != edge.channel and w['controller'].casefold() in readers]
 
     def analyze(self, channel, step):
         edges = self.index.outgoing[channel, step]
@@ -526,8 +537,15 @@ class WaitIndex:
                     report['review_reasons'] = [r for r in report['review_reasons']
                                                 if r not in ('unclassified_call', 'wait_or_entry_check_undetermined')]
                     report['evidence'].append('source_bound_completion')
+                    if hold := plan.get('process_hold'):
+                        report['reading'] = dict(rule='maintained_operation', kind='动作', text=plan['phases'][0]['description'],
+                            basis='本步持续驱动机构，本步就绪反馈使能工艺定时，下一步对同组请求换向',
+                            timer=hold['timer'], release=hold['release'], successor=hold['successor'], source=plan['source'])
+                        if note and plan['phases'][0]['description'] == action_text(note, f'{name}={step}'):
+                            report['reading']['wording_refs'] = [dict(text=note, line=edge.site['source_line'], source='本写点网段')]
+                        report['review_reasons'] = [r for r in report['review_reasons'] if r != 'incomplete_guard']
             structure, structural = structural_reading(self, edge, gate, effects, common)
-            if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff')
+            if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff', 'publish_permission')
                     and report['classification'] == 'wait'):
                 # An established peer/timer release carries stronger evidence than
                 # the accounting convention for the local flag writes.
@@ -540,7 +558,7 @@ class WaitIndex:
                 fact = fact or structural
                 if fact:
                     report['reading'] = fact
-                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination', 'signal_handoff', 'dispatch_only')
+                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination', 'signal_handoff', 'publish_permission', 'dispatch_only')
                                                 else {'等待': 'wait', '动作': 'action', '其它': 'decision'}[fact['kind']])
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':

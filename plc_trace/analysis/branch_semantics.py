@@ -4,8 +4,7 @@ import re
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, substitute
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, operands, required
-from plc_trace.analysis.step_phases import without
+from plc_trace.analysis.wait_conditions import bool_test, factor, leaves, operands, required, without
 from plc_trace.source.source_expressions import source_condition
 
 

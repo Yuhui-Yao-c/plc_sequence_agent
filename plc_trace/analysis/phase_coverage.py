@@ -24,6 +24,8 @@ def coverage_record(channel, step, exit):
         verdict, reason = '已拆分', '动作反馈及独立放行均已绑定'
     elif reasons:
         verdict, reason = '拆分待核', '、'.join(reasons)
+    elif plan.get('process_hold'):
+        verdict, reason = '持续动作', fact['basis']
     elif feedback:
         if plan.get('remaining') != 'TRUE':
             verdict, reason = '附加门控待核', '已绑定本步反馈，其余门控是否构成独立等待尚无证明'
@@ -36,6 +38,8 @@ def coverage_record(channel, step, exit):
         reason = fact['basis'] + '。设备回执 ' + '、'.join(t['accepted'] for t in fact['tasks'])
     elif requests:
         verdict, reason = '仅动作边界', fact['basis']
+    elif fact.get('rule') == 'publish_permission':
+        verdict, reason = '发布许可', fact['basis']
     elif exit['classification'] == 'decision':
         verdict, reason = '逻辑判断', exit['duty']['basis']
     elif fact.get('kind') == '等待':

@@ -337,13 +337,21 @@ def outlet_reading(index, edge, gate, roles, effects, common, note, has_action):
     if cleanup_only and (result := _external_mode(index, edge, gate, title, common)):
         return result
     acks = [r for r in roles if r['required'] and r.get('ack_release')]
-    if acks and cleanup_only:
+    overrides = {v['condition'] for r in acks for w in r['ack_release'] for v in w.get('local_overrides', ())}
+    override_only = (overrides and all(data['kind'] in ('coil_set', 'coil_reset') and s.get('guard_complete')
+                     and any(source_condition(mode).key() in required(control) for mode in overrides)
+                     for s, control, data in effects))
+    if acks and (cleanup_only or override_only):
         acknowledgements = {r['condition']: r['ack_release'] for r in acks}
         peers = '、'.join(dict.fromkeys(w['controller'] for ws in acknowledgements.values() for w in ws))
         purpose = title.removeprefix('等待')
         text = ('等待' + purpose + '，' if purpose else '等待') + peers + '复位' + '、'.join(
             bool_test(a)[0] for a in required(gate).values() if a.text() in acknowledgements)
-        return reading('peer_ack', '等待', text, '本线程在前步置位请求，对端有读取和复位写点，出口要求该请求复位',
+        if overrides:
+            subject = title if title.startswith('等待') else '等待交接请求复位'
+            text = subject + '（对端应答或本侧面板复位）'
+        return reading('peer_ack', '等待', text, '本线程在前步置位请求，对端有读取和复位写点，出口要求该请求复位'
+                       + ('。本侧另有条件复位 ' + '、'.join(sorted(overrides)) if overrides else ''),
                        acknowledgements=acknowledgements, source=source_location(edge.site))
     # The same conjunct can be necessary on both sides of a previous write,
     # even if a sibling operand (e.g. a rising contact) is symbolically retained.

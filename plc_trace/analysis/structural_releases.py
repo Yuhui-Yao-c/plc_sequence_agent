@@ -1,10 +1,12 @@
 """Evidence at a concrete write: dispatch, producers, and temporal dependencies."""
-from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, negate
+from collections import defaultdict
+
+from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine, negate, substitute
 from plc_trace.analysis.branch_semantics import position, same_block, source_location
 from plc_trace.analysis.decision_checks import dispatch_keys, terms
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.phase_releases import positive_preset, zero_preset
-from plc_trace.analysis.wait_conditions import bool_test, leaves, required
+from plc_trace.analysis.wait_conditions import asserted, bool_test, factor, leaves, required
 from plc_trace.source.source_expressions import source_condition
 
 
@@ -98,6 +100,99 @@ def timed_feedback(index, edge, name, effects):
     return dict(d, signal=name, exclusive=exclusive, activations=active)
 
 
+def post_write_flag(index, edge, site, control, target):
+    """A repeated local coil on a mode branch after a step write, with no say in that write."""
+    if (site.get('negated') or site.get('coil_edge', 'none') != 'none'
+            or index.scan.input_addresses.get(target.casefold()) or index.external_tasks.ports.port(target, 'send')
+            or index.external_tasks.ports.outputs.get(target.casefold())):
+        return None
+    def extra_guard(write, source, guard):
+        if not write.complete or not same_block(source, write.site) or position(source) <= position(write.site):
+            return None
+        release = index.guards[write.id]
+        gate = factor(substitute(guard, write.channel, write.start))
+        for term in terms(gate, 'and'):
+            if bool_test(term) and term.key() not in required(release) and combine('and', release, term).key() == gate.key():
+                return term
+        return None
+
+    mode = extra_guard(edge, site, control)
+    if not mode:
+        return None
+    for writer in index.writers[target.casefold()]:
+        if (writer['controller'].casefold() != edge.channel or writer['step'] == edge.start
+                or writer['operation'] != site['kind'] or writer['level'] is not asserted(site)
+                or not writer['guard_complete']):
+            continue
+        for other in index.index.outgoing.get((edge.channel, writer['step']), ()):
+            if other.body != edge.body:
+                continue
+            peer = extra_guard(other, writer['source'], source_condition(writer['guard']))
+            if peer and peer.key() == mode.key():
+                return dict(signal=target, when=mode.text(), source=source_location(site),
+                            matching_write=other.id, matching_coil=writer['source'])
+    return None
+
+
+def permission_consumers(index, edge, write):
+    tag, level = write['signal'].casefold(), write['level']
+    literal = source_condition(write['signal'])
+    lit = literal.key() if level else negate(literal).key()
+    readers = defaultdict(list)
+    for ident in write['readers']:
+        other = index.index.writes[ident]
+        if any(a.key() == lit for a in leaves(index.guards[ident])):
+            readers[other.channel, other.site['scope']].append(other)
+    def location(source):
+        return source['scope'], source['source_line'], source.get('node'), source.get('offset')
+    writers = [w for w in index.writers[tag] if w['controller'].casefold() in index.independent_cursors]
+    local = {location(w['source']) for w in writers if w['controller'].casefold() == edge.channel}
+    receipts = {}
+    for writer in writers:
+        site = writer['source']
+        if location(site) in local:
+            continue
+        if writer['level'] is level or writer['level'] is None:
+            return []
+        peer = writer['controller'].casefold()
+        reads = readers.get((peer, site['scope']))
+        if writer['guard_complete'] and reads:
+            receipts[location(site)] = dict(controller=writer['controller'], step=writer['step'],
+                reads=sorted(e.id for e in reads), revoke=site, guard=writer['guard'])
+    # A scalar comparator on the receiver's coil can be wired in parallel to its step write.
+    # It is sufficient for this receipt when that coil itself requires the published level.
+    for site, _ in index.releases.coils.get(tag, ()):
+        if site['command'] == ('coil_set' if level else 'coil_reset') and location(site) not in local:
+            return []
+    for exits in readers.values():
+        for other in exits:
+            for site, guard in index.releases.comparison_coils.get((other.channel, other.start), ()):
+                if (location(site) in receipts or site.get('negated') or site.get('coil_edge', 'none') != 'none'
+                        or site['command'] != ('coil_reset' if level else 'coil_set') or other.site.get('binding')
+                        or (site['scope'], site['network']) != (other.site['scope'], other.site.get('network'))
+                        or index.address(site['arguments'], site).casefold() != tag or lit not in required(guard)):
+                    continue
+                receipts[location(site)] = dict(controller=index.channels[other.channel], step=other.start,
+                    reads=[other.id], revoke=source_location(site), guard=guard.text())
+    return list(receipts.values())
+
+
+def published_permissions(index, edge, writes):
+    """Require a peer that reads the published level and can revoke it. Preserve record handovers."""
+    members = defaultdict(set)
+    result = []
+    for write in writes:
+        _, dot, member = write['signal'].casefold().rpartition('.')
+        if dot:
+            members[member].add(write['level'])
+        consumers = permission_consumers(index, edge, write)
+        if not consumers:
+            return []
+        result.append(dict(write, consumers=consumers))
+    # Clearing one record's field and asserting its counterpart transfers state between objects.
+    return [] if any(len(levels) > 1 for levels in members.values()) else result
+
+
 def structural_reading(index, edge, gate, effects, common):
     """Return observations separately from a business classification supported by them."""
     state = edge.channel, edge.start
@@ -150,9 +245,10 @@ def structural_reading(index, edge, gate, effects, common):
     dispatch.update(key for key in required(prefix) if index.selector_uses.get((edge.body, key), set()) - {edge.start})
     contacts = [atom for term in terms(gate, 'and') if term.key() not in dispatch for atom in leaves(term)]
     writes = [(site, control, data) for site, control, data in effects if data['role'] != 'timer']
-    if any(data['kind'] not in ('coil_set', 'coil_reset') for _, _, data in writes):
+    literal_writes = any(data['kind'] not in ('coil_set', 'coil_reset') for _, _, data in writes)
+    if any(data['role'] != 'signal_write' or asserted(site) is None for site, _, data in writes):
         return structure, None
-    pure = []
+    pure, side = [], []
     for site, control, data in writes:
         tag = data['target']
         if (not site.get('guard_complete') or site.get('negated') or not same_block(site,edge.site)
@@ -161,11 +257,22 @@ def structural_reading(index, edge, gate, effects, common):
             break
         readers = [w.id for w in index.handoff_consumers.get(tag.casefold(), ()) if w.channel != edge.channel]
         if not readers:
+            if not contacts and (flag := post_write_flag(index, edge, site, control, tag)):
+                side.append(flag)
+                continue
             break
-        pure.append(dict(signal=tag, level=data['kind'] == 'coil_set', source=source_location(site),
+        pure.append(dict(signal=tag, level=asserted(site), source=source_location(site),
                          guard=control.text(), precedes=position(site) < position(edge.site),
                          enabled_on_exit=implies_at(gate, control, *state), readers=sorted(set(readers))))
-    if len(pure) == len(writes):
+    if (pure and not contacts and len(pure) + len(side) == len(writes) == len(effects)
+            and all(w['enabled_on_exit'] and w['precedes'] for w in pure)
+            and all(site.get('coil_edge', 'none') == 'none' for site, _, _ in writes)
+            and len({w['signal'].casefold() for w in pure}) == len(pure)
+            and (published := published_permissions(index, edge, pure))):
+        return fact('publish_permission', '其它', '发布顺控许可',
+                    '本步在写步前发布许可，对端有对应电平的读取和撤销写点，写步只需顺控使能',
+                    writes=published, side_flags=side)
+    if not literal_writes and len(pure) == len(writes):
         entries = index.index.incoming.get(state, ())
         changes = [change for atom in needed.values() if atom.key() not in dispatch
                    and (change := peer_change(index, edge, atom, entries))]

@@ -2,7 +2,7 @@
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import BoundarySyntaxError, combine, integer, negate
+from plc_trace.analysis.boundary_logic import FALSE, BoundarySyntaxError, combine, integer, negate
 from plc_trace.analysis.fb_transport import bound_expr
 from plc_trace.analysis.wait_conditions import bind, leaves, operands, required
 from plc_trace.capture.step_discovery import fixed_path
@@ -59,6 +59,49 @@ class CompletionContracts:
             root = re.split(r'[.\[]', member, 1)[0]
             if root in actuals and any(r['command'].casefold() in ('coil_set','coil_reset','coil_write','move_write') for r in rows):
                 yield bound_expr(constant_indices(rows[0]['arguments'], actuals), actuals)
+
+    def maintained_requests(self, site, address):
+        """Resolve retained SET/RESET pairs selected by read-only call inputs, across all writable actuals."""
+        kind = site['kind'].casefold()
+        units = self.scan.units.get(kind, ())
+        if len(units) != 1 or kind in self.scan.ambiguous_units or kind in self.opaque_bodies:
+            return {}
+        unit, = units
+        actuals = named_arguments(site['target'])
+        result, objects = {}, set()
+        for member, rows in self.definitions.get(kind, {}).items():
+            root = re.split(r'[.\[]', member, 1)[0]
+            if root not in actuals or self.scan.directions.get((unit, root)) != {'inoutvars'}:
+                continue
+            ops = {r['command'].casefold() for r in rows}
+            if member != root and ops & {'coil_set', 'coil_reset', 'coil_write', 'move_write'}:
+                objects.add(address(actuals[root]).casefold())
+            if not {'coil_set', 'coil_reset'} <= ops:
+                continue
+            if len(rows) != 2 or any(not r.get('guard_complete') or not r.get('definition_guard')
+                                    or r.get('negated') or r.get('coil_edge', 'none') != 'none' for r in rows):
+                return {}
+            selected = []
+            for row in rows:
+                guard = source_condition(row['definition_guard'])
+                if any(n.casefold() != 'en' and (n.casefold() not in actuals or
+                       self.scan.directions.get((unit, n.casefold())) != {'inputvars'}) for n in operands(guard)):
+                    return {}
+                try:
+                    when = bind(bind_call_guard(guard, {**actuals, 'en': 'TRUE'}), address)
+                except (BoundarySyntaxError, ValueError):
+                    return {}
+                if when != FALSE:
+                    selected.append((row, when))
+            if len(selected) != 1:
+                return {}
+            row, when = selected[0]
+            tag = address(bound_expr(row['arguments'], actuals))
+            if not fixed_path(tag) or tag.casefold() in result:
+                return {}
+            result[tag.casefold()] = dict(signal=tag, object=address(actuals[root]), level=row['command'].casefold() == 'coil_set',
+                                          when=when.text(), scope=row['scope'], line=row['source_line'])
+        return result if {r['object'].casefold() for r in result.values()} == objects else {}
 
     def computed_completion(self, kind, unit, root, rows, actuals, address, result):
         """Follow the callee's selected request and its corresponding sensor proof."""
