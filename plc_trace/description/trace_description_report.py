@@ -257,6 +257,8 @@ def annotation_evidence_text(info):
             lines.append('回执未满足时的旁路条件 '+fact['without_feedback'])
         for route in fact.get('alternatives', ()) if fact.get('rule') == 'external_task' else ():
             lines.append(f"候选写点 {route['write']}，{route['guard']}" + _location(route['source']))
+        if witness := fact.get('shared_selector_write'):
+            lines.append(f"相邻写点 {witness} 与本写点共用步号选择前的使能 {fact['operating_enable']}")
         if original := fact.get('original'):
             if 'write' in fact:
                 lines.append(f"原注「{original}」，该出口实际写入 {fact['write']}")

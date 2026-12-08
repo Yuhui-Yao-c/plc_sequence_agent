@@ -520,6 +520,8 @@ class ControlIndex:
 
     def __init__(self, wanted, templates, types, recover_st=None, collect_dispatch=False, collect_calls=False):
         self.collect_calls = collect_calls
+        self.other_step_uses = set()
+        self.selector_enables = {}
         self.recover_st = recover_st
         self.collect_dispatch = collect_dispatch
         self.dispatches = {}
@@ -659,6 +661,11 @@ class ControlIndex:
                  'phase_aliases': [bound_expr(output[1], actuals)] if 'done' in params else [],
                  'phase_target': bound_expr(params.get('position', ('', ''))[1], actuals)})
 
+    def _account_work(self, gate, target, program):
+        self.other_step_uses.update((a.args[0].casefold(), a.args[1], program) for a in comparisons(gate)
+                                    if a.kind == 'eq' and a.args[0].casefold() in self.wanted
+                                    and a.args[0].casefold() != target.casefold())
+
     def _st(self, code, site, outer, actuals, read_only):
         def target(lhs):
             return '' if _root(lhs) in read_only else bound_expr(lhs, actuals)
@@ -668,7 +675,7 @@ class ControlIndex:
         # has no state writer and cannot contribute either notes or effects.
         candidates = {target(m[1]).casefold() for m in _ASSIGN.finditer(code)}
         candidates &= self.wanted
-        if not candidates and not self.collect_dispatch:
+        if not candidates and not self.collect_dispatch and not self.collect_calls:
             return set()
         parser = STParser(code, condition_parser=source_condition, strict=False, retain_source=True)
         grade = 'plcopen_structured_st'
@@ -680,12 +687,23 @@ class ControlIndex:
             statements = parser.staged_writes(parser.statements, same_type)
         except ERRORS as exc:
             self._issue('unsupported_st', candidates, site, str(exc))
+            if self.collect_calls:
+                # An incomplete body cannot exclude additional work selected by these cursors.
+                for match in _NAME.finditer(' '.join(parser.ts)):
+                    key = bound_expr(symbol(match[0]), actuals).casefold()
+                    if key in self.wanted:
+                        self.other_step_uses.add((key, None, site.program))
             if self.recover_st is None:
                 return set()
             statements = self.recover_st(code, parser, exc)
             if not statements:
                 return set()
             grade = 'plcopen_partial_st_body'
+
+        if self.collect_calls:
+            for guard, literal_target in parser.guarded_operations():
+                self._account_work(combine_wiring('and', outer, _bound_guard(guard, actuals)),
+                                   target(literal_target) if literal_target else '', site.program)
 
         entries = []
         states = set()
@@ -761,6 +779,8 @@ class ControlIndex:
                      outer, actuals, read_only)
             return
         wire = EvidenceWire(body, self.templates, self.output_models)
+        if self.collect_calls:
+            self._ladder_work(body, wire, actuals, outer, program)
         known = defaultdict(set)
         state_writers = defaultdict(dict)
         writes = []
@@ -878,6 +898,10 @@ class ControlIndex:
                             if source_id:
                                 state_writers[state][site.node] = source_id
                                 known[site.network].add(state)
+                                selectors = [ref for name, val, ref, _ in site.selector_ports if (name.casefold(), val) == state]
+                                if self.collect_calls and len(selectors) == 1:
+                                    en = pin(wire.nodes[selectors[0]], 'inputVariables', 'EN')
+                                    self.selector_enables[source_id] = _bound_guard(wire.cp(en, TRUE), actuals).text()
                 elif value:
                     writes.append((site, gate, target, bound_value, matched, command, wired))
         # Only the executable state network admits local writes. An
@@ -890,6 +914,50 @@ class ControlIndex:
                 ident = self._write(state, target, value, site, gate, command)
                 if exits := wire.exit_sources(wired, state_writers[state]):
                     self.command_exits[ident] = exits
+
+    def _ladder_work(self, body, wire, actuals, outer, program):
+        """Count step-selected writes even in a separate network with no cursor writer."""
+        selectors = defaultdict(set)
+        unknown = set()
+        for node, network, _, _ in _networks(body):
+            kind, typ = tag(node), node.get('typeName', '').upper()
+            if kind in ('inVariable', 'contact') or kind == 'block' and typ in _COMPARATORS:
+                try:
+                    control = wire.resolve(node.get('localId'))
+                    selectors[network].update(comparisons(_bound_guard(control, actuals)))
+                except ERRORS:
+                    pass
+                continue
+            if kind not in ('block', 'coil', 'outVariable', 'inOutVariable'):
+                continue
+            allowed = ''
+            try:
+                if kind in ('outVariable', 'inOutVariable'):
+                    refs = connections(node)
+                    if len(refs) == 1 and wire.nodes.get(refs[0][0]) is not None:
+                        driver = wire.nodes[refs[0][0]]
+                        if driver.get('typeName', '').upper() == 'MOVE' and own_expr(node) in wire.targets(driver):
+                            continue  # The actual MOVE below accounts for this sink.
+                if kind == 'block':
+                    cp = pin(node, 'inputVariables', 'EN')
+                    if cp is None:
+                        cp = pin(node, 'inputVariables', 'Execute')
+                    if cp is None:
+                        cp = pin(node, 'inputVariables', 'IN')
+                    if typ == 'MOVE':
+                        data = [p for p in pins(node, 'inputVariables') if p.get('formalParameter', '').upper() != 'EN']
+                        targets = wire.targets(node)
+                        if len(targets) == len(data) == 1 and integer(wire.value(data[0])) is not None:
+                            allowed = bound_expr(targets[0], actuals)
+                else:
+                    cp = node
+                gate = combine_wiring('and', outer, _bound_guard(wire.cp(cp), actuals))
+                self._account_work(gate, allowed, program)
+            except ERRORS:
+                unknown.add(network)
+        for network in unknown:
+            for atom in selectors[network]:
+                self._account_work(atom, '', program)
 
     def _call(self, node, wire, site, parent, read_only, outer, active, options):
         actuals, ambiguous = bindings(node, wire)

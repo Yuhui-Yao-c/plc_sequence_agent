@@ -235,6 +235,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             required = required_cursors(source_condition(item['guard'])) & others
             site['co_cursors'] = sorted({resolve(peer, item).name.casefold() for peer in required})
         if on_transition is not None:
+            if item['source_id'] in ci.selector_enables:
+                site['selector_enable'] = ci.selector_enables[item['source_id']]
             on_transition(candidate.name, item['from'], item['to'], {
                 **site, 'selector': names[key], 'source_id': item['source_id'], **({'exit_timers': item['exit_timers']} if item.get('exit_timers') else {}), **{k: item[k] for k in ('body', 'network', 'node', 'write_value',
                                                  'condition_symbols', 'output_dependencies', 'offset', 'frames', 'selector_ports', 'operating_guard', 'commit', 'selectors')}})
@@ -256,6 +258,8 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             for other, value in constrained_states(source_condition(item['guard']), waited):
                 peer = resolve(other, item).name
                 result.possible_links.append((candidate.name, item['from'], peer, value, 'waits_for_child', site))
+    for key, step, program in ci.other_step_uses:
+        resolve(key, {'program': program}).other_step_work.add(step)
     if on_register_write:
         # A numeric I/O register may also be nominated by its readback comparison.
         # Keep the state-qualified write alongside its register identity.

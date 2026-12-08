@@ -121,6 +121,8 @@ class WaitIndex:
         self.index = BranchIndex(writes, unknown, entries)
         self.issues = discovery.issues
         self.channels = {k: c.name for k, c in discovery.candidates.items() if c.edges}
+        self.other_step_work = {(key, step) for key, candidate in discovery.candidates.items()
+                                for step in candidate.other_step_work}
         # Mode/register writes selected by a production step do not make the register a peer sequencer.
         self.independent_cursors = {edge.channel for edge in self.index.writes.values() if gate_known(edge) and
             (edge.dispatch or (not edge.site.get('co_cursors') and any(next_edge.body == edge.body
@@ -132,12 +134,18 @@ class WaitIndex:
         self.possible_readers = defaultdict(list)
         self.handoff_consumers = defaultdict(list)
         self.selector_uses = defaultdict(set)
+        self.dispatch_enables = defaultdict(set)
         self.protocols = {}
         for edge in self.index.writes.values():
             gate = self.bound(edge.site, edge.channel, use_selector=True)
             gate = factor(substitute(gate, self.channels.get(edge.channel, edge.channel), edge.start))
             self.guards[edge.id] = gate
             full = gate_known(edge)
+            prefix = edge.site.get('selector_enable') or edge.site.get('operating_guard')
+            if prefix and not edge.site.get('binding'):
+                enable = factor(self.bound(dict(edge.site, guard=prefix), edge.channel))
+                if enable != TRUE:
+                    self.dispatch_enables[edge.body, enable.key()].add(edge.id)
             deps = edge.site.get('dependencies', ())
             comparisons_only = bool(deps) and all(d['kind'] == 'scalar_relation' for d in deps)
             if full or comparisons_only:
@@ -545,7 +553,7 @@ class WaitIndex:
                             report['reading']['wording_refs'] = [dict(text=note, line=edge.site['source_line'], source='本写点网段')]
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'incomplete_guard']
             structure, structural = structural_reading(self, edge, gate, effects, common)
-            if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff', 'publish_permission')
+            if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff', 'publish_permission', 'cursor_advance')
                     and report['classification'] == 'wait'):
                 # An established peer/timer release carries stronger evidence than
                 # the accounting convention for the local flag writes.
@@ -554,11 +562,12 @@ class WaitIndex:
             if structure:
                 report['structure'] = structure
             if not report.get('phase_plan', {}).get('phases'):
-                fact = outlet_reading(self, edge, gate, roles, effects, common, note, has_action)
+                fact = (structural if structural and structural['rule'] == 'cursor_advance'
+                        else outlet_reading(self, edge, gate, roles, effects, common, note, has_action))
                 fact = fact or structural
                 if fact:
                     report['reading'] = fact
-                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination', 'signal_handoff', 'publish_permission', 'dispatch_only')
+                    report['classification'] = ('transition' if fact['rule'] in ('data_handoff', 'direct_transition', 'literal_destination', 'signal_handoff', 'publish_permission', 'dispatch_only', 'cursor_advance')
                                                 else {'等待': 'wait', '动作': 'action', '其它': 'decision'}[fact['kind']])
                     report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
                     if fact['rule'] == 'data_handoff':
@@ -600,9 +609,11 @@ class WaitIndex:
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
             # Source verdict is final before a heading is used to clarify wording.
+            if fact.get('rule') == 'cursor_advance' and note:
+                fact['original'] = note
             if plan and plan['phases']:
                 display = bound_axis_reading(self, edge, note, plan)
-            elif report['classification'] == 'transition' and gate == TRUE and not effects:
+            elif report['classification'] == 'transition' and gate == TRUE and not effects and fact.get('rule') != 'cursor_advance':
                 display = direct_write_description(edge, note)
             else:
                 display = structural_wording(self, edge, note, report.get('reading'))

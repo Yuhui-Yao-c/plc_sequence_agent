@@ -328,7 +328,7 @@ class ActionBranchTests(unittest.TestCase):
         sampled = {(r[8], r[9]): dict(zip(rows[1], r)) for r in rows[2:] if (r[8], r[9]) in raw}
         for end in (30, 40):
             row = sampled['Phase=10', f'Phase={end}']
-            self.assertEqual((row['动作描述'], row['描述来源'], raw['Phase=10', f'Phase={end}']['发生次数']), ('夹具夹紧', '注释', 1))
+            self.assertEqual((row['动作描述'], row['描述来源'], raw['Phase=10', f'Phase={end}']['发生次数']), ('直接转至20步', '源码逻辑', 1))
             self.assertIn('10-夹具夹紧', row['证据链'])
         for end in (70, 80):
             row = sampled['Phase=50', f'Phase={end}']
@@ -403,7 +403,8 @@ class ActionBranchTests(unittest.TestCase):
             ('Phase=110', 'Phase=120', 10, 1, 1), ('Phase=120', 'Phase=140', 30, 1, 1)})
         self.assertEqual(len(pair(110, 120)), 1)
         self.assertIn('10 → 20 → 100 → 110', pair(10, 110)[0][14])
-        self.assertEqual(pair(10, 110)[0][4:6], (None, None))
+        self.assertEqual(pair(10, 110)[0][3:7], ('其它', '直接转至20步', '源码逻辑', 20))
+        self.assertIsNone(pair(10, 110)[0][13])
         self.assertIn('Trace 观测', pair(10, 110)[0][15])
         for a, b in ((10, 20), (20, 100), (20, 200), (100, 110)):
             self.assertEqual([r[6] for r in pair(a, b)], [None])

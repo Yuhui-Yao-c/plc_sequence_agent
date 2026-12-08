@@ -137,6 +137,8 @@ class Candidate:
     name: str
     sites: dict = field(default_factory=dict)
     effects: dict = field(default_factory=dict)
+    # Steps selecting additional work, including instructions outside the write network.
+    other_step_work: set = field(default_factory=set)
     edges: set = field(default_factory=set)
     links: dict = field(default_factory=dict)
     reasons: set = field(default_factory=set)

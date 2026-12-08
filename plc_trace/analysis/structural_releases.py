@@ -193,6 +193,34 @@ def published_permissions(index, edge, writes):
     return [] if any(len(levels) > 1 for levels in members.values()) else result
 
 
+def cursor_advance(index, edge, gate):
+    """Prove a literal cursor write with no step-specific release or secondary operation."""
+    site = edge.site
+    if ((edge.channel, edge.start) in index.other_step_work or (edge.channel, None) in index.other_step_work
+            or site.get('kind') == 'plcopen_partial_st_body'
+            or any(site.get(k) for k in ('dependencies', 'output_dependencies', 'exit_timers', 'binding', 'commit'))):
+        return None
+    detail = dict(write=edge.end, operating_enable=gate.text(), source=source_location(site))
+    basis = '本步仅写入后继步号'
+    if gate != TRUE:
+        shared = index.dispatch_enables.get((edge.body, gate.key()), ())
+        adjacent = (*index.index.incoming[edge.channel, edge.start], *index.index.outgoing[edge.channel, edge.end])
+        witness = next((e for e in adjacent if e.id != edge.id and e.body == edge.body and e.id in shared), None)
+        if edge.id not in shared or not witness:
+            return None
+        for term in terms(gate, 'and'):
+            test = bool_test(term)
+            if not test:
+                return None
+            signal = test[0].casefold()
+            if (signal in index.scan.input_addresses or index.external_tasks.ports.port(test[0], 'reply')
+                    or any(w['controller'].casefold() != edge.channel for w in index.writers.get(signal, ()))):
+                return None
+        detail['shared_selector_write'] = witness.id
+        basis += '，写步沿用步号选择前的公共运行使能'
+    return dict(rule='cursor_advance', kind='其它', text=f'直接转至{edge.end}步', basis=basis, **detail)
+
+
 def structural_reading(index, edge, gate, effects, common):
     """Return observations separately from a business classification supported by them."""
     state = edge.channel, edge.start
@@ -238,6 +266,8 @@ def structural_reading(index, edge, gate, effects, common):
             return fact('timed_release','等待','等待定时放行 '+labels,'此写点必经本步使能的正预置 TON 输出', delays=delays, competing_write=conflict)
     if conflict or not edge.guard_known or len(index.index.outgoing[state]) != 1:
         return structure, None
+    if not effects and not structure and (advance := cursor_advance(index, edge, gate)):
+        return structure, advance
     dispatch = dispatch_keys(index, edge, common)
     # A pre-selector contact also used by another step as its whole dispatch
     # enable is structural evidence for accounting, including after an unknown entry.

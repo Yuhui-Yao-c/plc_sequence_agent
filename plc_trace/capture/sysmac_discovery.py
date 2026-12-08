@@ -410,6 +410,16 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             kind = binding.type_of(lhs, unit) if unit else None
             return bool(kind and kind.upper() in INTEGER_BOUNDS and kind == binding.type_of(rhs, unit))
         statements = parser.staged_writes(parser.statements, same_type) if block['flow_complete'] else parser.statements
+        if include_scalar_writes:
+            if not block['flow_complete'] or omissions:
+                for var in regions:
+                    for row, _ in records(var, block['scope'], {}):
+                        row.other_step_work.add(None)
+            for control, target in parser.guarded_operations():
+                for atom in comparisons(combine('and', outer, control)):
+                    if atom.kind == 'eq' and atom.args[0].casefold() != target.casefold():
+                        for row, _ in records(atom.args[0], block['scope'], {}):
+                            row.other_step_work.add(atom.args[1])
         pure_cursor = sole_cursor_section(parser) if on_transition is None and block['flow_complete'] and not omissions else None
         # A request is consumed by this body if it reads a Boolean input and explicitly
         # clears it. Look at parsed expressions, including edge-trigger input assignments.
@@ -571,6 +581,10 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                                 transition.setdefault('independent_entry', {
                                     'scope': bound['scope'], 'source_line': bound['source_line'],
                                     'st_line': bound.get('st_line'), 'value': value})
+
+    for scope, var, step in model.get('other_step_uses', ()):
+        for row, _ in records(var, scope, {}):
+            row.other_step_work.add(step)
 
     for args in native_st.values():
         on_transition(*args)

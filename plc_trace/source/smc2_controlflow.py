@@ -124,6 +124,7 @@ COMMENT_STEP=re.compile(r'^\s*(?:步\s*)?(\d+)\s*(?:[-—:：>]|步)',re.I)
 
 def collect_smc2(source, *, include_effects=False):
     commands = []
+    other_step_uses = set()
     from plc_trace.analysis.successor_graph import STParser,WireError,st_tokens
     transitions=[];blockers=[];observations=[];states=[];diagnostics=[];warnings=['SMC2 grid evidence is a local source model, not runtime/CT equivalence.'];meta={};seen_states=set();events=[];stage_rows=[];opaque_writers=[]
     def add_state(var,val,kind,loc,node,comment='',operator='='):
@@ -166,6 +167,7 @@ def collect_smc2(source, *, include_effects=False):
     for loc in iter_networks(source,meta):
         net=loc['net'];comment=str(net.get('CMT','')).strip();nodes=net['CLs'];grid=Grid(net)
         compared=defaultdict(set)
+        first_transition = len(transitions)
         for i,node in enumerate(nodes):
             cmp=comparison(node)
             if cmp is not None:
@@ -202,7 +204,12 @@ def collect_smc2(source, *, include_effects=False):
                     v=symbol(m.group(1));vars_.add(v);n=integer(m.group(2))
                     if n is not None:add_state(v,n,'st_assignment',loc,node.get('Ix',i),comment)
                 try:
-                    parser=STParser(code);parser.seq();external=grid.trace_gate(i)
+                    parser=STParser(code, retain_source=include_effects);parser.seq();external=grid.trace_gate(i)
+                    if include_effects:
+                        for control, target in parser.guarded_operations():
+                            other_step_uses.update((loc['entry'], a.args[0], a.args[1])
+                                for a in comparisons(combine('and', external, control))
+                                if a.kind == 'eq' and a.args[0].casefold() != target.casefold())
                     for v,dest,guard,pos,rhs in parser.writes:
                         for atom in comparisons(guard):
                             if atom.kind=='eq':add_state(atom.args[0],atom.args[1],'st_comparison',loc,node.get('Ix',i),comment)
@@ -210,9 +217,28 @@ def collect_smc2(source, *, include_effects=False):
                              'smc2_embedded_st_guard',[f"IST:{node.get('Ix',i)}",f'token:{pos}'],comment)
                     observations.extend({**a,'scope':loc['entry'],'source':'SMC2_IST_assignment'} for a in parser.actions)
                 except (GridError,WireError,BoundarySyntaxError) as ex:
+                    if include_effects:
+                        other_step_uses.update((loc['entry'], symbol(m[1]), integer(m[3])) for m in COMPARE_RE.finditer(clean)
+                                               if m[2] == '=' and integer(m[3]) is not None)
+                        other_step_uses.update((loc['entry'], symbol(m[1]), None) for m in
+                                               re.finditer(rf'\bCASE\s+({IDENT})\s+OF\b', clean, re.I))
                     for v in vars_:block(v,loc,node.get('Ix',i),'unsupported_embedded_ST:'+str(ex))
                     if vars_:warnings.append(f"{loc['entry']}:{loc['network']}: {ex}")
         if include_effects:
+            moves = [cell for cell in nodes if cell.get('__type') == 'F' and cell.get('Name', '').upper() == 'MOVE']
+            simple = (len(moves) == 1 and set(parameters(moves[0], 'Out')) == {'OUT'}
+                      and all(cell is moves[0] or cell.get('__type') == 'LD' or comparison(cell) is not None for cell in nodes))
+            target = parameters(moves[0], 'Out').get('OUT', '').casefold() if simple else ''
+            literal = integer(parameters(moves[0], 'In').get('IN')) if simple else None
+            other_step_uses.update((loc['entry'], var, step) for var, values in compared.items()
+                                   for step in values if literal is None or var.casefold() != target or step == literal)
+            for rel in transitions[first_transition:]:
+                selectors = [i for i, cell in enumerate(nodes) if comparison(cell) == Expr('eq', (rel['variable'], rel['from']))]
+                if len(selectors) == 1:
+                    try:
+                        rel['selector_enable'] = grid.trace_gate(selectors[0]).text()
+                    except (GridError, BoundarySyntaxError):
+                        pass
             for i, cell in enumerate(nodes):
                 kind = cell.get('__type')
                 if kind not in ('ST', 'FB'):
@@ -246,6 +272,7 @@ def collect_smc2(source, *, include_effects=False):
         for var in sorted({r['variable'] for r in states}):
             blockers.append({'scope':'<unparsed>','binding_scope':'','variable':var,'from':None,'reason':'unparsed_JSON_may_hide_writer'})
     return {'native_commands':commands,'transitions':transitions,'blockers':blockers,'observations':observations,'warnings':warnings,
+            'other_step_uses':sorted(other_step_uses, key=lambda x: (x[0], x[1], x[2] is None, x[2])),
             'state_observations':states,'comment_state_diagnostics':diagnostics,
             'stage_records':stage_rows,'stage_events':events,'smc2_audit':meta,
             'summary':{'bodies':meta['networks'],'transitions':len(transitions),'blockers':len(blockers),

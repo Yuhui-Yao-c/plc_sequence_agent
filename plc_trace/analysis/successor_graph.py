@@ -198,12 +198,23 @@ class STParser:
         self.dispatch_conditions = {}
         self.arm_conditions = {}
         self.call_guards = {}
+        self.additional_controls = []
         self.frames = {}  # statement offset -> enclosing (kind, decision, arm, selector)
         tokens = list(_st_tokens_with_spans(s)) if retain_source else []
         self.spans = [span for _, span in tokens]
         self.ts = [token for token, _ in tokens] if retain_source else st_tokens(s)
         self.i=0;self.writes=[];self.actions=[];self.skipped=[]
         self.condition_parser=condition_parser or parse
+
+    def guarded_operations(self):
+        """Only a literal assignment can be the sole operation of a direct step."""
+        for lhs, rhs, guard, _, _ in self.statements:
+            number = integer(rhs)
+            self_write = any(a.kind == 'eq' and a.args[0].casefold() == lhs.casefold() and a.args[1] == number
+                             for a in comparisons(guard))
+            yield guard, lhs if number is not None and not self_write else ''
+        for guard in self.additional_controls:
+            yield guard, ''
 
     def operating_condition(self, offset, selector):
         for kind, decision, _, name in reversed(self.frames.get(offset, ())):
@@ -335,11 +346,22 @@ class STParser:
                     self.seq(combine('and',guard,negate(seen)),('END_CASE',),True,self.branch_note(note),frames + (('case', decision, position, var),))
                 self.pop('END_CASE')
             elif self.is_('FOR','WHILE','REPEAT','JMP','RETURN','EXIT','CONTINUE','GOTO'):
+                if self.source is not None:
+                    self.additional_controls.append(guard)
                 # RETURN blocks: statements after it are unreachable this scan;
                 # extracting them would fabricate linear transitions (v9.11).
                 raise WireError('ST unsupported flow '+self.pop())
             else:
                 begin=self.i;stmt=self.until(';')
+                # A Boolean assignment or a call input can use the step comparison
+                # directly, outside any IF/CASE. Tokens exclude comments and strings.
+                if self.source is not None and ' = ' in stmt:
+                    for pos in range(begin + 1, self.i - 2):
+                        if self.ts[pos] == '=':
+                            left, right = self.ts[pos-1], self.ts[pos+1]
+                            for name, value in ((left, right), (right, left)):
+                                if re.fullmatch(IDENT, name) and (number := integer(value)) is not None:
+                                    self.additional_controls.append(combine('and', guard, Expr('eq', (name, number))))
                 good_lhs=':=' in stmt and re.fullmatch(IDENT,symbol(stmt.split(':=',1)[0]))
                 if not good_lhs:
                     if self.strict:
@@ -354,6 +376,8 @@ class STParser:
                     else:reason='st_opaque_statement_may_write_state'
                     if self.source is not None and reason == 'st_call_may_write_state':
                         self.call_guards[self.spans[begin][0]] = guard
+                    if self.source is not None:
+                        self.additional_controls.append(guard)
                     self.skipped.append({'token':begin,'reason':reason,'stmt':stmt[:200]})
                     continue
                 lhs=symbol(stmt.split(':=',1)[0]);rhs=stmt.split(':=',1)[1].strip()

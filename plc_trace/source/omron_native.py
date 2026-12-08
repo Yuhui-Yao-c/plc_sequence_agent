@@ -416,6 +416,29 @@ def _coil_contracts(unit,required_atoms):
     return result
 
 
+def _sole_move_target(wire):
+    """Account for the whole rung, including independent parallel instructions."""
+    target = None
+    for node in wire.nodes:
+        role = kind(node)
+        if role == 'DataSink':
+            if target is not None:
+                return '', None
+            target = node.get('identifier', '')
+        elif role == 'Block':
+            if node.get('instanceName') or node.get('typeName', '').upper() not in ('=', 'EQ', '==', 'MOVE'):
+                return '', None
+        elif role not in ('LeftPowerRail', 'RightPowerRail', 'Contact', 'DataSource', 'Comment'):
+            return '', None
+    moves = [n for n in wire.nodes if n.get('typeName', '').upper() == 'MOVE']
+    if len(moves) != 1 or not target or wire.duplicates or wire.targets(moves[0]) != [symbol(target)]:
+        return '', None
+    try:
+        return symbol(target).casefold(), integer(wire.value(pin(moves[0], 'IN')))
+    except (NativeWireError, ValueError):
+        return '', None
+
+
 def collect_native(source, *, instance_types=(), include_scalar_writes=False):
     """One streaming pass; every rung is indexed without using a name filter."""
     from plc_trace.analysis.successor_graph import STParser, WireError, st_tokens
@@ -423,6 +446,7 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
     from plc_trace.source.native_timed_outputs import output_wires
     timed_outputs = []
     instance_uses = Counter()
+    other_step_uses = set()
     contracts=_output_contracts(source)
     command_records=[];diagnostics=[];warnings=[];inline_slices=[];source_predicates={};temporal_dependencies=[];stats=Counter();types=Counter();seen_states=set()
     unsupported=[];discovery=[];units=set();state_bindings={};opaque_targets=[];range_writes=[];instance_calls=[]
@@ -789,6 +813,10 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
                     'node':node,'start':anchor,'command':cmd,'arguments':args,
                     'guard':g.text() if g is not None else '', 'guard_complete':g is not None,
                     'issue':issue,'path':[wire.node_id(x) for x in up],'comment':comment, **definition})
+        if include_scalar_writes and compared:
+            target, literal = _sole_move_target(wire)
+            other_step_uses.update((scope, var, step) for var, values in compared.items()
+                                   for step in values if literal is None or var.casefold() != target or step == literal)
         for transition in transitions[first_transition:]:
             anchors = [node for var, value, node, _ in transition['selector_ports']
                        if var.casefold() == transition['variable'].casefold() and value == transition['from']]
@@ -830,6 +858,7 @@ def collect_native(source, *, instance_types=(), include_scalar_writes=False):
         'native_partial_transitions':partial,'native_inline_slices':inline_slices,
         'source_predicates':source_predicates,'temporal_dependencies':temporal_dependencies,'native_rung_inventory':discovery,
         'timed_outputs':timed_outputs, 'range_writes':range_writes, 'native_fb_calls':instance_calls, 'scalar_sinks':scalar_sinks, 'raw_move_sites':raw_move_sites,
+        'other_step_uses':sorted(other_step_uses),
         'native_parse_audit':{'format':'omron_iec61131_10','counts':dict(stats),'object_types':dict(types),
             'bodycontent_audit':body_audit,
             'health':'parsed_with_explicit_limits','no_pattern_applied_during_parse':True,
