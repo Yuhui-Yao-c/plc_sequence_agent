@@ -169,6 +169,20 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        for timer in fact.get('timed_inputs', ()):
+            order = timer['order']
+            visibility = ''
+            if order['relation'] == 'task_order':
+                producer, consumer = order['producer'][0], order['consumer'][0]
+                visibility = f"。{producer['task']} 任务调用序号 {producer['order']} 写、{consumer['order']} 读"
+                if order['min_task_boundaries']:
+                    visibility += '，本次新值最早下轮可读'
+            elif order['relation'] == 'independent_tasks':
+                visibility = '。跨任务读写，先后待核'
+            lines.append(f"{timer['input']} → {timer['instance']}.Q → {timer['signal']}"
+                         f"〔XML行{timer['line']}，预置 {timer['preset']}〕" + visibility)
+            for pin in timer['field_inputs']:
+                lines.append(f"现场输入 {pin['signal']}〔XML行{pin['mapping_line']}〕")
         if fact.get('rule') == 'retained_release':
             lines.append('关联写点见 XML 行 ' + '、'.join(map(str, fact['related_lines'])))
         if fact.get('rule') == 'production_with_bypass':

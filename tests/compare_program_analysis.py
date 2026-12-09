@@ -37,7 +37,8 @@ def signature(row, inverse, *, realign=False):
         for c in row['commands']:
             yield (symbol(c['instance']), symbol(c['target']), symbol(c['feedback']),
                    predicate(c['enable']), c['source_line'], c['required_at_write'], c['when_incomplete'],
-                   tuple((p['method'], p.get('contract'), tuple(map(symbol,p.get('terminal_paths',())))) for p in c['proof']))
+                   tuple((p['method'], p.get('contract'), tuple(map(symbol,p.get('terminal_paths',())))) for p in c['proof']),
+                   evidence(c.get('dispatch_order', [])))
 
     def evidence(value):
         # Compare the new paths by their actual endpoints and guards. A declared
@@ -55,6 +56,8 @@ def signature(row, inverse, *, realign=False):
         return value
 
     return dict(
+        schedule=evidence(row.get('tasks', [])),
+        timed_inputs=evidence(row.get('timed_inputs', [])),
         retained=evidence(row.get('retained_signals', [])),
         competing=evidence(row.get('competing_stores', [])),
         checks=evidence(row.get('release_checks', [])),

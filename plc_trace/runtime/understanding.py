@@ -3,6 +3,7 @@ import csv
 import json
 import sys
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,6 +13,7 @@ from plc_trace.source.ir.exits import analysis_report, exit_facts
 from plc_trace.runtime.workflow import _check_output_location, fingerprint, lock_run_dir, pipeline_fingerprint
 from plc_trace.runtime.run_layout import LEGACY_DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
 from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
+from plc_trace.trace.branch_visits import first_writes
 from plc_trace.trace.wait_observations import Observations
 from plc_trace.trace.phase_replay import build_phase_report
 
@@ -126,9 +128,14 @@ def run(args):
             recordings = []
             if trace:
                 print('逐次核对采样边界、对端步序与已采集的条件', file=sys.stderr, flush=True)
+                @lru_cache(maxsize=1024)
+                def resolve_first(key):
+                    _, outcomes = index.index.project([key])
+                    return first_writes(outcomes[key])
+
                 with (stage/'wait_observations.jsonl').open('w', encoding='utf-8') as stream:
                     replay = Observations(steps, lambda event: stream.write(json.dumps(event, ensure_ascii=False,
-                                          allow_nan=False, separators=(',', ':')) + '\n'), index.trace_aliases())
+                                          allow_nan=False, separators=(',', ':')) + '\n'), index.trace_aliases(), resolve_first)
                     recordings = replay.run(trace, args.sample_interval_ms)
             plans = {edge.write.id: edge.report['phase_plan'] for step in steps for edge in step.exits
                      if edge.report.get('phase_plan')}

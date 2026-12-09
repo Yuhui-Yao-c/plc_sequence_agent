@@ -1,11 +1,13 @@
 """Evidence for the first source write of each observed visit; never allocate parent dwell to it."""
 from collections import Counter, defaultdict
+import json
 from itertools import pairwise
 
 from plc_trace.analysis.step_phases import without
 from plc_trace.analysis.wait_conditions import factor, operands, required, truth
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.phase_replay import association
+from plc_trace.trace.exchange_observations import ExchangeObservations
 from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.wait_observations import RecordingReader
 
@@ -36,7 +38,7 @@ def route_difference(origin):
 
 
 class BranchVisits(RecordingReader):
-    def __init__(self, outcomes, profiles, aliases, blocked=(), step_kinds=None):
+    def __init__(self, outcomes, profiles, aliases, blocked=(), step_kinds=None, program_exits=None):
         self.first = {}
         self.gates = {}
         self.channels = set()
@@ -47,6 +49,8 @@ class BranchVisits(RecordingReader):
         self.support = defaultdict(Counter)
         self.external = {}
         self.external_samples = {}
+        self.exchanges = {}
+        self.exchange_samples = {}
         self.device_steps = {key for key, step in (step_kinds or {}).items()
                              if any((e.get('reading') or {}).get('rule') == 'external_task'
                                     for e in step.get('exit_kinds', {}).values())}
@@ -55,6 +59,13 @@ class BranchVisits(RecordingReader):
             if (key[0], None) in blocked or key[:2] in blocked:
                 first = ()
             self.first[key] = first
+            if len(first) == 1 and program_exits:
+                outlet = program_exits.get(first[0], {})
+                replay = ExchangeObservations(outlet.get('retained_signals', ()))
+                if replay.routes:
+                    self.exchanges[key] = replay
+                    self.channels.add(key[0])
+                    self.wanted.update(replay.tags)
             start = f'{key[0]}={key[1]}'
             if start in self.device_steps and first:
                 facts = step_kinds[start]['exit_kinds']
@@ -84,6 +95,9 @@ class BranchVisits(RecordingReader):
                 key = name.casefold(), start, end
                 if start == end or i in frame.cuts or frame.times[i] <= frame.times[i-1]:
                     continue
+                if key in self.exchanges:
+                    self.exchange_samples[(*key, str(recording), frame.indices[i])] = (
+                        self.exchanges[key].observe(frame, name, i))
                 if key in self.external and (result := self.external[key].observe(frame, i)):
                     self.external_samples[(*key, str(recording), frame.indices[i])] = result
                 if key not in self.gates:
@@ -118,8 +132,12 @@ class BranchVisits(RecordingReader):
             else:
                 kind, ident, proof = '分支待辨', '', ''
         self.counts[key][kind] += 1
-        result = self.external_samples.get((*key, str(row.get('采集ID') or '1'), row['样本索引'])) if row.get('计时状态') == '完整' else None
+        ref = (*key, str(row.get('采集ID') or '1'), row['样本索引'])
+        complete = row.get('计时状态') == '完整'
+        result = self.external_samples.get(ref) if complete else None
+        exchange = self.exchange_samples.get(ref) if complete else None
         route = UNKNOWN if f'{key[0]}={key[1]}' in self.device_steps else ''
         return {'首写点依据': kind, '首写点': ident, '判别信号': proof,
+                '请求回执采样': json.dumps(exchange, ensure_ascii=False, separators=(',', ':')) if exchange else '',
                 '设备任务放行': result['route'] if result else route,
                 '设备放行依据': (result['write']+' '+ '、'.join(f'{k}={v}' for k,v in sorted(result['values'].items()))) if result else ''}

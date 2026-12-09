@@ -175,6 +175,28 @@ class StateTypes:
             nodes = list(base) if base is not None else ()
         return True
 
+    def external_instance(self, path, scope, expected):
+        """Unambiguous scalar or fixed array cell with no overriding local type definition."""
+        key = expected.casefold()
+        match = _MEMBER.fullmatch(path.casefold())
+        if (not match or key in self.block_types or key in self.aliases
+                or not self.valid_actual(path, scope)):
+            return None
+        nodes = self.locals.get(scope, {}).get(match[1], self.globals.get(match[1], ()))
+        if len(nodes) != 1:
+            return None
+        node, = nodes
+        if tag(node.getparent().getparent().getparent()) not in INSTANCE_STORAGE | {'globalVars'}:
+            return None
+        for _ in range(match[2].count('[')):
+            base = node.find('{*}baseType')
+            if tag(node) != 'array' or base is None or len(base) != 1:
+                return None
+            node = base[0]
+        if tag(node) == 'derived' and node.get('name', '').casefold() == key:
+            return node
+        return None
+
     def resolve(self, variable, scope):
         """Follow concrete storage through arrays, structs and declared FB instances."""
         fields = [_MEMBER.fullmatch(part) for part in variable.casefold().split('.')]

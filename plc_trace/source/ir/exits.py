@@ -11,7 +11,8 @@ from math import prod
 from plc_trace.analysis.boundary_logic import combine, compatible, substitute
 from plc_trace.analysis.branch_semantics import position, same_block
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.wait_conditions import bool_test, leaves, operands, truth
+from plc_trace.analysis.wait_conditions import bool_test, leaves, operands, required, truth
+from plc_trace.source.source_expressions import source_condition
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,38 @@ def _instrument(commands, cases, conditions, candidates):
     return result
 
 
+def _command_order(model, site, command, contacts):
+    """A new result may require a later cycle. A high level can predate the request."""
+    for proof in command['proof']:
+        if not proof.get('program'):
+            continue
+        order = model.order_between(site, proof)
+        feedback = command['feedback'].casefold()
+        if feedback in contacts:
+            reverse = model.order_between(proof, site)
+            order.update(feedback_required_level=contacts[feedback],
+                         return_min_task_boundaries=reverse['min_task_boundaries'],
+                         fresh_feedback_proven=False)
+        yield order
+
+
+def _inspect_route(inspect, flow):
+    def add(expression, purpose):
+        if expression:
+            for name in operands(source_condition(expression)):
+                inspect.setdefault(name, purpose)
+    for source in flow['requests']:
+        for bypass in source['bypasses']:
+            add(bypass['selector'], 'request_bypass')
+    for route in flow['exchanges']:
+        inspect[route['reply']] = 'candidate_reply'
+        for arm in route['alternatives']:
+            if arm['kind'] == 'contact':
+                inspect.setdefault(arm['signal'], 'alternative_release')
+            for port in ('IN', 'EN'):
+                add(arm.get('inputs', {}).get(port), 'alternative_release')
+
+
 def exit_facts(index, edge, report):
     site = edge.site
     model = index.actuators.program
@@ -185,19 +218,28 @@ def exit_facts(index, edge, report):
             cmd.update(instance=matching[0]['instance'], feedback=matching[0]['feedback'])
         elif '=' in cmd['instance']:
             cmd['instance'] = ''
+    contacts = {t[0].casefold():t[1] for atom in required(index.guards[edge.id]).values()
+                if (t := bool_test(atom))}
+    for command in commands:
+        command['dispatch_order'] = list(_command_order(model, site, command, contacts))
     retained = report.get('retained_signals', [])
+    delays = report.get('timed_inputs', [])
     inspect = _instrument(commands, cases, conditions, candidates)
+    for path in delays:
+        inspect.setdefault(path['signal'], 'timer_output')
+        for pin in path['field_inputs']:
+            inspect.setdefault(pin['signal'], 'timer_field_input')
     for flow in retained:
         inspect.setdefault(flow['signal'], 'retained_request')
-        for route in flow['exchanges']:
-            inspect[route['reply']] = 'candidate_reply'
+        _inspect_route(inspect, flow)
     return dict(channel=edge.channel, start=edge.start, end=edge.end, source=report['source'],
                 tasks=model.schedule(site.get('program') or site['scope']), guard=report['guard'],
                 complete=report['guard_complete'], classification=report['classification'],
+                evidence=report.get('evidence', []),
                 duty=report['duty'], commands=commands, completion_contracts=bindings,
                 conditions=conditions, port_candidates=candidates, activation_cases=cases,
                 competing_stores=report.get('competing_stores', []),
-                inspect_signals=inspect, retained_signals=retained,
+                inspect_signals=inspect, retained_signals=retained, timed_inputs=delays,
                 release_checks=index.retained.by_request.get(edge.id, []),
                 writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'])
                         for e in report['compatible_effects'] if e['role']=='signal_write'],
@@ -247,6 +289,10 @@ def analysis_report(index, exits):
     contracts = actuators.libraries.audit
     quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
                    retained_signals=dict(Counter(f['status'] for f in flows)),
+                   timed_inputs=dict(Counter(p['status'] for e in exits.values() for p in e['timed_inputs'])),
+                   timed_wait_exits=sum('timed_field_release' in e.get('evidence', ()) for e in exits.values()),
+                   command_orders=dict(Counter(o['relation'] for e in exits.values()
+                                       for c in e['commands'] for o in c['dispatch_order'])),
                    competing_store_exits=sum(bool(r.get('competing_stores')) for r in exits.values()),
                    mapped_exchange_candidates=sum(len(f['exchanges']) for f in flows),
                    library_interfaces=dict(Counter(c['status'] for c in contracts)),

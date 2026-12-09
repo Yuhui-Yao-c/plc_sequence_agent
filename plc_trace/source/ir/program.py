@@ -37,13 +37,16 @@ class Program:
         self.definitions = {}
 
     def load(self, root):
-        for task in root.iter('{*}task'):
+        for number, task in enumerate(root.iter('{*}task')):
             if not is_task_declaration(task):
                 continue
             record = task_declaration(task)
             for order, unit in enumerate(record['pou_instances']):
-                program = (unit['type_name'] or unit['name']).casefold()
-                self.tasks[program].append(dict(task=record['name'], period_ms=record['period_ms'],
+                program = (unit['type_name'] or unit['name']).strip().casefold()
+                if not program:
+                    continue
+                self.tasks[program].append(dict(task=record['name'], task_id=number, scope=record['scope'],
+                    period_ms=record['period_ms'],
                     priority=record['priority'], order=order, source_line=task.sourceline))
         for mapping in root.iter('{*}Mapping'):
             parent = mapping.getparent()
@@ -62,6 +65,39 @@ class Program:
 
     def schedule(self, program):
         return self.tasks.get(program.rpartition('::')[2].casefold(), [])
+
+    def order_between(self, first, second):
+        """Earliest visibility of a new value, assuming both sites execute.
+
+        A cyclic task supplies order between its root calls. A period or a
+        priority alone says nothing about the relative phase of two tasks.
+        Only operations lowered in one ST fragment supply sub-call order.
+        """
+        left, right = (self.schedule(s.get('program') or '') for s in (first, second))
+        relation, boundaries = 'unregistered', None
+        if len(left) > 1 or len(right) > 1:
+            relation = 'ambiguous_schedule'
+        elif left and right:
+            a, b = left[0], right[0]
+            if a['task_id'] != b['task_id']:
+                relation = 'independent_tasks'
+            elif a['period_ms'] is None:
+                relation = 'non_cyclic_or_unknown'
+            elif a['order'] != b['order']:
+                boundaries = int(a['order'] > b['order'])
+                relation = 'task_order'
+            elif (first.get('fragment') is not None and first['fragment'] == second.get('fragment')
+                  and 'ordinal' in first and 'ordinal' in second and first['ordinal'] != second['ordinal']):
+                relation = 'st_order'
+                if first['ordinal'] < second['ordinal']:
+                    boundaries = 0
+                elif first['scope'] == first['program']:
+                    # A callable action may run more than once per task.
+                    boundaries = 1
+            else:
+                relation = 'intra_program_unknown'
+        return dict(relation=relation, min_task_boundaries=boundaries,
+                    producer=left, consumer=right)
 
     def physical_pair(self, output, feedback):
         lines = []

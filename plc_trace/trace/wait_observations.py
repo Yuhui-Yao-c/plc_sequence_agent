@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 from plc_trace.analysis.wait_conditions import leaves, operands, truth
+from plc_trace.trace.exchange_observations import ExchangeObservations
 from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.trace_to_pairs import (
     INTEGER_TYPES, NS_PER_MS, _find_tables, _prepare_parts, _sample_period, _specified_period, recording_rows,
@@ -225,13 +226,15 @@ class RecordingReader:
 
 
 class Observations(RecordingReader):
-    def __init__(self, steps, emit, aliases=None):
+    def __init__(self, steps, emit, aliases=None, first_writes=None):
         self.steps = defaultdict(dict)
         self.totals = {}
         self.emit = emit
         self.recordings = []
         self.aliases = aliases or {}
         self.external = {}
+        self.exchanges = {}
+        self.first_writes = first_writes
         for step in steps:
             self.steps[step.channel][step.value] = step
             self.totals[step.channel, step.value] = dict(recordings_with_channel=0, segments=0,
@@ -242,6 +245,13 @@ class Observations(RecordingReader):
         for step in steps:
             self.wanted.update(step.report['signal_writers'])
             self.wanted.update(step.report['peer_controllers'])
+            if not step.report['unresolved_exits']:
+                for e in step.exits:
+                    replay = ExchangeObservations(e.report.get('retained_signals', ()))
+                    if replay.routes:
+                        self.exchanges[e.write.id] = replay
+                        self.wanted.update(replay.tags)
+                        self.totals[step.channel,step.value]['exchange_counts'] = Counter()
             facts = {e.write.id: e.report.get('reading') for e in step.exits}
             if any(f and f.get('rule') == 'external_task' for f in facts.values()):
                 self.totals[step.channel,step.value]['device_release_counts'] = Counter()
@@ -299,6 +309,12 @@ class Observations(RecordingReader):
                         gates[0]['release_fully_sampled']):
                     total['observed_condition_waits'] += 1
         device = {}
+        if 'exchange_counts' in total and not (left or right):
+            writes = (self.first_writes((step.channel.casefold(), step.value, dest)) if self.first_writes
+                      else [e.write.id for e in step.exits if e.write.end == dest])
+            if len(writes) == 1 and (replay := self.exchanges.get(writes[0])):
+                device['exchange_samples'] = replay.observe(frame, step.channel, end)
+                total['exchange_counts'].update(s['status'] for s in device['exchange_samples'])
         if not right and 'device_release_counts' in total:
             releases = self.external.get((step.channel, step.value, dest))
             result = (releases.observe(frame, end) if releases and not left and not step.report['unresolved_exits']

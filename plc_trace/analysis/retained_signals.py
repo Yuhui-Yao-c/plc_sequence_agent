@@ -152,7 +152,9 @@ class RetainedSignals:
                 test = bool_test(atom)
                 if test and fixed_path(test[0]) and (edge.channel, test[0].casefold(), test[1]) in requests:
                     queries.append((edge, *test))
-        self.storage.read(root, index, {name.casefold() for _,name,_ in queries})
+        contacts = {t[0].casefold() for gate in index.guards.values() for atom in leaves(gate)
+                    if (t := bool_test(atom)) and fixed_path(t[0])}
+        self.storage.read(root, index, {name.casefold() for _,name,_ in queries}, contacts)
         for edge, name, level in queries:
             record = self._resolve(index, edge, name, level)
             if record:
@@ -250,7 +252,13 @@ class RetainedSignals:
                 gaps.add('continuous_release')
             if access['kind'] in ('indexed_write','unresolved_fragment','address_taken','call_argument'):
                 gaps.add(access['kind'])
-        replies = self._routes(index, key, level, extra, sources)
+        order = index.actuators.program.order_between
+        for peer in peers:
+            locations = [index.index.writes[r].site if isinstance(r, str) else r for r in peer['reads']]
+            peer['request_to_read'] = [dict(request=s['exit'], read=n,
+                **order(s['writer']['source'], reader)) for s in sources for n, reader in enumerate(locations)]
+            peer['release_to_check'] = order(peer['writer']['source'], edge.site)
+        replies = self._routes(index, key, level, extra, sources, edge)
         if replies:
             gaps.add('external_semantics_unverified')
             if any(r['alternatives'] for r in replies):
@@ -266,7 +274,7 @@ class RetainedSignals:
                     status='peer_release' if peers and not gaps else 'candidate',
                     observation=edge.id, visibility='program_order_only')
 
-    def _routes(self, index, key, level, extra, sources):
+    def _routes(self, index, key, level, extra, sources, edge):
         """Link addresses by actual reset wiring, never by equal array indices."""
         routes = []
         out = [c for c in self.storage.copies.get(key, ()) if c['direction']=='publish']
@@ -293,7 +301,34 @@ class RetainedSignals:
                                     for c in inp)]
                 alternatives = [a for a in access['arms'] if a != arm]
                 inactive = all(_inactive(s, reply, arm['level']) for s in sources)
+                order = index.actuators.program.order_between
+                stages = dict(reset_to_check=order(access, edge.site))
+                # No Cartesian product of unrelated copies. Keep each possible
+                # binding, but only compose the unique publish/sample route.
+                if len(out) == len(inp) == 1:
+                    stages.update(request_to_publish=[dict(request=s['exit'],
+                        **order(s['writer']['source'], out[0])) for s in sources],
+                        publish_to_sample=order(out[0], inp[0]), sample_to_reset=order(inp[0], access))
+                reasons = ['external_response_not_identified']
+                if any(s['bypasses'] for s in sources):
+                    reasons.append('request_bypass')
+                if any(s['writer']['guard_complete'] is False for s in sources):
+                    reasons.append('unresolved_request_enable')
+                if any(relation['min_task_boundaries'] is None
+                       for group in stages.values() for relation in (group if isinstance(group, list) else [group])):
+                    reasons.append('incomplete_stage_order')
+                if alternatives:
+                    reasons.append('alternative_reset')
+                if other:
+                    reasons.append('multiple_reply_accesses')
+                if not inactive:
+                    reasons.append('preexisting_reply_possible')
+                if len(out) != 1 or len(inp) != 1:
+                    reasons.append('ambiguous_transport')
+                if any(c['guard'] != 'TRUE' for c in out + inp):
+                    reasons.append('conditional_transfer')
                 routes.append(dict(outbound=out, inbound=inp, reply=arm['signal'], reply_level=arm['level'],
+                                   stage_order=stages, freshness_gaps=reasons,
                                    reset_line=access['line'], alternatives=alternatives, other_accesses=other,
                                    series=arm.get('series',''),
                                    inactive_required_on_request=inactive,

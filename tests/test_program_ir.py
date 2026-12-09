@@ -290,6 +290,11 @@ class ProgramIRTests(unittest.TestCase):
         item, = [e for e in doc['exits'].values() if e['start']==8]
         self.assertEqual(item['tasks'][0]['period_ms'],4)
         self.assertEqual(item['commands'][0]['proof'][0]['task'][0]['task'],'Fast')
+        order, = item['commands'][0]['dispatch_order']
+        self.assertEqual(order['relation'], 'independent_tasks')
+        self.assertIsNone(order['min_task_boundaries'])
+        self.assertIsNone(order['return_min_task_boundaries'])
+        self.assertFalse(order['fresh_feedback_proven'])
         self.assertEqual(set(doc['exits']),set(data['phase_coverage']))
         (self.root/'program_analysis.json').unlink()
         write_index(self.source,self.root,self.root/'source_branch_index.json')

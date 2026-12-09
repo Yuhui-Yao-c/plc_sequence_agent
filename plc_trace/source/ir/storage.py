@@ -8,11 +8,12 @@ import re
 
 from plc_trace.analysis.boundary_logic import Expr, TRUE, symbol
 from plc_trace.analysis.successor_graph import connections, own_expr, pin, pins, tag
-from plc_trace.analysis.wait_conditions import bind, bool_test
+from plc_trace.analysis.wait_conditions import bind, bool_test, operands
 from plc_trace.capture.extract_step_variables import _executable_text
 from plc_trace.capture.step_discovery import fixed_path, loop_may_write, _storage_region
 from plc_trace.source.ir.program import first_line
 from plc_trace.source.ir.structured import Lowering
+from plc_trace.source.source_expressions import source_condition
 from plc_trace.source.plcopen_trace_control import (
     ERRORS, EvidenceWire, _bodies, _marked_output, _program, _root, _scope,
 )
@@ -74,9 +75,11 @@ class Storage:
         self.addresses = {}
         self.copies = defaultdict(list)
         self.watched = set()
+        self.output_calls = defaultdict(list)
+        self.action_calls = defaultdict(list)
 
-    def read(self, root, index, signals):
-        if not signals:
+    def read(self, root, index, signals, contacts=()):
+        if not signals and not contacts:
             return
         self.watched.update(signals)
         types = index.plcopen_types
@@ -88,13 +91,46 @@ class Storage:
         fragments, ladders = [], []
         for unit in root.iter('{*}pou', '{*}action', '{*}method'):
             scope = _scope(unit)
-            site = dict(scope=scope, program=_program(unit, scope))
+            site = dict(scope=scope, program=_program(unit, scope),
+                        unit=unit.get('pouType', tag(unit)).casefold())
             for body in _bodies(unit):
                 if tag(body) == 'ST':
                     fragments.append((next(iter(body), body), site, None))
                 else:
                     ladders.append((body, site))
                     fragments.extend((n, site, body) for n in body.iter('{*}STCode'))
+        # Prefilter only. An actual binding always comes from the lowered call.
+        targets = {_root(name) for name in contacts}
+        for node, site, _ in fragments:
+            source = node.text or ''
+            if '=>' not in source:
+                continue
+            code = ''.join(_executable_text(source, keep_positions=True))
+            for raw in re.findall(r'\bQ\s*=>\s*(\w+)', code, re.I):
+                name = index.address(raw, site).casefold()
+                if _root(name) in targets:
+                    self.watched.add(name)
+        if not self.watched:
+            return
+        for body, site in ladders:
+            if site['unit'] != 'program':
+                continue
+            wire = None
+            for node in body.iterchildren('{*}block'):
+                if node.get('instanceName'):
+                    continue
+                name = (node.get('typeName') or '').casefold()
+                if not name or not any((n.text or '').casefold() == 'action'
+                                       for n in node.iter('{*}CallType')):
+                    continue
+                wire = wire or EvidenceWire(body, {}, {})
+                try:
+                    enable = wire.cp(pin(node, 'inputVariables', 'EN'), TRUE)
+                    unconditional = enable == TRUE and not wire.duplicate_ids
+                except ERRORS:
+                    unconditional = False
+                self.action_calls[site['program'], name].append(
+                    dict(line=node.sourceline, node=node.get('localId'), unconditional=unconditional))
         # Direct reset contacts can reveal another bank, with unrelated subscripts.
         # Visit it even when its producer occurred earlier in the document.
         visited = set()
@@ -122,13 +158,16 @@ class Storage:
                 if tag(node) == 'inVariable':
                     self._pointers(own_expr(node), site, node.sourceline, index.address, roots)
                 else:
+                    instance = node.get('instanceName')
+                    if instance and _root(index.address(symbol(instance), site)) in roots:
+                        self._write(index.address(symbol(instance), site), site, node.sourceline, 'invocation')
                     for section in ('outputVariables', 'inOutVariables'):
                         for p in pins(node, section):
                             raw = own_expr(p)
                             if raw and _root(index.address(symbol(raw), site)) in roots:
                                 self._write(index.address(symbol(raw), site), site, node.sourceline, 'block_write')
         wires = {}
-        for node, site, body in fragments:
+        for fragment, (node, site, body) in enumerate(fragments):
             source = node.text or ''
             origin = node.getparent().sourceline if node.getparent() is not None else node.sourceline
             if not names.intersection(re.findall(r'\w+', source.casefold())):
@@ -148,7 +187,7 @@ class Storage:
                 line += source[:len(source)-len(source.lstrip())].count('\n')
                 source = source.strip()
                 origin = node.sourceline if tag(node) == 'ST' else origin
-            self._structured(source, line, dict(site, origin=origin), index, roots, outer)
+            self._structured(source, line, dict(site, origin=origin, fragment=fragment), index, roots, outer)
 
     def _write(self, target, site, line, kind, **info):
         key = _root(target)
@@ -176,19 +215,37 @@ class Storage:
             if _root(target) in roots:
                 self._write(target, site, line + code.count('\n', 0, m.start()), 'address_taken')
 
+    def _call(self, op, site, index, resolve, roots, order):
+        instance = resolve(op.target)
+        if _root(instance) in roots:
+            self._write(instance, site, op.line, 'invocation', **order)
+        ports = op.ports() or {}
+        declaration = index.plcopen_types.external_instance(op.target, site['program'], 'TON') if ports else None
+        direction, raw = ports.get('q', ('', ''))
+        if declaration is not None and direction == '=>' and fixed_path(raw) and _root(resolve(raw)) in roots:
+            self.output_calls[resolve(raw).casefold()].append((site, op, order['ordinal'], declaration.sourceline))
+            self.watched.add(instance.casefold())
+            for name in operands(source_condition(ports.get('in', ('',''))[1] or 'FALSE')):
+                if fixed_path(name):
+                    self.watched.add(resolve(name).casefold())
+        # A function with a writable reference can modify a whole bank.
+        for arg in op.arguments:
+            if declaration is not None and re.match(r'\s*(?:IN|PT)\s*:=', arg, re.I):
+                continue
+            value = re.split(r':=|=>', arg)[-1].strip()
+            if re.fullmatch(r'[\w.]+(?:\[[^\]]+\][\w.]*)*', value) and _root(resolve(value)) in roots:
+                self._write(resolve(value), site, op.line, 'call_argument', call=op.target, **order)
+
     def _structured(self, source, line, site, index, roots, outer):
         code = ''.join(_executable_text(source, keep_positions=True))
         self._pointers(code, site, line, index.address, roots)
         resolve = lambda raw: index.address(symbol(raw), site)
         lower = Lowering()
         seen = set()
-        for op in lower.read(code, line, outer):
+        for ordinal, op in enumerate(lower.read(code, line, outer)):
+            order = dict(fragment=site['fragment'], ordinal=ordinal)
             if op.arguments is not None:
-                # A function with a writable reference can modify a whole bank.
-                for arg in op.arguments:
-                    value = re.split(r':=|=>', arg)[-1].strip()
-                    if fixed_path(value) and _root(resolve(value)) in roots:
-                        self._write(resolve(value), site, op.line, 'call_argument', call=op.target)
+                self._call(op, site, index, resolve, roots, order)
                 continue
             dest = resolve(op.target)
             src = resolve(op.value) if fixed_path(op.value) else ''
@@ -203,7 +260,7 @@ class Storage:
                         self.watched.update(a['signal'].casefold() for a in arms if a['kind']=='contact')
                     self._write(dest, site, op.line, kind, offset=op.offset, value=op.value,
                                 guard=condition.text(), arms=arms, indices=op.loops,
-                                origin=site['origin'])
+                                origin=site['origin'], **order)
             if not src or not fixed_path(dest):
                 continue
             for local, mapped, mode in ((src,dest,'publish'),(dest,src,'sample')):
@@ -216,7 +273,7 @@ class Storage:
                 self.copies[local.casefold()].append(dict(
                     direction=mode, local=local, mapped=mapped, base_address=address,
                     declaration_line=declaration, line=op.line, scope=site['scope'],
-                    program=site['program'], guard=bind(op.guard, resolve).text(), indices=op.loops))
+                    program=site['program'], guard=bind(op.guard, resolve).text(), indices=op.loops, **order))
         if lower.issues:
             for token in sorted(set(re.findall(r'\b\w+\b', code))):
                 path = resolve(token)

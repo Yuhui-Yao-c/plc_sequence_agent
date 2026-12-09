@@ -1,6 +1,6 @@
 # PLC Trace 工作流
 
-本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.2.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.3.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
 
 ## 输出目录
 
@@ -54,6 +54,9 @@ python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-in
 | 哪些代码能清除请求 | `peers` 记录对端读写与可选分支，`other_accesses` 记录独立写点、整组实参、指针和可能重叠的动态下标 |
 | 哪些请求可以跳过，哪些复位有其它来源 | `requests[].bypasses` 描述不发令的选择条件。`exchanges` 中的 `reply` 是复位接线上的候选回执，`series` 是串联条件，`alternatives` 保留其它触点和块输出 |
 | 本步发出的请求有无后续改写 | `competing_stores` 给出两个写点、执行条件和先后关系。LD 上无法确定先后时标记 `order_unresolved` |
+| 新写入最早何时可读 | `commands[].dispatch_order` 记录发令到控制器调用的顺序。必要反馈还包含反向读取的边界。对端握手见 `peers[].request_to_read` 和 `release_to_check` |
+| 定时确认来自哪里 | `timed_inputs` 给出 Q 实参、实例声明、输入表达式、硬件映射、预置、调用顺序和证据缺口。可旁路时在 `without_contact` 查看该触点不满足时的剩余条件 |
+| 外部回执可否对应本次请求 | `exchanges[].stage_order` 分别核对发令、写出、采入、复位、复查。`freshness_gaps` 记录仍未排除的来源 |
 | 哪些输入值得补采 | `inspect_signals` 给出可核对的信号与原因。它不会改写采集配置，也没有保证这些信号可在当前周期观测 |
 | 为什么只给暂定 | `duty`、`review`、`port_candidates`、`unresolved_calls` 和 `controller_evidence.issues` |
 
@@ -70,6 +73,16 @@ python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-in
 [设备接口契约](plc_trace/resources/device_contracts.json) 只适用于没有可见实现的已登记库块。按供应商、库、精确版本、命名空间、实例类型、命名端口及方向核对，必要时约束允许的使能或仿真值。已登记类型不匹配时停止绑定，并在 `library_interfaces` 记录原因。可见程序体优先。未登记的旧版适配路径保留原证据来源。新增契约应附可核对的接口依据、命令与反馈定义，以及错版本、错端口和禁用反例。禁止在契约中加入项目、工位、步号或数组槽位例外。
 
 `matched_interface_only` 仅表示导出调用与登记接口相符。报告中 `quality.library_interfaces` 按调用计数，`quality.retained_signals` 按出口和触点计数，`quality.mapped_exchange_candidates` 按复位分支计数。三个数都不能作为动作分类准确率。
+
+### 任务顺序、定时输入与通信核对
+
+PLCopen 的 `order` 是任务中从零开始的程序调用序号。`min_task_boundaries` 只回答两个写读点都执行、前值没有被覆盖时，读取新值至少跨过几次任务边界。0 表示同轮存在顺序上的可能，1 表示至少到下一轮，空值表示无法给出下界。同名任务按声明区分，重复注册、非周期、顺序不明的梯图并联支路均保留不确定性。跨任务不能从周期比或优先级推算一次请求被读取几次。即使反馈位为真，仍需区分当前响应和之前保留的状态。
+
+对 ST 和梯图内嵌 ST 的 `TON(IN:=…, PT:=…, Q=>…)`，解析器按循环实际迭代顺序绑定实例和信号。只有实例和输出唯一、任务可定位、调用持续使能、定时预置为正、存在必要的现场输入且写步要求正向 Q 时，才记录 `necessary_delay`。已在前驱核对、输入可绕过、未知调用可能改写、映射不明确等情况保留候选。只有尚未确定用途、无其它执行职责的出口才据此确认等待。定时可能在选中该步前已经开始，预置值不能替代停留时长。竞争写步和实测路径的不确定性独立保留。
+
+入口一的 `过程/trace_branch_events.csv` 末列「请求回执采样」和带 Trace 的 `wait-steps` 的 `wait_observations.jsonl` 中 `exchange_samples` 使用同一核对逻辑。中间步漏采时，只有源码首写点唯一才关联。每条候选回执最多向前查 4,096 个采样间隔，核对发令步附近的请求沿、回执沿和复位沿。缺通道、断采、估算时刻、同窗变化、预先有效的回执和重复请求分别保留原因。`sampled_sequence` 仅说明三个变化在不同采样点先后出现，无法排除定时复位、其它写入或先前事务。该结果不改变分类、阶段或工时。
+
+在 `program_analysis.json` 查 `quality.timed_inputs` 时按出口与触点路径计数，`timed_wait_exits` 按使用定时输入作为归属依据的写步出口计数，`command_orders` 按成功绑定的命令调用证据计数。一个出口可能连接多个触点或命令，多条源码路径也可能只对应一个实测区间。
 
 ## 同一次步序访问和离步后的流程选择
 

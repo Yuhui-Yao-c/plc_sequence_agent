@@ -11,7 +11,7 @@ from plc_trace.trace.trace_call_evidence import named_arguments
 
 def structural_wording(index, edge, note, fact):
     """Attach business names after the executable duty and its evidence are fixed."""
-    if not fact or fact['rule'] not in ('stable_feedback', 'peer_change', 'signal_handoff', 'publish_permission'):
+    if not fact or fact['rule'] not in ('stable_feedback', 'peer_change', 'signal_handoff', 'publish_permission', 'timed_field_release'):
         return None
     wording = []
     def label(signal):
@@ -21,7 +21,15 @@ def structural_wording(index, edge, note, fact):
         return item['text']
     title = action_text(note, f'step={edge.start}').strip()
     heading = len(title.splitlines()) == 1 and len(title) <= 65
-    if fact['rule'] == 'stable_feedback':
+    if fact['rule'] == 'timed_field_release':
+        paths = fact['timed_inputs']
+        use_note = heading and title.startswith('等待') and len(title) > 2
+        subject = title if use_note else '等待' + '、'.join(label(p['signal']) for p in paths)
+        times = sorted({p['preset_ms'] for p in paths})
+        preset = f'，预置 {times[0]:g} ms' if len(times) == 1 else ''
+        count = f'{len(paths)} 路' if len(paths) > 1 else ''
+        text = f'{subject}（{count}输入稳定确认{preset}）'
+    elif fact['rule'] == 'stable_feedback':
         blocks = fact['blocks']
         use_note = heading and re.search(r'核对|检查|判断|校验|确认|verify|check', title, re.I)
         subject = title if use_note else '核对输入反馈'

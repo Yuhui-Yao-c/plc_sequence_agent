@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import re
 
 from plc_trace.source.ir.exits import command_facts, exit_facts, write_conflicts
+from plc_trace.analysis.timed_inputs import timed_inputs, timed_release
 from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
 from plc_trace.analysis.branch_semantics import compare_exits, position, same_block, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, negate, substitute
@@ -548,6 +549,8 @@ class WaitIndex:
                           conditions=roles, compatible_effects=local_effects, comment=note,
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('actuator_command',has_action)] if ok])
+            if delays := timed_inputs(self, edge, roles):
+                report['timed_inputs'] = delays
             if flows := self.retained.by_exit.get(edge.id):
                 report['retained_signals'] = flows
             if has_action:
@@ -635,6 +638,15 @@ class WaitIndex:
                 report['signals'].append(fact['normal'] if field else fact['condition'])
                 for path in fact.get('paths', ()):
                     peers.update(w['controller'] for w in path['grants'])
+            if delayed := timed_release(report):
+                confirmed = {p['signal'] for p in delayed['timed_inputs']}
+                for role in roles:
+                    if role['role'] == 'guard' and role['condition'] in confirmed:
+                        role['role'] = 'timed_field_input'
+                report.update(classification='wait', reading=delayed)
+                report['evidence'].append(delayed['rule'])
+                report['review_reasons'] = [r for r in report['review_reasons']
+                                            if r != 'wait_or_entry_check_undetermined']
             retained = retained_reading(edge, report)
             if retained and retained['proven']:
                 report.update(classification='wait', reading=retained)

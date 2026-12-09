@@ -350,7 +350,7 @@ class ActuatorInterfaces:
                     controller=kind, call_line=line, call_guard=enable, scope=scope,
                     request_formal=route.request, feedback_formal=route.feedback,
                     mapping_lines=mapping, primitive=route.instance, indices=call.indices,
-                    task=self.program.schedule(program), slots=route.slots)))
+                    program=program, task=self.program.schedule(program), slots=route.slots)))
             if contract:
                 self.contract_proofs[binding] = contract
                 self.contract_members[binding] = {m['member'].casefold():(m['operation'], m['feedback'], False)
