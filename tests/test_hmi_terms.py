@@ -11,6 +11,7 @@ import tempfile
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+from tests import reported_workbook
 from openpyxl import load_workbook
 from plc_trace.cli import main
 from plc_trace.description.hmi_delivery import attach_context, describe
@@ -175,30 +176,30 @@ class HmiTermsTests(TestCase):
         with patch.object(sys,'argv',['plc_cli.py',str(self.plc),str(self.trace),str(self.raw),'-t','-output',str(raw_run)]), redirect_stdout(StringIO()),redirect_stderr(StringIO()):
             main()
         raw_run,=raw_run.iterdir()
-        self.assertEqual(json.loads((raw_run/'workflow_status.json').read_text())['hmi']['branches'],1)
-        info=json.loads((raw_run/BINDINGS).read_text())['records']
+        self.assertEqual(json.loads((raw_run/'过程'/'workflow_status.json').read_text())['hmi']['branches'],1)
+        info=json.loads((raw_run/'过程'/BINDINGS).read_text())['records']
         note,=info.values()
         self.assertIn('自动',note['text'])
         state=note['evidence'][0]['state']
         self.assertTrue(self.raw.read_bytes()[state['offset']:].startswith('自动'.encode()))
         imported=self.root/'imported'
         with patch('plc_trace.source.hmi_index.shutil.which',return_value=None):
-            self.cli(imported,'--hmi-index',raw_run/INDEX)
-            self.cli(imported,'--hmi-index',raw_run/INDEX,'--resume')
-        self.assertTrue(json.loads((imported/'workflow_status.json').read_text())['preparation_reused'])
-        self.assertEqual((raw_run/BINDINGS).read_bytes(),(imported/BINDINGS).read_bytes())
+            self.cli(imported,'--hmi-index',raw_run/'过程'/INDEX)
+            self.cli(imported,'--hmi-index',raw_run/'过程'/INDEX,'--resume')
+        self.assertTrue(json.loads((imported/'过程'/'workflow_status.json').read_text())['preparation_reused'])
+        self.assertEqual((raw_run/'过程'/BINDINGS).read_bytes(),(imported/'过程'/BINDINGS).read_bytes())
         baseline=self.root/'base'
         with patch('plc_trace.source.hmi_index.subprocess.run',side_effect=AssertionError('decoder invoked')):
             self.cli(baseline)
-        self.assertFalse((baseline/INDEX).exists())
+        self.assertFalse((baseline/'过程'/INDEX).exists())
         for name in ('trace_step_kinds.json','trace_step_phases.json','trace_branch_events.csv','trace_segments.csv'):
-            self.assertEqual((baseline/name).read_bytes(),(raw_run/name).read_bytes())
+            self.assertEqual((baseline/'过程'/name).read_bytes(),(raw_run/'过程'/name).read_bytes())
         for run,has_hmi in ((raw_run,True),(imported,True),(baseline,False)):
-            book=load_workbook(next(run.glob('*.xlsx')),read_only=True)
+            book=load_workbook(reported_workbook(run),read_only=True)
             text=' '.join(str(cell) for row in book['时序拆解'].values for cell in row if cell is not None)
             book.close()
             self.assertEqual('+HMI' in text,has_hmi)
-        broken=json.loads((raw_run/INDEX).read_text());broken['project_sha256']='2'*64
+        broken=json.loads((raw_run/'过程'/INDEX).read_text());broken['project_sha256']='2'*64
         index=self.root/'changed.json';index.write_text(json.dumps(broken))
         with self.assertRaisesRegex(SystemExit,'无法续跑'):
             self.cli(imported,'--hmi-index',index,'--resume')
@@ -210,7 +211,7 @@ class HmiTermsTests(TestCase):
         index.write_text(json.dumps(self.index))
         out=self.root/'with_b'
         self.cli(out,'--hmi-index',index)
-        file,=(out/'batches_desc').glob('*.input.json')
+        file,=(out/'过程'/'batches_desc').glob('*.input.json')
         batch=json.loads(file.read_text())
         row=next(r for r in batch['rows'] if r['id'].startswith('BR'))
         ctx=row['context']
@@ -225,7 +226,7 @@ class HmiTermsTests(TestCase):
             dict(run_id=batch['run_id'],batch_id=batch['batch_id'],descs={row['id']:result})))
         self.cli(out,'--hmi-index',index,'--resume')
         import csv
-        with (out/'action_desc_final.csv').open(encoding='utf-8-sig',newline='') as stream:
+        with (out/'过程'/'action_desc_final.csv').open(encoding='utf-8-sig',newline='') as stream:
             record=next(r for r in csv.DictReader(stream) if r['分支ID']==row['id'])
         self.assertIn('自动',record['动作描述'])
         self.assertEqual(record['描述来源'],'B档(上下文推断)+HMI')

@@ -142,7 +142,7 @@ def _fresh_output(out, force):
  return str(previous)
 
 
-def create(source,out,batch_size=120,force=False,pattern=None,manual=None,trace=None,*,mode='predict'):
+def create(source,out,batch_size=120,force=False,pattern=None,manual=None,trace=None,*,mode='predict',task_request=None):
  out=Path(out).resolve()
  _check_output_location(out)
  if not Path(source).is_file():
@@ -152,11 +152,22 @@ def create(source,out,batch_size=120,force=False,pattern=None,manual=None,trace=
    raise ValueError(f'输出目录须与输入分开：{path}')
  if batch_size<1:
   raise ValueError('batch_size must be positive')
- previous=_fresh_output(out,force)
+ if task_request is not None:
+  from tempfile import TemporaryDirectory
+  from plc_trace.runtime.run_layout import PROCESS, publish_run
+  with TemporaryDirectory(dir=out.parent, prefix='.plc-run-') as temporary:
+   stage = Path(temporary) / 'result'
+   stage.mkdir()
+   previous = publish_run(out, stage, force)
+  out = out / PROCESS
+ else:
+  previous=_fresh_output(out,force)
  run_id=uuid4().hex
  manifest=out/'workflow_manifest.json'
  run_meta={'run_id':run_id,'mode':mode,'previous_output':previous,
            'pipeline_sha256':pipeline_fingerprint(),'source_sha256':fingerprint(source)}
+ if task_request is not None:
+  run_meta['request_sha256'] = task_request
  with manifest.open('x',encoding='utf-8') as stream:
   json.dump({**run_meta,'status':'PREPARING'},stream)
  report=extract(str(source),str(out))

@@ -28,8 +28,8 @@ class SetupPublicationLayoutTests(unittest.TestCase):
         marker.write_text(json.dumps(status))
         user_file = self.out / 'scope_review_input.json'
         user_file.write_bytes(b'user')
-        new = {'workflow_status.json': b'new status', 'static_variables.txt': old['trace_targets_preview.txt'],
-               'evidence/scope_candidates.jsonl': b'new evidence', 'line_trace_config.csv': b'vendor'}
+        new = {'过程/workflow_status.json': b'new status', '交付/static_variables.txt': old['trace_targets_preview.txt'],
+               '过程/scope_candidates.jsonl': b'new evidence', '交付/line_trace_config.csv': b'vendor'}
 
         def snapshot():
             return {p.relative_to(self.out): p.read_bytes() if p.is_file() else None
@@ -39,7 +39,7 @@ class SetupPublicationLayoutTests(unittest.TestCase):
         replace = Path.replace
 
         def reject_marker(path, dest):
-            if path.parent.name == 'ready' and dest == marker:
+            if path.parent.parent.name == 'ready' and dest == self.out / '过程/workflow_status.json':
                 raise PermissionError('locked')
             return replace(path, dest)
 
@@ -47,7 +47,7 @@ class SetupPublicationLayoutTests(unittest.TestCase):
             publish(self.out, new, force=False, completing=True)
         self.assertEqual(snapshot(), before)
         publish(self.out, new, force=False, completing=True)
-        self.assertEqual(set(snapshot()), {Path(key) for key in new} | {Path('evidence'), Path(user_file.name)})
+        self.assertEqual(set(snapshot()), {Path(key) for key in new} | {Path('交付'), Path('过程'), Path(user_file.name)})
         self.assertEqual(user_file.read_bytes(), b'user')
 
     def test_verify_does_not_trust_paths_in_flat_or_nested_manifests(self):
@@ -73,24 +73,24 @@ class SetupPublicationLayoutTests(unittest.TestCase):
             verify_files(self.out, status)
 
     def test_evidence_directory_must_not_redirect_a_generated_write(self):
-        alias = self.out / 'evidence'
+        alias = self.out / '过程'
         external = self.out.parent / 'private'
         external.mkdir()
         try:
             alias.symlink_to(external, target_is_directory=True)
         except OSError as exc:
             self.skipTest(str(exc))
-        with self.assertRaisesRegex(ValueError, '证据目录'):
-            publish(self.out, {'evidence/scope_results.json': b'{}'}, force=False, completing=True)
+        with self.assertRaisesRegex(ValueError, '目录'):
+            publish(self.out, {'过程/scope_results.json': b'{}'}, force=False, completing=True)
         self.assertEqual(list(external.iterdir()), [])
 
     def test_foreign_file_with_identical_bytes_is_never_adopted(self):
-        evidence = self.out / 'evidence'
+        evidence = self.out / '过程'
         evidence.mkdir()
         path = evidence / 'scope_results.json'
         path.write_bytes(b'{}')
         with self.assertRaisesRegex(ValueError, '已有其他文件'):
-            publish(self.out, {'evidence/scope_results.json': b'{}'}, force=False, completing=True)
+            publish(self.out, {'过程/scope_results.json': b'{}'}, force=False, completing=True)
         self.assertEqual(path.read_bytes(), b'{}')
 
     def test_matching_current_run_precedes_migratable_pending_runs(self):

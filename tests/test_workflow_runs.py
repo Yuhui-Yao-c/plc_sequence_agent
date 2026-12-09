@@ -41,7 +41,7 @@ class WorkflowRunTests(unittest.TestCase):
             main()
 
     def read(self, name):
-        return json.loads((self.out / name).read_text(encoding='utf-8'))
+        return json.loads((self.out / '过程' / name).read_text(encoding='utf-8'))
 
     def result_path(self, input_path):
         return input_path.with_name(input_path.name.replace('.input.json', '.result.json'))
@@ -108,12 +108,13 @@ class WorkflowRunTests(unittest.TestCase):
         status = self.read('workflow_status.json')
         self.assertEqual(status['mode'], 'trace')
         self.assertEqual(Path(status['out']), self.out.resolve())
-        self.assertTrue((self.out / 'trace_collection_pairs.csv').is_file())
+        self.assertTrue((self.out / '过程/trace_collection_pairs.csv').is_file())
 
         repeat = self.shorthand(self.trace, '-t', '-output', output_root.name)
         self.assertEqual(repeat.returncode, 0, repeat.stderr)
-        second = json.loads((output_root / '包mylar_trace_2' / 'workflow_status.json').read_bytes())
-        self.assertNotEqual(second['run_id'], status['run_id'])
+        second = self.read('workflow_status.json')
+        self.assertTrue(second['preparation_reused'])
+        self.assertFalse((output_root / '包mylar_trace_2').exists())
         self.assertEqual(self.read('workflow_status.json')['run_id'], status['run_id'])
         self.assertEqual(sentinel.read_text(encoding='utf-8'), 'other work')
         self.assertFalse((output_root / 'trace_collection_pairs.csv').exists())
@@ -123,13 +124,26 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertTrue(self.read('workflow_status.json')['preparation_reused'])
         self.assertEqual(self.read('workflow_status.json')['run_id'], status['run_id'])
 
+        self.trace.write_text(self.trace.read_text(encoding='utf-8')
+                              + '2,1700000000024000000,10\n', encoding='utf-8')
+        new_capture = self.shorthand(self.trace, '-t', '-output', output_root.name)
+        self.assertEqual(new_capture.returncode, 0, new_capture.stderr)
+        second_root = output_root / '包mylar_trace_2'
+        next_run = json.loads((second_root / '过程/workflow_status.json').read_bytes())
+        self.assertNotEqual(next_run['run_id'], status['run_id'])
+        repeated_capture = self.shorthand(self.trace, '-t', '-output', output_root.name)
+        self.assertEqual(repeated_capture.returncode, 0, repeated_capture.stderr)
+        self.assertEqual(json.loads((second_root / '过程/workflow_status.json').read_bytes())['run_id'],
+                         next_run['run_id'])
+        self.assertFalse((output_root / '包mylar_trace_3').exists())
+
         other_source = self.root / 'source' / '超声' / 'PLC.xml'
         other_source.parent.mkdir()
         other_source.write_bytes(self.source.read_bytes())
         self.source = other_source
         other = self.shorthand(self.trace, '-t', '-output', output_root.name)
         self.assertEqual(other.returncode, 0, other.stderr)
-        self.assertTrue((output_root / '超声_trace' / 'trace_collection_pairs.csv').is_file())
+        self.assertTrue((output_root / '超声_trace' / '过程/trace_collection_pairs.csv').is_file())
 
     def test_shorthand_defaults_keep_trace_and_setup_separate(self):
         occupied = self.root / 'outputs' / '工序_trace'
@@ -138,7 +152,7 @@ class WorkflowRunTests(unittest.TestCase):
         sentinel.write_text('prior run', encoding='utf-8')
         trace = self.shorthand(self.trace, '-t')
         self.assertEqual(trace.returncode, 0, trace.stderr)
-        self.assertTrue((occupied.with_name('工序_trace_2') / 'trace_collection_pairs.csv').is_file())
+        self.assertTrue((occupied.with_name('工序_trace_2') / '过程/trace_collection_pairs.csv').is_file())
         self.assertEqual(sentinel.read_text(encoding='utf-8'), 'prior run')
 
         source = self.source.read_text(encoding='utf-8').replace(
@@ -149,9 +163,9 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(setup.returncode, 0, setup.stderr)
         self.out = occupied.with_name('工序_trace_setup')
         self.assertEqual(self.read('workflow_status.json')['mode'], 'trace_setup')
-        variables = (self.out / 'static_variables.txt').read_bytes()
+        variables = (self.out / '交付/static_variables.txt').read_bytes()
         self.assertEqual(variables, b'Cell.Phase[4]\n')
-        configuration = (self.out / 'PLC_trace_config.trace').read_bytes()
+        configuration = (self.out / '交付/PLC_trace_config.trace').read_bytes()
 
         custom_root = self.root / '配置 输出'
         custom_root.mkdir()
@@ -161,8 +175,8 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(custom.returncode, 0, custom.stderr)
         self.out = custom_root / '工序_trace_setup_2'
         self.assertEqual(Path(self.read('workflow_status.json')['out']), self.out.resolve())
-        self.assertEqual((self.out / 'static_variables.txt').read_bytes(), variables)
-        self.assertEqual((self.out / 'PLC_trace_config.trace').read_bytes(), configuration)
+        self.assertEqual((self.out / '交付/static_variables.txt').read_bytes(), variables)
+        self.assertEqual((self.out / '交付/PLC_trace_config.trace').read_bytes(), configuration)
         self.assertEqual(reserved.read_text(encoding='utf-8'), 'existing file')
         self.assertFalse((custom_root / 'static_variables.txt').exists())
 
@@ -179,7 +193,7 @@ class WorkflowRunTests(unittest.TestCase):
             capture_output=True, encoding='utf-8', check=False)
         self.assertEqual(shorthand.returncode, 0, shorthand.stderr)
         expected = selected_root / '工序_trace_setup'
-        status = json.loads((expected / 'workflow_status.json').read_bytes())
+        status = json.loads((expected / '过程/workflow_status.json').read_bytes())
         self.assertEqual(status['patterns'], patterns)
         self.assertEqual(status['static_variables'], 2)
         self.assertEqual(Path(status['out']), expected)
@@ -188,10 +202,10 @@ class WorkflowRunTests(unittest.TestCase):
             full += ['--pattern', pattern]
         with patch('sys.argv', full), redirect_stdout(io.StringIO()):
             main()
-        self.assertEqual((expected / 'static_variables.txt').read_bytes(),
-                         (self.out / 'static_variables.txt').read_bytes())
-        self.assertEqual((expected / 'PLC_trace_config.trace').read_bytes(),
-                         (self.out / 'PLC_trace_config.trace').read_bytes())
+        self.assertEqual((expected / '交付/static_variables.txt').read_bytes(),
+                         (self.out / '交付/static_variables.txt').read_bytes())
+        self.assertEqual((expected / '交付/PLC_trace_config.trace').read_bytes(),
+                         (self.out / '交付/PLC_trace_config.trace').read_bytes())
         invalid = subprocess.run([sys.executable, str(cli), str(self.source),
                                   str(self.trace), str(self.trace), '-t'], cwd=self.root,
                                  capture_output=True, check=False)
@@ -234,7 +248,12 @@ class WorkflowRunTests(unittest.TestCase):
 
     def test_trace_rebuild_archives_and_only_resumes_current_results(self):
         self.cli('trace')
-        batch_path, = (self.out / 'batches_desc').glob('*.input.json')
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
+        self.assertEqual(list((self.out / '交付').iterdir()), [])
+        preview = Path(self.read('workflow_status.json')['workstation_xlsx']['out'])
+        self.assertEqual(preview.parent, self.out / '过程')
+        self.assertTrue(preview.is_file())
+        batch_path, = (self.out / '过程/batches_desc').glob('*.input.json')
         result_path = self.result_path(batch_path)
         old = json.loads(batch_path.read_text(encoding='utf-8'))
         row, = old['rows']
@@ -248,6 +267,7 @@ class WorkflowRunTests(unittest.TestCase):
         self.cli('trace', '--force')
         status = self.read('workflow_status.json')
         archive = Path(status['previous_output'])
+        self.assertEqual(archive.parent, self.out / '过程/历史运行')
         self.assertEqual((archive / result_path.relative_to(self.out)).read_text(encoding='utf-8'), old_result)
         self.assertFalse(result_path.exists())
         self.assertEqual(status['b_tier_pending_rows'], 1)
@@ -270,7 +290,11 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(status['run_id'], new['run_id'])
         self.assertEqual(status['b_tier_pending_rows'], 0)
         self.assertEqual(status['unresolved_rows'], 0)
-        with (self.out / 'action_desc_final.csv').open(encoding='utf-8-sig') as stream:
+        final = Path(status['workstation_xlsx']['out'])
+        self.assertEqual(final.parent, self.out / '交付')
+        self.assertTrue(final.is_file())
+        self.assertFalse(preview.exists())
+        with (self.out / '过程/action_desc_final.csv').open(encoding='utf-8-sig') as stream:
             record, = csv.DictReader(stream)
         self.assertIn('Ready', record['动作描述'])
         self.assertEqual(record['描述来源'], 'A档(源码逻辑)')
@@ -278,6 +302,68 @@ class WorkflowRunTests(unittest.TestCase):
         with patch('plc_trace.cli.pipeline_fingerprint', return_value='changed-version'):
             with self.assertRaisesRegex(SystemExit, '无法续跑'):
                 self.cli('trace', '--resume')
+
+    def test_supplemental_wait_report_shares_trace_run_and_survives_resume(self):
+        self.cli('trace')
+        original = self.read('workflow_status.json')
+        self.cli('wait-steps', '--trace', str(self.trace), '--step', 'Cell.Phase[4]=10')
+        self.assertEqual(self.read('workflow_status.json'), original)
+        summary = self.out / '交付/wait_steps.csv'
+        evidence = self.out / '过程/等待核对'
+        status = json.loads((evidence / 'workflow_status.json').read_bytes())
+        self.assertEqual(Path(status['summary']), summary)
+        self.assertEqual(status['request']['parent_run_id'], original['run_id'])
+        self.assertTrue((evidence / 'wait_observations.jsonl').is_file())
+        self.assertEqual(list(self.root.glob('*wait*')), [])
+        before = summary.read_bytes()
+        self.cli('wait-steps', '--trace', str(self.trace), '--step', 'Cell.Phase[4]=10')
+        self.assertEqual(summary.read_bytes(), before)
+        self.cli('trace', '--resume')
+        self.assertEqual(self.read('workflow_status.json')['run_id'], original['run_id'])
+        self.assertEqual(summary.read_bytes(), before)
+        reviewed = before + b'field notes\n'
+        summary.write_bytes(reviewed)
+        with self.assertRaisesRegex(ValueError, '已修改'):
+            self.cli('wait-steps', '--step', 'Cell.Phase[4]=20')
+        self.cli('wait-steps', '--step', 'Cell.Phase[4]=20', '--force')
+        old, = (self.out / '过程/历史运行').iterdir()
+        self.assertEqual((old / '交付/wait_steps.csv').read_bytes(), reviewed)
+        self.assertFalse((evidence / 'wait_observations.jsonl').exists())
+        self.assertEqual(self.read('workflow_status.json')['mode'], 'trace')
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
+
+    def test_wait_attachment_rejects_wrong_source_and_protects_a_foreign_summary(self):
+        self.cli('trace')
+        original = self.read('workflow_status.json')
+        source = self.source.read_bytes()
+        self.source.write_bytes(source + b' ')
+        with self.assertRaisesRegex(ValueError, '不一致'):
+            self.cli('wait-steps', '--step', 'Cell.Phase[4]=10', '--force')
+        self.source.write_bytes(source)
+        summary = self.out / '交付/wait_steps.csv'
+        summary.write_bytes(b'field work')
+        with self.assertRaisesRegex(ValueError, '已有其他文件'):
+            self.cli('wait-steps', '--step', 'Cell.Phase[4]=10')
+        self.assertEqual(summary.read_bytes(), b'field work')
+        self.assertFalse((self.out / '过程/等待核对').exists())
+        self.assertEqual(self.read('workflow_status.json'), original)
+
+    def test_repeated_rebuilds_keep_history_flat_and_reject_nested_targets(self):
+        self.cli('trace')
+        previous = {self.read('workflow_status.json')['run_id']}
+        self.cli('trace', '--force')
+        previous.add(self.read('workflow_status.json')['run_id'])
+        self.cli('trace', '--force')
+        history = self.out / '过程/历史运行'
+        archived = list(history.iterdir())
+        self.assertEqual(len(archived), 2)
+        self.assertEqual({json.loads((p / '过程/workflow_status.json').read_bytes())['run_id']
+                          for p in archived}, previous)
+        self.assertFalse(any((p / '过程/历史运行').exists() for p in archived))
+        for folder in ('过程', '交付'):
+            with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, '任务根目录'):
+                self.cli('trace', '--out', str(self.out / folder), '--force')
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
 
     def test_trace_preparation_preserves_full_source_evidence(self):
         self.cli('trace')
@@ -293,9 +379,9 @@ class WorkflowRunTests(unittest.TestCase):
                      'prediction_candidate_pairs.csv', 'prediction_collection_pairs.csv',
                      'RESULT_SCHEMA.md'):
             with self.subTest(name=name):
-                self.assertTrue((self.out / name).is_file())
-        self.assertTrue(list((self.out / 'batches').glob('*.input.json')))
-        self.assertTrue(list((self.out / 'batches_desc').glob('*.input.json')))
+                self.assertTrue((self.out / '过程' / name).is_file())
+        self.assertTrue(list((self.out / '过程/batches').glob('*.input.json')))
+        self.assertTrue(list((self.out / '过程/batches_desc').glob('*.input.json')))
 
     def test_only_trace_and_capture_setup_are_public_commands(self):
         for mode in ('predict', 'evaluate', 'finish', 'coverage'):

@@ -1,12 +1,13 @@
 """Select, verify and publish an entrance-two capture run."""
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from plc_trace.runtime.workflow import _fresh_output, fingerprint
+from plc_trace.runtime.workflow import fingerprint
+from plc_trace.runtime.run_layout import (
+    DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, select_directory, status_file,
+)
 
 SCOPE_ACTIONS = {
     'scope_review_pending': 'review_scope',
@@ -22,54 +23,42 @@ ROOT_FILES = {'static_variables.txt', 'missing_member_types.csv', 'workflow_stat
 _VENDOR_FILE = re.compile(r'.+_trace_config(?:_preview)?(?:_partial)?\.(?:csv|trace)')
 
 
-def artifact_name(basename):
-    return f'evidence/{basename}' if basename in EVIDENCE_FILES else basename
+def artifact_name(basename, *, preview=False):
+    process_file = basename in EVIDENCE_FILES or basename == STATUS or preview
+    return f'{PROCESS if process_file else DELIVERY}/{basename}'
 
 
 def recorded_artifact(status, basename):
-    """Read a saved result using the manifest of the run that produced it."""
-    key = artifact_name(basename)
-    return key if key in status.get('artifact_sha256', {}) else basename
-
-
-def _valid_artifact(name, *, legacy):
-    if not isinstance(name, str):
-        return False
-    if name.startswith('evidence/'):
-        return not legacy and name[len('evidence/'):] in EVIDENCE_FILES
-    if not name or any(c in name for c in '/\\:\x00'):
-        return False
-    return (name in ROOT_FILES or bool(_VENDOR_FILE.fullmatch(name))
-            or legacy and (name in EVIDENCE_FILES or name == 'trace_targets_preview.txt'))
+    """Resolve evidence against the particular generation that wrote the manifest."""
+    hashes = status.get('artifact_sha256', {})
+    for name in (artifact_name(basename), artifact_name(basename, preview=True), f'evidence/{basename}', basename):
+        if name in hashes:
+            return name
+    return artifact_name(basename)
 
 
 def _recorded_path(name, status, out):
-    legacy = 'trace_targets_stage' not in status
-    if name == 'workflow_status.json' or not _valid_artifact(name, legacy=legacy):
+    if not isinstance(name, str):
         raise ValueError(f'已有采集配置包含无效的产物路径：{name}')
-    path = out / name
-    if _VENDOR_FILE.fullmatch(name) and str(path) not in (
-            status.get('preview_configuration'), status.get('configuration')):
-        raise ValueError(f'已有采集配置包含未登记的厂商文件：{name}')
-    _check_parent(path, out)
+    prefix, _, base = name.rpartition('/')
+    if not base or any(c in base for c in '/\\:\x00') or base == STATUS:
+        raise ValueError(f'已有采集配置包含无效的产物路径：{name}')
+    old_flat = 'trace_targets_stage' not in status
+    modern = status.get('process_dir') == str(out / PROCESS)
+    preview = status.get('trace_targets_stage') == 'preview'
+    vendor = bool(_VENDOR_FILE.fullmatch(base))
+    if modern:
+        valid = ((base in ROOT_FILES or base in EVIDENCE_FILES or vendor)
+                 and name == artifact_name(base, preview=preview and (vendor or base == 'static_variables.txt')))
+    elif prefix == 'evidence':
+        valid = not old_flat and base in EVIDENCE_FILES
+    else:
+        valid = not prefix and (base in ROOT_FILES or vendor
+                         or old_flat and (base in EVIDENCE_FILES or base == 'trace_targets_preview.txt'))
+    path = checked_child(out, name)
+    if not valid or (vendor and str(path) not in (status.get('preview_configuration'), status.get('configuration'))):
+        raise ValueError(f'已有采集配置包含无效的产物路径：{name}')
     return path
-
-
-def _check_parent(path, out):
-    parent = path.parent
-    if parent != out and (not parent.is_dir() or parent.is_symlink() or parent.resolve() != out / parent.name):
-        raise ValueError(f'采集证据目录缺失或路径无效：{path.parent}')
-
-
-def read_status(out):
-    marker = out / 'workflow_status.json'
-    if marker.is_symlink() or not marker.is_file():
-        return {}
-    try:
-        status = json.loads(marker.read_bytes())
-    except (ValueError, FileNotFoundError):
-        return {}
-    return status if isinstance(status, dict) else {}
 
 
 def matches_request(status, out, request):
@@ -88,39 +77,7 @@ def legacy_pending(status, source, out, digest, task_name, every_n_cycles):
 
 
 def select_run_dir(base, request, *, compatible=None):
-    """Prefer an existing matching run, even if an earlier numbered slot is free."""
-    occupied = set()
-    compatible_pending = []
-    stem = os.path.normcase(base.name)
-    entries = base.parent.iterdir() if base.parent.is_dir() else ()
-    for path in entries:
-        name = os.path.normcase(path.name)
-        if name == stem:
-            index = 1
-        elif name.startswith(stem + '_'):
-            suffix = name[len(stem) + 1:]
-            if not suffix.isascii() or not suffix.isdecimal() or suffix.startswith('0'):
-                continue
-            index = int(suffix)
-            if index < 2:
-                continue
-        else:
-            continue
-        if not path.is_symlink() and path.is_dir():
-            status = read_status(path)
-            if matches_request(status, path, request):
-                return path
-            if compatible and compatible(status, path):
-                compatible_pending.append((index, path))
-            if not any(path.iterdir()):
-                continue
-        occupied.add(index)
-    if compatible_pending:
-        return min(compatible_pending)[1]
-    index = 1
-    while index in occupied:
-        index += 1
-    return base if index == 1 else base.with_name(f'{base.name}_{index}')
+    return select_directory(base, lambda status, path: matches_request(status, path, request), compatible)
 
 
 def verify_files(out, status):
@@ -142,21 +99,23 @@ def verify_files(out, status):
         required.update(('scope_recheck.json', 'scope_results.json'))
         if legacy:
             required.add('trace_targets_preview.txt')
-        queue = 'scope_recheck.json' if legacy else artifact_name('scope_recheck.json')
+        queue = recorded_artifact(status, 'scope_recheck.json')
         if status.get('scope_recheck') != str(out / queue) or status.get('configuration'):
             raise ValueError('范围补核目录的状态与交付文件不一致，请核对后显式重建')
     if not legacy:
-        required = {artifact_name(name) for name in required}
+        required = {recorded_artifact(status, name) for name in required}
         stage = 'preview' if state in SCOPE_ACTIONS else 'final'
-        if status.get('trace_targets_stage') != stage or status.get('trace_targets') != str(out / 'static_variables.txt'):
+        listing = (artifact_name('static_variables.txt', preview=stage == 'preview')
+                   if 'process_dir' in status else 'static_variables.txt')
+        if status.get('trace_targets_stage') != stage or status.get('trace_targets') != str(out / listing):
             raise ValueError('已有步序清单的阶段或交付路径与任务状态不一致，请核对后显式重建')
     for field in ('configuration', 'preview_configuration', 'trace_targets', 'member_type_template'):
         if not status.get(field) and not (field == 'configuration' and state in {'done', 'done_with_review'}):
             continue
         artifact = Path(status.get(field) or '')
-        if artifact.parent != out:
+        if not artifact.is_relative_to(out):
             raise ValueError('已有采集配置的交付路径无效，请核对后显式重建')
-        required.add(artifact.name)
+        required.add(artifact.relative_to(out).as_posix())
     if not isinstance(hashes, dict) or not required.issubset(hashes):
         raise ValueError('已有采集配置缺少文件校验记录，请显式重建')
     for name, expected in hashes.items():
@@ -183,81 +142,29 @@ def verify_scope_upgrade(previous, roles, families):
 
 
 def publish(out, files, *, force, completing):
+    marker = artifact_name(STATUS)
     with TemporaryDirectory(prefix='.trace-setup-', dir=out.parent) as temporary:
         stage = Path(temporary) / 'ready'
         stage.mkdir()
+        for folder in (PROCESS, DELIVERY):
+            (stage / folder).mkdir()
         for name, contents in files.items():
-            if not _valid_artifact(name, legacy=False):
+            folder, sep, base = name.partition('/')
+            if (folder not in (PROCESS, DELIVERY) or not sep or any(c in base for c in '/\\:\x00') or
+                    not (base in ROOT_FILES or base in EVIDENCE_FILES or _VENDOR_FILE.fullmatch(base))):
                 raise ValueError(f'无效的采集产物路径：{name}')
-            staged = stage / name
-            staged.parent.mkdir(exist_ok=True)
-            staged.write_bytes(contents)
-        if completing:
-            _update_run(out, files, stage, Path(temporary) / 'rollback')
+            (stage / name).write_bytes(contents)
+        if not completing:
+            publish_run(out, stage, force)
             return
-        previous = _fresh_output(out, force)
-        try:
-            out.rmdir()
-            stage.rename(out)
-        except OSError:
-            if previous and not out.exists():
-                Path(previous).rename(out)
-            raise
-
-
-def _update_run(out, files, stage, backup):
-    # Only files recorded in this run may be retired. Preserve raw input and user notes.
-    previous = read_status(out)
-    old_files = previous.get('artifact_sha256', {})
-    historical_pending = ('artifact_sha256' not in previous and 'request_sha256' not in previous
-                          and previous.get('status') == 'scope_review_pending')
-    backup.mkdir()
-    evidence = out / 'evidence'
-    created_evidence = False
-    changed = []
-    try:
-        if (stage / 'evidence').is_dir():
-            if evidence.is_symlink() or (evidence.exists() and not evidence.is_dir()):
-                raise ValueError(f'采集证据目录的目标位置无效：{evidence}')
-            if not evidence.exists():
-                evidence.mkdir()
-                created_evidence = True
-        for name in sorted(old_files.keys() - files.keys()):
-            old = _recorded_path(name, previous, out)
-            if old.is_symlink() or not old.is_file() or fingerprint(old) != old_files[name]:
-                raise ValueError(f'待更新的采集产物缺失或已修改：{old}')
-            saved = backup / name
-            saved.parent.mkdir(exist_ok=True)
-            old.replace(saved)
-            changed.append(name)
-        # Put the marker last so a failed update never advertises new results.
-        for name in sorted(files, key=lambda key: key == 'workflow_status.json'):
-            target = out / name
-            _check_parent(target, out)
-            if target.is_symlink() or (target.exists() and not target.is_file()):
-                raise ValueError(f'目标位置已有其他文件，请核对：{target}')
-            if target.is_file():
-                digest = fingerprint(target)
-                if name in old_files and digest != old_files[name]:
-                    raise ValueError(f'待更新的采集产物缺失或已修改：{target}')
-                if name not in old_files and name != 'workflow_status.json':
-                    # Only the original list remains at the same path in pre-manifest runs.
-                    if not (historical_pending and name == 'static_variables.txt'):
-                        raise ValueError(f'目标位置已有其他文件，请核对：{target}')
-                if digest == fingerprint(stage / name):
-                    continue
-                saved = backup / name
-                saved.parent.mkdir(exist_ok=True)
-                shutil.copy2(target, saved)
-            (stage / name).replace(target)
-            changed.append(name)
-    except BaseException:
-        for name in reversed(changed):
-            saved = backup / name
-            if saved.exists():
-                saved.replace(out / name)
-            else:
-                (out / name).unlink()
-        if created_evidence:
-            evidence.rmdir()
-        raise
+        previous = read_status(out)
+        owned = dict(previous.get('artifact_sha256', {}))
+        for key in owned:
+            _recorded_path(key, previous, out)
+        if ('artifact_sha256' not in previous and 'request_sha256' not in previous
+                and previous.get('status') == 'scope_review_pending' and (out / 'static_variables.txt').is_file()):
+            owned['static_variables.txt'] = fingerprint(out / 'static_variables.txt')
+        previous_marker = status_file(out)
+        if previous_marker.is_file():
+            owned[previous_marker.relative_to(out).as_posix()] = fingerprint(previous_marker)
+        publish_update(out, stage, owned, marker)

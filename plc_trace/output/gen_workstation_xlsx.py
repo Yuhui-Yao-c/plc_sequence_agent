@@ -361,7 +361,8 @@ def generate(prediction, out=None, group_by='auto', proc_name=None, run=None, sh
     group_by='auto' picks 构成要素 for SC04 naming, else 证据POU when available.
     out/proc_name default like the CLI: <proc_name>_步序采集表.xlsx beside the prediction.
     Raises ValueError on missing columns (caller decides how to report)."""
-    run = run or os.path.dirname(prediction)
+    from plc_trace.runtime.run_layout import process_directory
+    run = str(process_directory(run or os.path.dirname(prediction)))
     branch_mode = os.path.basename(prediction) == BRANCH_FILE
     is_trace = branch_mode or sheet == 'trace步序采集表' or os.path.basename(prediction) == 'trace_collection_pairs.csv'
     indexed_stations = {}

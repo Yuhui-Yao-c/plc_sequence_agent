@@ -9,7 +9,7 @@ mode: primary
 
 从项目根目录调用 `python plc_cli.py`。先识别入口、核验输入角色，再按加载表读取技能。原生 `skill` 不可用时读取对应 `SKILL.md`，报告加载异常。路径和模式作为独立参数传递，含空格时按实际 shell 引用。
 
-源码准备和采集记录均属于本轮证据。入口一仅处理 `batches_desc/*.input.json` 对应的动作描述任务。每批回传 `run_id`、`batch_id`，每行保留当前 `basis`。
+各入口使用状态中的 `out` 作为同一次任务的根目录。批次、证据和状态均在 `过程/`，正式文件均在 `交付/`。下文涉及的证据文件名相对于 `过程/`。入口一仅处理 `batches_desc/*.input.json` 对应的动作描述任务。每批回传 `run_id`、`batch_id`，每行保留当前 `basis`。
 
 遇到面板条件时，核对正反触点、两侧写点、机构调用及其完成反馈。在同端点的生产动作与选项旁路已由源码配对时，主表按工序归属，两个具体写点及各自职责见「源码分支」。只有逐次退出窗口都有一致的分支采样依据时，才能将整段观测归给该分支。步号时长、HMI 名称及注释均不能单独证明本次机构执行或人工按键。
 
@@ -23,11 +23,11 @@ mode: primary
 
 入口一先按同一写点的请求、反馈、跨线程生产方及条件极性核对职责。描述批次含 `source_duty` 时，按该职责区分工艺等待与普通判断。核对测量对象的声明和各自的参数旁路。原注给出的跳转目标与写步操作数冲突时，按写步指令描述并保留原注。端点有时长而首个写点待辨时，时长归该次步号区间。分支及阶段只有各自的采样边界才能计时。
 
-用户要求识别等待步、解释某步在等什么或核对实际放行信号时，执行 `python plc_cli.py wait-steps --source "源码" --step "完整变量=步号" --out "运行目录"`。指定多个步时重复 `--step`，全工程分析时省略。已有采集时加 `--trace "文件或目录"`。按用户明确给出的周期传 `--sample-interval-ms`。
+常规 `-t` 由入口一直接完成等待步分类，在本轮 `过程/trace_step_kinds.json` 及工作簿中核对。用户明确要求独立核对具体步或采样放行时，使用 `wait-steps --source "源码" --step "完整变量=步号" --out "本轮实际任务目录"`。同轮追加始终使用入口一状态返回的 `out`。单独请求等待分析时才分配独立任务目录。可重复 `--step`，附加采集时传 `--trace`。
 
 核对外部设备任务时，从写步触点反查发令步、设备接口方向与回执。遇到分阶段回执，按设备接口、任务及中间写步关系关联准备和完成信号，核对常通旁路后仍有效的门控。将职责填为「第三方动作」，把回执、屏蔽及定时放行分别记入具体出口。`trace_branch_events.csv` 中的设备放行依据可追到该次采样。
 
-先读 `wait_steps.csv`，再查 `wait_steps.json` 中该步的出口、必需条件、入口检查、对应写入点与替代通路。有采集记录时，用 `wait_observations.jsonl` 回查每一次停留、信号的实际覆盖与时间顺序。回答应明确是哪条出口在等、谁提供许可、到步时是否已有依据，以及本次采样见到了什么。只采步号时保留实际放行原因待核。直接过渡和防呆检查都以已有证据为限。
+先读状态字段 `summary` 指向的 `交付/wait_steps.csv`，再从核对状态的 `process_dir` 查 `wait_steps.json` 中该步的出口、必需条件、入口检查、对应写入点与替代通路。有采集记录时，用 `wait_observations.jsonl` 回查每一次停留、信号的实际覆盖与时间顺序。回答应明确是哪条出口在等、谁提供许可、到步时是否已有依据，以及本次采样见到了什么。只采步号时保留实际放行原因待核。直接过渡和防呆检查都以已有证据为限。
 
 ## 采集工作流的两个入口
 
@@ -45,7 +45,7 @@ mode: primary
 python plc_cli.py "source/包mylar/PLC程序.xml" "source/包mylar/采集记录" -t -output "outputs"
 ```
 
-第三个位置参数是本次工序的可选 HMI 工程。用户给出该路径时，原样传给入口一，完整 CLI 使用 `--hmi "工程路径"`。用户明确给出已有的结构化索引时改用 `--hmi-index "索引.json"`。两个路径的用法继续执行原 XML 和 Trace 流程。HMI 由仓库自带的本地解码器处理；读取本轮 `workflow_status.json` 的 `hmi` 和 `evidence/hmi_bindings.json` 核对覆盖。续跑沿用首跑的 HMI 参数及实际运行目录。
+第三个位置参数是本次工序的可选 HMI 工程。用户给出该路径时，原样传给入口一，完整 CLI 使用 `--hmi "工程路径"`。用户明确给出已有的结构化索引时改用 `--hmi-index "索引.json"`。两个路径的用法继续执行原 XML 和 Trace 流程。HMI 由仓库自带的本地解码器处理；读取本轮 `过程/workflow_status.json` 的 `hmi` 和 `过程/evidence/hmi_bindings.json` 核对覆盖。续跑沿用首跑的 HMI 参数及实际运行目录。
 
 完整 CLI 使用 `trace --source "源码" --trace "采集" --out "实际运行子目录"`。按用户需要传入 `--pattern`、`--proc-name`、`--sample-interval-ms` 和 `--batch-size`。`--batch-size` 控制源码准备批次，B 档按 `cmd_build` 的既有协议生成。
 
@@ -57,7 +57,7 @@ python plc_cli.py "source/包mylar/PLC程序.xml" "source/包mylar/采集记录"
 
 **验收**
 
-检查 `workflow_status.json`、`trace_action_branches.csv`、`trace_branch_observations.csv`、`trace_collection_pairs.csv`、`action_desc_final.csv` 和 `<工序名>_trace步序采集表.xlsx`。`prepared_b_tier_pending` 仍需处理当前批次，`done_with_review` 已出表且有复核，`done` 为完成。`failed`、`xlsx_failed` 按实际阶段诊断。
+检查 `过程/workflow_status.json`、`trace_action_branches.csv`、`trace_branch_observations.csv`、`trace_collection_pairs.csv`、`action_desc_final.csv` 和 `交付/<工序名>_trace步序采集表.xlsx`。`prepared_b_tier_pending` 仍需处理当前批次，`done_with_review` 已出表且有复核，`done` 为完成。`failed`、`xlsx_failed` 按实际阶段诊断。
 
 `trace_pairs_review.csv` 保存源码迁移复核，`action_desc_review.csv` 保存描述复核。工作簿按工位和完整步序变量分块。核对构成要素的工位标识、源码例程原名及通道归属。备注用于现场阅读，原始条件和复核详情见证据链。主表「时序拆解」保留模板列与等高数据行，长文本在「文本详情」展开。对照「实测跳变」与「分支待核」，核验发生次数、有效计时次数、未观测行的空白时长及证据链。对同端点竞争写点、漏采中间步或动态写入保留具体原因。遇到采样缺口应核对「采样缺口」页与原始端点，连续采样覆盖的长等待保留。核对 D 列「动作」与 E 列「动作描述」。每个源码出口单独归类；同一出口的动作及独立许可等待各自归类，每个业务行必须有归属，出口证据有分歧时核对执行指令、接线、设备发令及回执，在备注中保留暂定依据与放行疑点。纯判断有独立的正常与诊断路径或互补分支证据时填「其它」。只有源码或工时口径确认的等待行标红并填等待标识 1，逻辑判断的空白时长不得补零。执行动作时检查到位的行显示「动作」，暂定归属在动作格用浅黄底及「（暂定）」显示，从该格批注及证据链复核。A 档来源标「注释」，B 档标红色「LLM」。注释、声明说明、动作描述和 LLM 推断用于命名工艺对象。分类只采用可执行逻辑。对暂定步，比较前驱与本出口的必经电平，检查功能块完成位的实际驱动、定时预置与旁路。多前驱设备任务逐一绑定各次发令。相同起始标签的多条观测分别保留实测端点与源码首写点。
 
@@ -83,23 +83,23 @@ python plc_cli.py "source/工程/PLC程序.xml" --trace-setup -output "outputs"
 
 **执行**
 
-按当前 `workflow_status.json` 的 `next_action` 在同一轮执行下一步。`trace_targets` 始终指向 `static_variables.txt`，阶段取自 `trace_targets_stage`。
+按当前 `过程/workflow_status.json` 的 `next_action` 在同一轮执行下一步。`trace_targets` 始终指向 `static_variables.txt`，阶段取自 `trace_targets_stage`。
 
-1. 收到 `review_scope`（状态 `scope_review_pending`），保存返回的 `out`，立即读取候选与源码台账，按[采集配置](../skills/plc-trace-setup/SKILL.md)完成各实例的用途判断。首轮核对工位自动步的实际写点。外部结构缺少叶声明时，沿命令号的分派、工位实参及受控设备找到记录动作的地址。完整候选在证据目录中，逐项检查其他工位及并行作业的计时边界。将完整判断保存至运行目录的 `evidence/scope_review_input.json` 后继续提交。遇到缺失成员类型时保留缺口，直接继续判断。用户已提供核实声明时，可一并使用。
-2. 按原采集选项和实际 `out` 提交完整的 `--scope-results`，读取本次返回的状态。有独立清单时各轮沿用同一 `--reference`。收到 `recheck_scope`（状态 `scope_recheck_pending`），读取 `evidence/scope_recheck.json`，核对具体作业、写点和负责计时的地址。将完整判断的修订写回 `evidence/scope_review_input.json`，在同一目录继续提交。只有现有源码仍不足以决定作业归属时，才向用户指出具体待核作业与现场事实，并将当前清单标为待核。成员类型只在写入相应厂商通道时使用。
+1. 收到 `review_scope`（状态 `scope_review_pending`），保存返回的 `out`，立即读取候选与源码台账，按[采集配置](../skills/plc-trace-setup/SKILL.md)完成各实例的用途判断。首轮核对工位自动步的实际写点。外部结构缺少叶声明时，沿命令号的分派、工位实参及受控设备找到记录动作的地址。完整候选在证据目录中，逐项检查其他工位及并行作业的计时边界。将完整判断保存至运行目录的 `过程/scope_review_input.json` 后继续提交。遇到缺失成员类型时保留缺口，直接继续判断。用户已提供核实声明时，可一并使用。
+2. 按原采集选项和实际 `out` 提交完整的 `--scope-results`，读取本次返回的状态。有独立清单时各轮沿用同一 `--reference`。收到 `recheck_scope`（状态 `scope_recheck_pending`），读取 `过程/scope_recheck.json`，核对具体作业、写点和负责计时的地址。将完整判断的修订写回 `过程/scope_review_input.json`，在同一目录继续提交。只有现有源码仍不足以决定作业归属时，才向用户指出具体待核作业与现场事实，并将当前清单标为待核。成员类型只在写入相应厂商通道时使用。
 3. 收到 `deliver_results` 时，核对 `trace_targets_stage=final`，从同一地址清单和正式配置取交付数。显式模式按规则提取完整路径和固定下标后，直接核对正式输出。
 
 **验收**
 
-先交付 `trace_targets` 指向的正式 `static_variables.txt` 和可写入的厂商配置。需要核对动作时，指向 `evidence/capture_context.csv`。其余过程文件供续跑与复查。报告正式地址总数、`configured_variables` 和具体缺口。部分通道可写时，提供 `configuration` 指向的部分配置。可写通道为零时，仍交付完整地址清单并说明原因。Sysmac 的 `TaskName`、`SamplePeriod`、`SamplingInterval` 按实际 CSV 报告。说明 `task_name_source`，只有本轮有任务周期依据时才报告周期毫秒数。汇川报告选用任务、名义采样间隔和缓冲点数。配置样本数为 0。
+先交付 `trace_targets` 指向的正式 `static_variables.txt` 和可写入的厂商配置。需要核对动作时，指向 `过程/capture_context.csv`。其余过程文件供续跑与复查。报告正式地址总数、`configured_variables` 和具体缺口。部分通道可写时，提供 `configuration` 指向的部分配置。可写通道为零时，仍交付完整地址清单并说明原因。Sysmac 的 `TaskName`、`SamplePeriod`、`SamplingInterval` 按实际 CSV 报告。说明 `task_name_source`，只有本轮有任务周期依据时才报告周期毫秒数。汇川报告选用任务、名义采样间隔和缓冲点数。配置样本数为 0。
 
 交付之后，若正式入选地址仍因缺失结构成员声明而无法写入 Sysmac CSV，在报告末尾一次列明受影响的地址数、去重后的成员和 `member_type_template`。用户需要补全 CSV 时，可提供相应声明，随后以原 `--out` 和 `--member-types` 更新配置。成员类型取自已核实声明。
 
 ## 输出与续跑
 
-`-output` 指定根目录，缺省为 `outputs`。入口一创建 `<工序名>_trace`，入口二创建 `<工序名>_trace_setup`。同一次采集配置的首跑、重试和范围判断共用一个目录。另一个输入、版本或选项占用同名目录时，程序为新任务选择编号。直接使用程序返回的目录名。
+`-output` 指定输出根目录。每轮只使用命令返回的一个任务目录。入口一为 `<工序名>_trace`，入口二为 `<工序名>_trace_setup`，相同请求按输入和程序指纹复用目录。正式文件写入 `交付/`，日志、台账、批次、补录输入和预览写入 `过程/`。本指引中的过程文件名相对于 `process_dir`。
 
-完整 CLI 的 `--out` 指定实际运行目录，续跑从 `workflow_status.json` 的 `out` 取得该路径。显式重建用 `--force` 整体归档旧运行。程序、资源、规则、输入和准备产物须通过本轮指纹核验。
+完整命令和续跑的 `--out` 始终传任务根目录。入口一有待补或无效描述时，工作簿先存为过程预览，按状态填写 `过程/batches_desc/*.result.json` 后续跑。入口二复核期间从 `trace_targets` 和 `preview_configuration` 打开过程预览。正式文件的位置取自最终状态。显式 `--force` 将历史结果存入本任务的 `过程/历史运行/`。
 
 ## 技能加载
 

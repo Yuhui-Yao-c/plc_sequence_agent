@@ -250,12 +250,12 @@ class WaitStepsTests(unittest.TestCase):
                        step=['Phase=8'],force=False)
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             self.assertEqual(run(args)['classifications'],{'wait':1})
-            original={p.name:p.read_bytes() for p in Path(args.out).iterdir()}
+            original={p.relative_to(args.out):p.read_bytes() for p in Path(args.out).rglob('*') if p.is_file()}
             args.force=True
             args.step=['Missing=888']
             with self.assertRaises(ValueError):
                 run(args)
-            self.assertEqual(original,{p.name:p.read_bytes() for p in Path(args.out).iterdir()})
+            self.assertEqual(original,{p.relative_to(args.out):p.read_bytes() for p in Path(args.out).rglob('*') if p.is_file()})
             args.out=str(self.root)
             with self.assertRaisesRegex(ValueError,'分开'):
                 run(args)

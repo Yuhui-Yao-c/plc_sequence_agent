@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from tests import reported_workbook
 from openpyxl import load_workbook
 
 from plc_trace.capture.step_discovery import discover_source_writes
@@ -187,7 +188,7 @@ class ActionBranchTests(unittest.TestCase):
         argv = ['plc_cli.py','trace','--source',str(self.source),'--trace',str(trace),'--out',str(out)]
         with patch('sys.argv', argv), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
-        book = load_workbook(next(out.glob('*.xlsx')))
+        book = load_workbook(reported_workbook(out))
         sheet = book['时序拆解']
         rows = {(r[8],r[9]):r for r in sheet.values if r[8] and r[9]}
         self.assertEqual(sheet.max_column, 16)
@@ -203,12 +204,12 @@ class ActionBranchTests(unittest.TestCase):
         self.assertNotIn(('Phase=300','Phase=310'),rows)
         self.assertEqual(book['实测跳变'].max_row,4)
         self.assertEqual(book['分支待核'].max_row,2)
-        with (out/'trace_branch_events.csv').open(encoding='utf-8-sig') as stream:
+        with (out/'过程/trace_branch_events.csv').open(encoding='utf-8-sig') as stream:
             events = list(csv.DictReader(stream))
         self.assertEqual(len(events),3)
         self.assertEqual(sum(bool(r['分支ID']) for r in events),2)
         book.close()
-        cached = out/'source_branch_index.json'
+        cached = out/'过程/source_branch_index.json'
         copy = self.root/'second'
         copy.mkdir()
         with patch('plc_trace.capture.write_index.discover_source_writes', side_effect=AssertionError), \
@@ -236,9 +237,9 @@ class ActionBranchTests(unittest.TestCase):
         with patch('plc_trace.capture.write_index.WaitIndex', side_effect=AssertionError), \
                 patch('sys.argv', args + ['--resume']), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
-        run = json.loads((out/'workflow_status.json').read_bytes())
+        run = json.loads((out/'过程/workflow_status.json').read_bytes())
         self.assertTrue(run['preparation_reused'])
-        book = load_workbook(next(out.glob('*.xlsx')))
+        book = load_workbook(reported_workbook(out))
         self.addCleanup(book.close)
         rows = list(book['时序拆解'].values)
         self.assertEqual(rows[1][3:5], ('动作', '动作描述'))
@@ -246,7 +247,7 @@ class ActionBranchTests(unittest.TestCase):
         eights = [r for r in data if r['开始标签'] == 'phase=8']
         self.assertEqual([r['结束标签'] for r in eights], ['NOT (phase=8)'])
         self.assertEqual(eights[0]['时长（ms）'], 10)
-        visits = [json.loads(s) for s in (out/'trace_process_visits.jsonl').read_text().splitlines()]
+        visits = [json.loads(s) for s in (out/'过程/trace_process_visits.jsonl').read_text().splitlines()]
         self.assertEqual([v['leave']['to'] for v in visits], [9, 1, 9])
         self.assertEqual(rows[1][-1], '证据链')
         self.assertTrue(any(r['开始标签'] == 'phase=8' and r['结束标签'] == 'phase=1' for r in audit_rows(book, '实测跳变')))
@@ -262,7 +263,7 @@ class ActionBranchTests(unittest.TestCase):
         self.assertEqual(sum(stats['action_kind_rows'].values()), len(data))
         self.assertEqual(stats['action_kind_review_rows'], sum('暂定归属' in (r['备注'] or '') for r in data))
 
-        snapshot = out/'trace_step_kinds.json'
+        snapshot = out/'过程/trace_step_kinds.json'
         snapshot.write_text('{}')
         with patch('sys.argv', args + ['--resume']), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             with self.assertRaisesRegex(SystemExit, '无法续跑'):
@@ -294,7 +295,7 @@ class ActionBranchTests(unittest.TestCase):
 
         run()
         packets = []
-        for path in (out/'batches_desc').glob('*.input.json'):
+        for path in (out/'过程/batches_desc').glob('*.input.json'):
             batch = json.loads(path.read_bytes())
             answers = {}
             for req in batch['rows']:
@@ -318,10 +319,10 @@ class ActionBranchTests(unittest.TestCase):
         self.assertFalse(any(e['category'] in ('start_comment', 'step_condition', 'action_anchor')
                              for e in conflicting['context']['evidence']))
         run(['--resume'])
-        with (out/'action_desc_final.csv').open(encoding='utf-8-sig') as stream:
+        with (out/'过程/action_desc_final.csv').open(encoding='utf-8-sig') as stream:
             descriptions = [r for r in csv.DictReader(stream) if r['描述ID'] == 'STEP:phase=50']
         self.assertEqual({r['结束标签'] for r in descriptions}, {'Phase=70', 'Phase=80'})
-        book = load_workbook(next(out.glob('*.xlsx')), read_only=True)
+        book = load_workbook(reported_workbook(out), read_only=True)
         self.addCleanup(book.close)
         rows = list(book['时序拆解'].values)
         raw = {(r['开始标签'], r['结束标签']): r for r in audit_rows(book, '实测跳变') if not r['分支ID']}
@@ -391,7 +392,7 @@ class ActionBranchTests(unittest.TestCase):
         with patch('sys.argv', ['plc_cli.py', 'trace', '--source', str(self.source), '--trace', str(trace),
                                 '--out', str(out)]), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
-        book = load_workbook(next(out.glob('*.xlsx')), read_only=True)
+        book = load_workbook(reported_workbook(out), read_only=True)
         self.addCleanup(book.close)
         data = [r for r in list(book['时序拆解'].values)[2:] if r[8] and r[9]]
         def pair(a, b):

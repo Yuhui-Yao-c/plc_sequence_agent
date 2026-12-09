@@ -61,7 +61,7 @@ class CommandInterfaceTests(unittest.TestCase):
     def test_local_completion_and_independent_chinese_station_members(self):
         out = self.root / 'automatic'
         ledger = self.prepare(out)
-        self.assertEqual(set((out / 'static_variables.txt').read_text().splitlines()), {'Cell.Dispatch.阶段', 'Cell.分料'})
+        self.assertEqual(set((out / '过程/static_variables.txt').read_text().splitlines()), {'Cell.Dispatch.阶段', 'Cell.分料'})
         scope = neutral(ledger)
         rows = {r['name']: r for r in ledger['candidates']}
         for d in scope['decisions']:
@@ -79,14 +79,14 @@ class CommandInterfaceTests(unittest.TestCase):
         result = generate(self.source, out, scope_results=review)
         self.assertEqual(result['trace_targets_stage'], 'final')
         self.assertEqual({c['name'] for c in result['channels']}, {'Cell.Dispatch.阶段', 'Cell.分料'})
-        roles = json.loads((out / 'evidence/scope_results.json').read_bytes())['decisions']
+        roles = json.loads((out / '过程/scope_results.json').read_bytes())['decisions']
         helper = next(d for d in roles if d['name'] == '装配.Helper')
         self.assertEqual((helper['effective_use'], helper['exclusion_evidence']['kind']), ('unresolved', 'station_terminal_review'))
         reference = self.root / 'commissioned.txt'
         reference.write_text('装配.Helper\n', encoding='utf-8')
         explicit = generate(self.source, self.root / 'requested', reference=reference, scope_results=review)
         self.assertIn('装配.Helper', {c['name'] for c in explicit['channels']})
-        selected = json.loads((self.root / 'requested/evidence/scope_results.json').read_bytes())['decisions']
+        selected = json.loads((self.root / 'requested/过程/scope_results.json').read_bytes())['decisions']
         self.assertEqual(next(d['effective_use'] for d in selected if d['name'] == '装配.Helper'), 'reference')
 
     def test_selector_and_station_ownership_require_bound_executable_evidence(self):
@@ -159,7 +159,7 @@ class CommandInterfaceTests(unittest.TestCase):
                 submitted = self.root / (kind + '.json')
                 submitted.write_text(json.dumps(scope))
                 generate(self.source, out, scope_results=submitted)
-                normalized = json.loads((out / 'evidence/scope_results.json').read_bytes())
+                normalized = json.loads((out / '过程/scope_results.json').read_bytes())
                 result = next(d for d in normalized['decisions'] if d['name'] == '装配.Helper')
                 self.assertEqual(result['admission'], 'captured')
                 self.assertEqual(result['timing_corroboration']['kind'], kind)

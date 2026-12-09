@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from tests import reported_workbook
 from openpyxl import Workbook, load_workbook
 
 from plc_trace.cli import main
@@ -280,7 +281,8 @@ class PhaseTests(unittest.TestCase):
                 return len(data)
             finally:
                 book.close()
-        size = inspect(next(out.glob('*.xlsx')))
+        size = inspect(reported_workbook(out))
+        out = out / '过程'
         stats = json.loads((out/'workflow_status.json').read_bytes())['workstation_xlsx']
         self.assertEqual((stats['rows'],stats['phase_rows']), (size,2))
 

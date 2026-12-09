@@ -6,6 +6,8 @@ compatibility: opencode
 
 # Trace 跳变与时长
 
+本任务的批次、证据及状态文件均相对于运行状态的 `process_dir`（任务根目录下的 `过程/`）。正式采集表在 `delivery_dir`（`交付/`）。
+
 ## 触发
 
 入口一读取实测记录时加载。

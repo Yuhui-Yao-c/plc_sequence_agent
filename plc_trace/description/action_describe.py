@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 
 from plc_trace.paths import RESOURCE_ROOT
+from plc_trace.runtime.run_layout import process_directory
 from plc_trace.output.gen_workstation_xlsx import load_action_map, var_of, load_var_docs
 from plc_trace.trace.trace_source_evidence import RELATION_TEXT
 from plc_trace.trace.branch_report import BRANCH_FILE, delivery_evidence, observation_display_rows, read_observations, row_key, use_reading
@@ -273,6 +274,7 @@ def clean_step_comment(raw: str):
 
 
 def cmd_a(run):
+    run = str(process_directory(run))
     # v9.24: read prediction_collection_pairs.csv (available after predict,
     # before finish) so A-tier can be generated in the predict phase.
     # Fallback to final_prediction_pairs.csv for older runs that only have it.
@@ -364,6 +366,7 @@ def _description_run_id(run):
 
 
 def cmd_build(run, batch_size=40):
+    run = str(process_directory(run))
     p = os.path.join(run, 'action_desc_a.csv')
     df = pd.read_csv(p, dtype=str, encoding='utf-8-sig', keep_default_na=False)
     # v9.21: only build B-tier batches for rows where A-tier description is empty
@@ -678,6 +681,7 @@ def _validate_trace(run, a, evidence, allowed, stats):
 
 def cmd_validate(run, *, stats=None):
     """Validate the current batch protocol and produce descriptions and review."""
+    run = str(process_directory(run))
     a = pd.read_csv(os.path.join(run, 'action_desc_a.csv'), dtype=str, encoding='utf-8-sig', keep_default_na=False)
     evidence = delivery_evidence(run)
     if evidence is not None and all(info.get('description_context') or not info.get('b_evidence')

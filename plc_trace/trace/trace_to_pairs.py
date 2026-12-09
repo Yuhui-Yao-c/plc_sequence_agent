@@ -53,6 +53,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from plc_trace.output.station_identity import source_station_displays
+from plc_trace.runtime.run_layout import process_directory
 from plc_trace.trace.sample_continuity import (CAPTURE_HEAD, GAP_HEAD, GAP_FACTOR, GAP_FILE,
                                                 ChannelSamples, clock_breaks, gap_record, merge_recording)
 
@@ -700,7 +701,7 @@ def generate(trace_path, run, source=None, proc_name=None,
         def infer_proc_name(source, run, proc_name):
             return proc_name or (Path(source).stem if source else Path(run).name)
 
-    run = Path(run)
+    run = process_directory(run)
     matches = None
     if pattern:
         from plc_trace.analysis.candidate_filter import glob_regex

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Trace analysis and capture setup using the full workflow source pipeline."""
-import argparse, json, sys
+import argparse, hashlib, json, sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from plc_trace import __version__
+from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, checked_child, publish_update, read_status, select_directory, task_root
 from plc_trace.runtime.workflow import create, fingerprint, lock_run_dir, pipeline_fingerprint
 
 def _extract_source_evidence(src,out,include_comments=True,include_station_identity=True):
@@ -75,29 +77,34 @@ def _trace_prepared_files(out):
  return {p.relative_to(out).as_posix(): fingerprint(p) for p in files}
 
 
-def _run_trace_mode(src,out,args):
+def _run_trace_mode(src,root,args,inputs=None):
  """Prepare observed Trace pairs, then validate descriptions and render."""
+ out = checked_child(root, PROCESS)
+ delivery = checked_child(root, DELIVERY)
  trace = Path(args.trace).resolve()
  if not src.is_file():
   raise FileNotFoundError(f'PLC源码不存在：{src}')
  if not trace.exists():
   raise FileNotFoundError(f'Trace输入不存在：{trace}')
+ from plc_trace.output.utils import infer_proc_name
+ proc_name = infer_proc_name(str(src), str(root), args.proc_name)
  reference = getattr(args, 'manual_decision_ends', None) or getattr(args, 'decision_reference', None)
  if reference:
   from plc_trace.trace.process_visits import reference_targets
-  if Path(reference).resolve().is_relative_to(out):
+  if Path(reference).resolve().is_relative_to(root):
    raise ValueError('人工判断终点文件须位于本次输出目录之外')
   reference_targets(reference)
- if args.branch_index and Path(args.branch_index).resolve().is_relative_to(out):
+ if args.branch_index and Path(args.branch_index).resolve().is_relative_to(root):
   raise ValueError('复用索引须位于本次输出目录之外')
- if any(p.is_relative_to(out) for p in (src,trace,Path(args.source).absolute(),Path(args.trace).absolute())):
+ if root.is_relative_to(trace) or any(p.is_relative_to(root) for p in (src,trace,Path(args.source).absolute(),Path(args.trace).absolute())):
   raise ValueError('输出目录须与PLC源码和Trace输入分开')
  cache_path = out/_TRACE_PREPARED
- inputs = _trace_inputs(src, trace, args)
+ inputs = inputs or _trace_inputs(src, trace, args)
  hmi = inputs.get('hmi')
  if hmi and Path(hmi['path']) in (src, trace):
   raise SystemExit('HMI 工程、PLC 源码和 Trace 需要各自的输入')
- if hmi and any(Path(p).resolve().is_relative_to(out) for p in (hmi['path'], args.hmi or args.hmi_index)):
+ if hmi and any(Path(p).resolve().is_relative_to(root) or root.is_relative_to(Path(p).resolve())
+                for p in (hmi['path'], args.hmi or args.hmi_index)):
   raise ValueError('HMI 输入须位于本次输出目录之外')
  cached = None
  if args.resume:
@@ -111,14 +118,16 @@ def _run_trace_mode(src,out,args):
     raise ValueError('输入或准备产物已变化')
   except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
    raise SystemExit(f'Trace准备结果无法续跑（{exc}）。请用新目录或显式 --force 重建。') from exc
- stats = {'version':__version__,'mode':'trace','source':str(src),'trace':str(trace),'out':str(out),
+ stats = {'version':__version__,'mode':'trace','source':str(src),'trace':str(trace),'out':str(root),
+          'process_dir':str(out),'delivery_dir':str(delivery),'request_sha256':_request_id(inputs),
           'preparation_reused': cached is not None}
  stage = 'source'
+ previous_book = None
  try:
   if cached is None:
    print('Trace [1/4] 解析 PLC 源码并准备候选批次', file=sys.stderr, flush=True)
-   manifest = create(str(src),str(out),batch_size=args.batch_size,
-                     pattern=args.pattern,force=args.force,trace=trace,mode='trace')
+   manifest = create(str(src),str(root),batch_size=args.batch_size,
+                     pattern=args.pattern,force=args.force,trace=trace,mode='trace',task_request=stats['request_sha256'])
    stats.update(run_id=manifest['run_id'],previous_output=manifest['previous_output'],
                 candidate_count=manifest.get('candidate_count',0))
 
@@ -130,7 +139,7 @@ def _run_trace_mode(src,out,args):
    print('Trace [3/4] 解析采集数据并汇总状态对', file=sys.stderr, flush=True)
    from plc_trace.trace.trace_to_pairs import generate as gen_trace_pairs
    trace_stats = gen_trace_pairs(str(trace),str(out),source=str(src),pattern=args.pattern,
-                                 proc_name=args.proc_name,
+                                 proc_name=proc_name,
                                  sample_interval_ms=args.sample_interval_ms, action_branches=True, branch_index=args.branch_index,
                                  decision_reference=getattr(args, 'decision_reference', None),
                                  manual_decision_ends=getattr(args, 'manual_decision_ends', None))
@@ -153,6 +162,7 @@ def _run_trace_mode(src,out,args):
    tmp_path.write_text(json.dumps(prepared, ensure_ascii=False, indent=2), encoding='utf-8')
    tmp_path.replace(cache_path)
   else:
+   previous_book = read_status(root).get('workstation_xlsx')
    print('Trace 续跑：准备产物已核验，合并 B 档结果并刷新交付表', file=sys.stderr, flush=True)
    stats.update(cached['stats'],run_id=cached['run_id'])
 
@@ -163,32 +173,80 @@ def _run_trace_mode(src,out,args):
   stage = 'workbook'
   from plc_trace.output.gen_workstation_xlsx import generate as gen_ws
   proc = stats['proc_name'] or '工序'
-  xlsx_out = str(out/f'{proc}_trace步序采集表.xlsx')
+  pending = bool(stats['b_tier_pending_rows'] or stats['b_tier_invalid_rows'])
+  filename = f'{proc}_trace步序采集表.xlsx'
+  workbook = checked_child(root, Path(PROCESS if pending else DELIVERY) / filename)
+  marker = (Path(PROCESS) / STATUS).as_posix()
+  old_status = read_status(root)
+  previous_book = old_status.get('workstation_xlsx')
+  owned = {marker: fingerprint(root / marker)} if (root / marker).is_file() else {}
+  if previous_book:
+   old_path = Path(previous_book['out'])
+   if (old_status.get('run_id') != stats['run_id'] or old_path not in (out / filename, delivery / filename)):
+    raise ValueError('已有采集表不属于本次运行')
+   if old_path.exists():
+    owned[old_path.relative_to(root).as_posix()] = previous_book['sha256']
   from plc_trace.trace.branch_report import BRANCH_FILE
-  stats['workstation_xlsx'] = gen_ws(str(out/BRANCH_FILE),out=xlsx_out,
-                                    proc_name=proc,run=str(out),sheet='trace步序采集表')
-  if stats['b_tier_pending_rows']:
-   stats['status'] = 'prepared_b_tier_pending'
-  elif (stats['action_branches']['review_pairs'] or stats['review_count'] or stats['description_review_count'] or stats['channel_gap_count']
-        or stats['pairs_without_valid_duration'] or stats['common_gap_count']
-        or stats['action_branches'].get('process_stages', {}).get('timing_disagreements')
-        or stats['action_branches'].get('process_stages', {}).get('unmatched_references')
-        or stats['workstation_xlsx']['action_kind_review_rows'] or stats['workstation_xlsx']['action_kind_route_review_rows']):
-   stats['status'] = 'done_with_review'
-  else:
-   stats['status'] = 'done'
+  with TemporaryDirectory(dir=out, prefix='.workbook-') as temporary:
+   ready = Path(temporary) / 'ready'
+   staged = ready / workbook.relative_to(root)
+   staged.parent.mkdir(parents=True)
+   rendered = gen_ws(str(out/BRANCH_FILE),out=str(staged),proc_name=proc,run=str(out),sheet='trace步序采集表')
+   stats['workstation_xlsx'] = dict(rendered, out=str(workbook), stage='preview' if pending else 'final', sha256=fingerprint(staged))
+   if pending:
+    stats['status'] = 'prepared_b_tier_pending'
+   elif (stats['action_branches']['review_pairs'] or stats['review_count'] or stats['description_review_count'] or stats['channel_gap_count']
+         or stats['pairs_without_valid_duration'] or stats['common_gap_count']
+         or stats['action_branches'].get('process_stages', {}).get('timing_disagreements')
+         or stats['action_branches'].get('process_stages', {}).get('unmatched_references')
+         or rendered['action_kind_review_rows'] or rendered['action_kind_route_review_rows']):
+    stats['status'] = 'done_with_review'
+   else:
+    stats['status'] = 'done'
+   status = json.dumps(stats,ensure_ascii=False,indent=2)
+   (ready / PROCESS).mkdir(exist_ok=True)
+   (ready / marker).write_text(status,encoding='utf-8')
+   publish_update(root, ready, owned, marker)
  except Exception as exc:
-  stats.update(status='xlsx_failed' if stage == 'workbook' else 'failed',
-               failed_stage=stage, error=str(exc))
- status = json.dumps(stats,ensure_ascii=False,indent=2)
- if stats.get('run_id'):
-  status_path = out/'workflow_status.json'
-  tmp_path = status_path.with_suffix('.tmp')
-  tmp_path.write_text(status,encoding='utf-8')
-  tmp_path.replace(status_path)
+  stats.update(status='xlsx_failed' if stage == 'workbook' else 'failed', failed_stage=stage, error=str(exc))
+  if previous_book:
+   stats['workstation_xlsx'] = previous_book
+  else:
+   stats.pop('workstation_xlsx', None)
+  status = json.dumps(stats,ensure_ascii=False,indent=2)
+  if stats.get('run_id'):
+   status_path = checked_child(root, Path(PROCESS) / STATUS)
+   tmp_path = status_path.with_suffix('.tmp')
+   tmp_path.write_text(status,encoding='utf-8')
+   tmp_path.replace(status_path)
  print(status)
  if 'error' in stats:
   sys.exit(2)
+
+
+def _request_id(inputs):
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def _trace_command(args):
+    from plc_trace.output.utils import infer_proc_name
+    src = Path(args.source).resolve()
+    if args.out:
+        root = task_root(args.out)
+        with lock_run_dir(root):
+            return _run_trace_mode(src, root, args)
+    base = Path(args.output_root).resolve() / (infer_proc_name(src) + '_trace')
+    with lock_run_dir(base.with_name(base.name + '.selection')):
+        inputs = _trace_inputs(src, Path(args.trace).resolve(), args)
+        request = _request_id(inputs)
+        def matches(status, path):
+            return (status.get('mode') == 'trace' and status.get('out') == str(path)
+                    and status.get('request_sha256') == request)
+        root = select_directory(base, matches)
+        root = task_root(root)
+        args.resume = args.resume or (not args.force and matches(read_status(root), root))
+        with lock_run_dir(root):
+            return _run_trace_mode(src, root, args, inputs)
 
 
 def _expand_trace_shorthand(parser, args):
@@ -226,18 +284,7 @@ def _expand_trace_shorthand(parser, args):
     if marker == '-t' and len(values) == 2:
         options[1] = f'--hmi={values[1]}'
     command = [mode, f'--source={source}', *options, *suffix]
-    if marker == '--trace-setup':
-        return [*command, f'-output={root}']
-
-    from plc_trace.output.utils import infer_proc_name
-    name = infer_proc_name(source) + '_trace'
-    out = root / name
-    index = 2
-    while out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
-        out = root / f'{name}_{index}'
-        index += 1
-
-    return [*command, f'--out={out}']
+    return [*command, f'-output={root}']
 
 
 def main():
@@ -258,13 +305,15 @@ def main():
  x.add_argument('--trace',required=True,help='trace输入：TwinCAT .trace文件 / Sysmac CSV表 / Sysmac采集目录')
  x.add_argument('--sample-interval-ms',type=float,help='已知固定采样周期(ms)，可用于识别异常间隔及重建精度不足的 Sysmac 时间')
  x.add_argument('--proc-name',default=None,help='工序名称；缺省优先使用源码所在工序目录名')
- x.add_argument('--out',required=True,help='输出目录')
+ target=x.add_mutually_exclusive_group(required=True)
+ target.add_argument('--out',help='本次任务目录')
+ target.add_argument('-output',dest='output_root',help='在此根目录按工序和采集选用任务目录')
  x.add_argument('--pattern',default=None,help='可选：变量名称过滤模式（glob或re:前缀正则）')
  x.add_argument('--batch-size',type=int,default=120)
  execution=x.add_mutually_exclusive_group()
  execution.add_argument('--force',action='store_true',help='归档旧输出目录并从空目录开始')
  execution.add_argument('--resume',action='store_true',help='校验并合并同一轮的B档批次')
- x.set_defaults(func=lambda a:_run_trace_mode(Path(a.source).resolve(),Path(a.out).resolve(),a))
+ x.set_defaults(func=_trace_command)
  from plc_trace.capture.extract_step_variables import add_arguments as setup_arguments, run as trace_setup
  x=sub.add_parser('trace-setup',help='从源码提取变量并生成 Trace 采集配置')
  setup_arguments(x)
@@ -274,9 +323,5 @@ def main():
  wait_arguments(x)
  x.set_defaults(func=wait_steps)
  a=p.parse_args(_expand_trace_shorthand(p, sys.argv[1:]))
- if a.mode=='trace':
-  with lock_run_dir(a.out):
-   a.func(a)
- else:
-  a.func(a)
+ a.func(a)
 if __name__=='__main__':main()

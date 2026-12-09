@@ -1,6 +1,12 @@
 # PLC Trace 工作流
 
-本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **23.8.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **24.0.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+
+## 输出目录
+
+一次采集分析使用一个任务目录，例如 `outputs/包mylar_trace/`。任务根目录只有 `交付/` 和 `过程/`。正式步序表在 `交付/`，待补描述的表、源码证据、Trace 明细、描述批次和运行状态在 `过程/`。打开 `过程/workflow_status.json` 可查 `out`、`process_dir`、`delivery_dir` 和实际工作簿路径。简写的 `-output` 指定存放各任务的父目录。完整命令的 `--out` 指定任务目录本身，例如 `trace --source "工程.xml" --trace "采集目录" --out "outputs"` 会直接写入 `outputs/交付/` 和 `outputs/过程/`。
+
+入口一已经执行等待步分类。需要逐步核对时，将 `wait-steps --out` 指向本次 Trace 的任务目录。汇总表写入 `交付/wait_steps.csv`，专用证据和核对状态写入 `过程/等待核对/`。仅提供 XML、单独做等待分析时，使用独立的任务目录，明细直接写入其 `过程/`。
 
 ## 入口一使用现场屏幕名称
 
@@ -17,10 +23,10 @@
 
 ```sh
 python plc_cli.py trace --source "工序.xml" --trace "采集目录" --hmi "触摸屏工程目录" --out "outputs/本轮"
-python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-index "outputs/本轮/evidence/hmi_index.json" --out "outputs/另一轮"
+python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-index "outputs/本轮/过程/evidence/hmi_index.json" --out "outputs/另一轮"
 ```
 
-`workflow_status.json` 的 `hmi` 记录适配器、输入摘要、直接补名的分支和阶段数。结果为 `no_match` 或 `unsupported` 时，仍生成原有描述和工作簿。使用 `--resume` 时传回同一 HMI 输入。更换工程或索引用新输出目录；旧批次有各自的依据指纹。[索引和绑定约定](plc_trace/resources/hmi/README.md)
+`过程/workflow_status.json` 的 `hmi` 记录适配器、输入摘要、直接补名的分支和阶段数。结果为 `no_match` 或 `unsupported` 时，仍生成原有描述和工作簿。使用 `--resume` 时传回同一 HMI 输入。更换工程或索引用新输出目录；旧批次有各自的依据指纹。[索引和绑定约定](plc_trace/resources/hmi/README.md)
 
 ## 入口一如何区分本步动作与对端等待
 
@@ -66,15 +72,15 @@ PLCopen 工程还支持「步内写请求、常驻设备块执行」的结构。
 从项目根目录运行。每个 `--step` 指定一项，省略时扫描源码中所有具有具体写步出口的步序。只给源码可分析设计意图，附加采集记录可复核每次停留。输入支持 Sysmac IEC 61131-10、PLCopen ST/LD/FBD 和 SMC2 网格导出。采集支持 Sysmac CSV 分卷和原生 `.trace`。平台支持以可还原的指令、接线和调用绑定为限。
 
 ```powershell
-python plc_cli.py wait-steps --source "工程.xml" --trace "采集目录" --step "m_nNextAutoStep[22]=500" --out "outputs/wait_22_500"
+python plc_cli.py wait-steps --source "工程.xml" --trace "采集目录" --step "m_nNextAutoStep[22]=500" --out "outputs/包mylar_trace"
 ```
 
 | 产物 | 如何阅读 |
 | --- | --- |
-| `wait_steps.csv` | 每步一行。源码判定分为等待、动作、动作与等待并存、逻辑判断、直接过渡、待核。同时给出起始步的工时归属、来源、依据和待核事项。提供 Trace 时统计实际观测次数和完整停留中位数。 |
-| `wait_steps.json` | 每个出口的目标、原始条件、串并联条件树、兼容的动作、信号写入位置、对端步序、入口依据和可能的竞争写点。可用程序、网络和源码行号回查。 |
-| `wait_observations.jsonl` | 提供 Trace 时，每次停留一行。按同次采集保留起止 Index、完整性、实际后继、条件采样及对端前后状态。 |
-| `workflow_status.json` | 输入与程序指纹、分析数量、分类计数及待核状态。 |
+| `交付/wait_steps.csv` | 每步一行。源码判定分为等待、动作、动作与等待并存、逻辑判断、直接过渡、待核。同时给出起始步的工时归属、来源、依据和待核事项。提供 Trace 时统计实际观测次数和完整停留中位数。 |
+| `wait_steps.json`（核对过程目录） | 每个出口的目标、原始条件、串并联条件树、兼容的动作、信号写入位置、对端步序、入口依据和可能的竞争写点。可用程序、网络和源码行号回查。 |
+| `wait_observations.jsonl`（核对过程目录） | 提供 Trace 时，每次停留一行。按同次采集保留起止 Index、完整性、实际后继、条件采样及对端前后状态。 |
+| `workflow_status.json`（核对过程目录） | 输入与程序指纹、分析数量、分类计数及待核状态。 |
 
 源码先定位实际写步，再对各出口分析。接收步等待许可、发送步写许可并等待复位、接收方完成后复位，这些相互对应的读写可识别无“等待”注释的握手。对端步号、已识别的执行器调用、定时依赖与所属步注释分别保留。多个出口可承担不同功能。分类只使用可执行指令、门控、跨步读写及已绑定接口。网段标题、变量文档与 A/B 档描述仅用于描述和查阅。对每个条件还记录它是否为此出口必需，以及写入本步的所有已知入口是否都要求它成立。入口成立的结论只覆盖写入时刻。
 
@@ -101,15 +107,15 @@ opencode
 "source/包mylar/PLC程序.xml" --trace-setup -output "D:\工作成果"
 ```
 
-两个任务分别输出到 `D:\工作成果\包mylar_trace` 和 `D:\工作成果\包mylar_trace_setup`。省略 `-output` 时使用 `outputs` 根目录。入口二运行目录放地址清单、可生成的厂商配置和状态文件。候选、判断及动作依据集中在该目录的 `evidence/`。正式地址缺少结构成员类型时，运行目录另有 `missing_member_types.csv` 供补录。同一源码、程序及采集选项重复提交时，校验已有文件后返回当前阶段。不同采集任务或原位置已被其他数据占用时才另选编号。入口一新建独立运行的目录规则见下文。
+两个入口按请求各自创建任务。入口一默认 `<工序名>_trace`，入口二默认 `<工序名>_trace_setup`。相同输入、选项和程序重复提交时复用匹配的任务目录。其它任务已占用同名目录时，程序为本次任务选择编号。入口二的正式地址清单、厂商配置和需现场填写的成员类型模板都在 `交付/`，预览清单、预配置、状态和核对依据在 `过程/`。
 
-入口二省略模式时沿 XML 的写步、分支和功能块实参发现各层步序。各阶段都用原目录的 `static_variables.txt` 保存当前地址，每行一个完整变量名。首轮和补核期间，`workflow_status.json` 的 `trace_targets_stage` 为 `preview`，首轮结合工位自动步声明与实际写点。有些工程把步值放在外部结构中，程序会核对工位实参、同一命令记录里的分支，以及对应阶段对本工位设备的写入。工位启动或等待的同实例子步可进入初选。局部设备流程的完成值用于解释父步的等待，单独列为采集地址需要有独立作业依据。其余工程继续按已有执行关系复核。完整候选始终保存在证据目录。可写入的预配置沿用 `_preview` 文件名。OpenCode 在当前轮完成复核后，用正式地址更新同一份清单，阶段变为 `final`。正式配置只收录能给工位生产工步独立计时的地址，以及经独立核验指定的步序地址。对每个入选动作，核对同一实例的写前步、写后步、动作和运行条件。分散在不同例程的写入与分派按实例和值关联，未知的写前值留空。独立运行 CLI 可按同一协议提交复核结果。[自动发现与合并协议](.opencode/skills/plc-trace-setup/SKILL.md)
+入口二省略模式时沿 XML 的写步、分支和功能块实参发现各层步序。预览地址保存在 `过程/static_variables.txt`，每行一个完整变量名。首轮和补核期间，`过程/workflow_status.json` 的 `trace_targets_stage` 为 `preview`，首轮结合工位自动步声明与实际写点。有些工程把步值放在外部结构中，程序会核对工位实参、同一命令记录里的分支，以及对应阶段对本工位设备的写入。工位启动或等待的同实例子步可进入初选。局部设备流程的完成值用于解释父步的等待，单独列为采集地址需要有独立作业依据。其余工程继续按已有执行关系复核。完整候选始终保存在证据目录。可写入的预配置沿用 `_preview` 文件名。OpenCode 在当前轮完成复核后，将正式清单发布到 `交付/static_variables.txt`，阶段变为 `final`。正式配置只收录能给工位生产工步独立计时的地址，以及经独立核验指定的步序地址。对每个入选动作，核对同一实例的写前步、写后步、动作和运行条件。分散在不同例程的写入与分派按实例和值关联，未知的写前值留空。独立运行 CLI 可按同一协议提交复核结果。[自动发现与合并协议](.opencode/skills/plc-trace-setup/SKILL.md)
 
 在复核候选的同时，程序检查清单遗漏的执行地址。例如，已选通道要等另一机构公布完成结果，而被移入备选的实例有可定位的指令、到位反馈和步值推进，就需要复查该机构的独立计时边界。仅有 `detail` 的理由不足以消除这类源码矛盾。能证明同一作业已由父步计时、属于受限设备服务或其他有据的排除情形时，按该证据确定用途。源码仍不足时保留待复核状态。
 
 判断采集范围时，从工位要计时的作业回到源码。比如翻转工位发出定位命令后同时移动 Z 轴，随后等待定位完成。主步标记的是抵达等待步后剩余的等待时间，夹具内部游标可以分别量两个气缸的定位耗时。若工艺表只记录工位等待，默认采工位主步，两段气缸定位保留为备查。若两条物料通道各自向下游交付一件工件，整组完成值无法标记每件的交接时刻，应保留各通道拥有实际边界的执行步。核对时沿完整实例地址、命令与工况检查，确定要单采某个内部地址时，可在自动发现中用独立 `--reference` 指定该完整路径，并检查正式配置回读结果。
 
-在 `evidence/scope_results.json` 中，`use` 保存提交的用途判断，`effective_use` 记录程序核验后的用途，`admission` 决定该地址是否进入正式清单。若证据中出现 `exclusion_evidence.kind=enclosed_child`，可沿 `parent`、`start_links` 和 `wait_links` 找到父步与具体子实例，通过 `parent_writes`、`child_writes` 核对实际写步，并用 `handbacks` 查看父步放行后接管的执行器。备选表保留该子步的完整地址，便于诊断内部阶段。
+在 `过程/scope_results.json` 中，`use` 保存提交的用途判断，`effective_use` 记录程序核验后的用途，`admission` 决定该地址是否进入正式清单。若证据中出现 `exclusion_evidence.kind=enclosed_child`，可沿 `parent`、`start_links` 和 `wait_links` 找到父步与具体子实例，通过 `parent_writes`、`child_writes` 核对实际写步，并用 `handbacks` 查看父步放行后接管的执行器。备选表保留该子步的完整地址，便于诊断内部阶段。
 
 显式模式匹配源码中的字面引用。也可连续输入多个独立模式，每个模式用引号包住。命中任一模式的变量进入同一清单，完整变量名去重后自然排序。可混用完整名称、通配符和 `re:` 正则；单模式写法继续有效。
 
@@ -125,7 +131,7 @@ python plc_cli.py "source/工程/PLC.xml" "Cell.Phase[*]" "re:Line\.Stage[0-9]+"
 | --- | --- |
 | 唯一任务声明 | 使用该任务的工程名称 |
 | 同一资源有多个任务 | 对每个任务所写的不同通道计数，选择有写入证据且覆盖数唯一最高的任务。所有已选通道进入同一条采集记录 |
-| 没有任务声明、同名任务不能区分、覆盖并列或写入任务跨资源 | 保留变量清单，在 `workflow_status.json` 说明 `needs_review` 的原因。可补充完整工程导出，或使用已核实的 `--task-name` |
+| 没有任务声明、同名任务不能区分、覆盖并列或写入任务跨资源 | 保留变量清单，在 `过程/workflow_status.json` 说明 `needs_review` 的原因。可补充完整工程导出，或使用已核实的 `--task-name` |
 
 `.trace` 的 `Record.TaskName` 指定一个采样任务。默认 `EveryNCycles=1`。已知周期时，名义采样间隔为任务周期乘以分频。自动缓冲按本工作流的 2 秒窗口计算，点数为 `max(10, ceil(2000 / 名义间隔毫秒) + 1)`。事件任务、周期缺失或冲突、无法编码点数时保留模板缓冲值，并记录其来源。分频与缓冲窗口属于采集配置策略。历史采样任务、触发设置和时间戳精度可能由工程师在客户端单独选择。
 
@@ -151,15 +157,15 @@ python plc_cli.py trace-setup --source "source/包mylar/PLC程序.xml" --pattern
 
 Trace 分析支持 TwinCAT Scope `.trace` 和 Sysmac 导出表、分卷目录，时长取同一连续采样段内、进入和离开起始步均有观测的停留中位数。源码原注释优先进入 A 档，其余行由 Agent 按本步证据完成 B 档。
 
-`workflow_status.json` 的 `out` 记录实际运行目录。入口二返回的 `next_action` 指定当前要做的工作。`review_scope` 要求 OpenCode 在当前轮读候选台账，完成用途判断，将输入另存为 `evidence/scope_review_input.json`，按相同采集选项和实际 `--out` 提交 `--scope-results`。未知的成员类型只影响厂商配置能写入的通道。若下一步为 `recheck_scope`，读取 `evidence/scope_recheck.json` 中的具体地址和证据，对照其写点、执行条件和计时归属，修正完整用途判断后在同一目录再次提交。`deliver_results` 表示可以交付本轮结果。先提供正式地址清单及已写入的配置。动作依据可在 `evidence/capture_context.csv` 查阅。可导出通道为零时也交付清单。有入选地址仍欠结构成员声明时，才在交付末尾列出对应成员。
+`过程/workflow_status.json` 的 `out` 记录实际运行目录。入口二返回的 `next_action` 指定当前要做的工作。`review_scope` 要求 OpenCode 在当前轮读候选台账，完成用途判断，将输入另存为 `过程/scope_review_input.json`，按相同采集选项和实际 `--out` 提交 `--scope-results`。未知的成员类型只影响厂商配置能写入的通道。若下一步为 `recheck_scope`，读取 `过程/scope_recheck.json` 中的具体地址和证据，对照其写点、执行条件和计时归属，修正完整用途判断后在同一目录再次提交。`deliver_results` 表示可以交付本轮结果。先提供正式地址清单及已写入的配置。动作依据可在 `过程/capture_context.csv` 查阅。可导出通道为零时也交付清单。有入选地址仍欠结构成员声明时，才在交付末尾列出对应成员。
 
 对仅有一次单向写步的自动步槽位，逐项核对运行使能、工件反馈、下一件重新进入的条件和步值控制的输出。若写入只需运行使能，且缺少独立工件边界的证据，默认留在备查。现场明确指定的通道可通过 `--reference` 保留。
 
 需要补齐配置时，保留程序给出的类型模板，将核实结果另存为输入文件，复用原 `--out` 并传 `--member-types 已核实成员.csv`。程序读取本轮已核验的用途判断，刷新可交付文件。若本轮报告的 `legacy_timing_reviews` 大于零，说明部分历史判断缺少独立计时依据。对这些地址补判，将完整结果另存，再用同一 `--out` 和新的 `--scope-results` 合并，保留已核验判断及工位接口族。要重新独立判定时，可指定新输出根目录，或用完整命令在原目录显式 `--force` 归档重建。旧版已完成目录作为历史结果保留。
 
-在 18.5.1、19.0.0、19.0.1 和 19.0.2 的自动发现任务中，如果已经生成候选或补核文件，用相同 XML、核验输入和采集选项继续原任务。程序校验旧文件并重新核对源码证据后，将当前地址写回原目录的 `static_variables.txt`，已提交的用途判断可继续复核。手工保存的 `scope_review_input.json` 仍在原位置。早期没有请求指纹的首轮目录仍可通过显式提交用途判断重新核验。
+在 18.5.1、19.0.0、19.0.1、19.0.2 和 23.8.0 的自动发现任务中，如果已经生成候选或补核文件，用相同 XML、核验输入和采集选项继续原任务。程序校验旧文件并重新核对源码证据后，按当前阶段将地址清单放到同一任务的 `过程/` 或 `交付/`，已提交的用途判断可继续复核。手工保存的 `scope_review_input.json` 仍在原位置。早期没有请求指纹的首轮目录仍可通过显式提交用途判断重新核验。
 
-入口二在 `workflow_status.json` 中分别报告以下数量。
+入口二在 `过程/workflow_status.json` 中分别报告以下数量。
 
 | 字段 | 可核对的内容 |
 | --- | --- |
@@ -170,9 +176,9 @@ Trace 分析支持 TwinCAT Scope `.trace` 和 Sysmac 导出表、分卷目录，
 | `reference_selected_variables` | 出现在独立核验输入且最终入选的地址，包含与源码已确认地址的交集。 |
 | `optional_variables`、`configured_variables` | 备选表的实际行数、正式配置回读的实际通道数。 |
 
-入口一简写遇到已占用目录时另开编号。`prepared_b_tier_pending` 时完成本轮 `batches_desc/*.result.json`，再以相同参数加 `--resume`。`done_with_review` 表示已出表且有待核项。
+入口一简写重复提交同一任务时复用并校验已准备的文件。`prepared_b_tier_pending` 时完成本轮 `过程/batches_desc/*.result.json`，再以相同任务目录加 `--resume`。`done_with_review` 表示已出表且有待核项。
 
-入口二的配置在客户端导入并完成现场采集后，可将实测导出交给入口一。范围确定后，`static_variables.txt` 列出所有入选地址。Sysmac 配置缺少部分叶类型时，已核实的地址写入 `*_trace_config_partial.csv`，其余地址及原因见 `evidence/unresolved_types.csv`。程序回读待发布配置中的实际地址和类型。`configured_variables` 是实际写入数，`configuration_complete` 表示配置含全部入选地址。自动发现可加 `--reference 核验表.xlsx`，也支持起止条件 TSV、每行一个地址的文本和含“变量,类型”的 CSV。核验输入应来自人工工步起止表或已确认用于工步计时的通道。首轮候选和历史工作流自动生成的配置不能用于自证。独立核对地址清单与实际配置两处差集，精确地址的可信类型可以补齐缺失声明。若 XML 指向外部结构且缺成员定义，可从原工程核实 `missing_member_types.csv` 里的“数据类型”，另存后传 `--member-types 已核实成员.csv`。步值的范围和相似变量的类型都不足以补写声明。同一已声明结构的同名标量成员共用核实结果；不同结构、未知中间层和数组成员分别核对。已有带类型的具体地址也可以佐证同一外部成员。差集与解析缺口见状态文件的 `coverage`。有部分配置而缺已选地址时状态为 `needs_review`。Sysmac 也支持用 REAL 或 LREAL 存储整数步值的离散序列。入口一依据源码确认步序，逐样本核对整数值，小数样点记为该通道缺口。对于已核实的专用步序数组，备选清单列出仅有固定引用的槽位，状态文件区分独立执行步与仅有引用的槽位。其他预留槽位可按 `evidence/step_array_coverage.csv` 的声明边界复查。外层执行条件及 XML 写点见 `evidence/capture_context.csv`。
+入口二的配置在客户端导入并完成现场采集后，可将实测导出交给入口一。范围确定后，`static_variables.txt` 列出所有入选地址。Sysmac 配置缺少部分叶类型时，已核实的地址写入 `*_trace_config_partial.csv`，其余地址及原因见 `过程/unresolved_types.csv`。程序回读待发布配置中的实际地址和类型。`configured_variables` 是实际写入数，`configuration_complete` 表示配置含全部入选地址。自动发现可加 `--reference 核验表.xlsx`，也支持起止条件 TSV、每行一个地址的文本和含“变量,类型”的 CSV。核验输入应来自人工工步起止表或已确认用于工步计时的通道。首轮候选和历史工作流自动生成的配置不能用于自证。独立核对地址清单与实际配置两处差集，精确地址的可信类型可以补齐缺失声明。若 XML 指向外部结构且缺成员定义，可从原工程核实 `missing_member_types.csv` 里的“数据类型”，另存后传 `--member-types 已核实成员.csv`。步值的范围和相似变量的类型都不足以补写声明。同一已声明结构的同名标量成员共用核实结果；不同结构、未知中间层和数组成员分别核对。已有带类型的具体地址也可以佐证同一外部成员。差集与解析缺口见状态文件的 `coverage`。有部分配置而缺已选地址时状态为 `needs_review`。Sysmac 也支持用 REAL 或 LREAL 存储整数步值的离散序列。入口一依据源码确认步序，逐样本核对整数值，小数样点记为该通道缺口。对于已核实的专用步序数组，备选清单列出仅有固定引用的槽位，状态文件区分独立执行步与仅有引用的槽位。其他预留槽位可按 `过程/step_array_coverage.csv` 的声明边界复查。外层执行条件及 XML 写点见 `过程/capture_context.csv`。
 
 ## 目录与职责
 
@@ -226,7 +232,7 @@ Sysmac 梯级注释按写点所在网络及起始步号对应到原文。相同�
 
 采样连续而步值不动的时段按实测保留。遇到缺口，每个通道从恢复后的首个样本重新跟踪。缺口两端的值供审计，不能据此补出中间路径。工作簿「采样缺口」和 `trace_sampling_gaps.json` 给出采集内时间、上下文端点和通道范围。每行证据链区分观测发生次数与有效计时次数。
 
-自动发现的控制证据及用途结论见 `evidence/step_variable_discovery.json`，按通道阅读的摘要见 `evidence/scope_candidates.jsonl`。Sysmac 和 PLCopen 源码都区分“父步给子步写启动值”和“父步读子步完成值后推进”。摘要中的 `parent_links` 按父地址列出两类关系的证据编号，可在完整台账中核对实际写点及条件。对于含标准触发器的 Sysmac 有界 FOR 循环，解析器核对省略逻辑可能写到的变量，保留能够定位的独立写步。条件尚未完整解析的写点会标记 `guard_complete=false`。自动采集结果以正式 `static_variables.txt` 的完整变量名和导入文件回读数为准。升级后应按本轮证据复核工位计时边界。需诊断局部实例时，按完整绑定路径提交独立指定的地址。
+自动发现的控制证据及用途结论见 `过程/step_variable_discovery.json`，按通道阅读的摘要见 `过程/scope_candidates.jsonl`。Sysmac 和 PLCopen 源码都区分“父步给子步写启动值”和“父步读子步完成值后推进”。摘要中的 `parent_links` 按父地址列出两类关系的证据编号，可在完整台账中核对实际写点及条件。对于含标准触发器的 Sysmac 有界 FOR 循环，解析器核对省略逻辑可能写到的变量，保留能够定位的独立写步。条件尚未完整解析的写点会标记 `guard_complete=false`。自动采集结果以正式 `static_variables.txt` 的完整变量名和导入文件回读数为准。升级后应按本轮证据复核工位计时边界。需诊断局部实例时，按完整绑定路径提交独立指定的地址。
 
 入口二按状态中的 `trace_targets` 找到当前阶段的地址名单。首轮预配置路径在 `preview_configuration`，正式配置路径在 `configuration`，`needs_review` 也可能已有 `_partial.csv` 可交付。汇川输出 `.trace`，Sysmac 输出零样本 `.csv`。在 Sysmac Studio 中按地址登记目标并核对模板的采样任务。
 
@@ -244,7 +250,7 @@ opencode debug skill
 内部工具用完整模块名执行。
 
 ```powershell
-python -m plc_trace.diagnostics --run "outputs/包mylar_trace" --start "Cell.Phase[1]=10" --out "outputs/诊断"
+python -m plc_trace.diagnostics --run "outputs/包mylar_trace" --start "Cell.Phase[1]=10" --out "outputs/包mylar_trace/过程/诊断"
 python -m plc_trace.description.action_describe validate --run "outputs/包mylar_trace"
 ```
 

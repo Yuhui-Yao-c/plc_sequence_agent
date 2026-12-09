@@ -13,7 +13,8 @@ from tests.test_capture_coverage import neutral, sysmac
 def restore_flat_layout(out, status):
     """Recreate the 18.5.1 flat checkpoint with the same source-derived evidence."""
     prior = dict(status)
-    prior.pop('trace_targets_stage')
+    for key in ('process_dir', 'delivery_dir', 'trace_targets_stage'):
+        prior.pop(key)
     prior.update(version='18.5.1', static_variables=0, discovery='step_variable_discovery.json',
                  request_sha256=hashlib.sha256(b'previous pipeline request').hexdigest())
     hashes = {}
@@ -22,7 +23,11 @@ def restore_flat_layout(out, status):
         if file.parent != out:
             file.rename(out / file.name)
         hashes[file.name] = digest
-    (out / 'evidence').rmdir()
+    (out / '过程/workflow_status.json').unlink()
+    (out / '过程').rmdir()
+    (out / '交付').rmdir()
+    if prior.get('preview_configuration'):
+        prior['preview_configuration'] = str(out / Path(prior['preview_configuration']).name)
     static = out / 'static_variables.txt'
     preview = out / 'trace_targets_preview.txt'
     static.rename(preview)
@@ -60,9 +65,9 @@ class SetupMigrationTests(unittest.TestCase):
         new = self.run_setup()
         self.assertEqual(new['out'], str(self.out))
         self.assertEqual(new['trace_targets_stage'], 'preview')
-        self.assertEqual((self.out / 'static_variables.txt').read_bytes(), addresses)
+        self.assertEqual(Path(new['trace_targets']).read_bytes(), addresses)
         self.assertFalse(Path(old['trace_targets']).exists())
-        self.assertTrue((self.out / 'evidence' / old['discovery']).is_file())
+        self.assertTrue((self.out / '过程' / old['discovery']).is_file())
         self.assertFalse((self.out / old['discovery']).exists())
         self.assertEqual(user_file.read_bytes(), b'field work in progress')
         self.assertEqual(self.run_setup(), new)
@@ -91,15 +96,33 @@ class SetupMigrationTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(resumed['scope_recheck']).read_bytes())['items'], queue)
         self.assertFalse(Path(pending['scope_recheck']).exists())
         self.assertFalse((self.out / 'scope_results.json').exists())
-        self.assertTrue((self.out / 'evidence/scope_results.json').is_file())
+        self.assertTrue((self.out / '过程/scope_results.json').is_file())
         self.assertEqual(self.run_setup(), resumed)
 
     def test_pending_canonical_runs_resume_in_place(self):
-        old = self.run_setup()
-        marker = self.out / 'workflow_status.json'
-        for version in ('19.0.1', '19.0.2'):
+        for version in ('19.0.1', '19.0.2', '23.8.0'):
             with self.subTest(version=version):
-                marker.write_text(json.dumps(dict(old, version=version, request_sha256='old pipeline')))
+                old = self.run_setup()
+                evidence = self.out / 'evidence'
+                evidence.mkdir()
+                old.pop('process_dir')
+                old.pop('delivery_dir')
+                hashes = {}
+                for rel, digest in old['artifact_sha256'].items():
+                    file = self.out / rel
+                    is_public = str(file) in (old['trace_targets'], old.get('preview_configuration'))
+                    dest = (self.out if is_public else evidence) / file.name
+                    file.rename(dest)
+                    hashes[dest.relative_to(self.out).as_posix()] = digest
+                old['trace_targets'] = str(self.out / 'static_variables.txt')
+                if old.get('preview_configuration'):
+                    old['preview_configuration'] = str(self.out / Path(old['preview_configuration']).name)
+                old['discovery'] = 'evidence/step_variable_discovery.json'
+                (self.out / '过程/workflow_status.json').unlink()
+                (self.out / '过程').rmdir()
+                (self.out / '交付').rmdir()
+                (self.out / 'workflow_status.json').write_text(json.dumps(dict(
+                    old, version=version, artifact_sha256=hashes, request_sha256='old pipeline')))
                 new = self.run_setup()
                 self.assertEqual(new['out'], str(self.out))
                 self.assertEqual(new['trace_targets_stage'], 'preview')

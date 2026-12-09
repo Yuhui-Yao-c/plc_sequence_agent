@@ -35,7 +35,7 @@ CASE Cal OF 1: IF TestOn THEN Cal:=2; END_IF; 2: Cal:=1; END_CASE;
         result = generate(self.source, self.out)
         self.assertEqual(result['trace_targets_stage'], 'preview')
         self.assertEqual(Path(result['trace_targets']).read_text().splitlines(), ['工件阶段[0]', '工件阶段[1]'])
-        ledger = json.loads((self.out / 'evidence/step_variable_discovery.json').read_bytes())
+        ledger = json.loads((self.out / '过程/step_variable_discovery.json').read_bytes())
         self.assertTrue({'工件阶段[0]', 'Line.Cal', 'Spare'} <= {r['name'] for r in ledger['candidates']})
         # Even a review that presents a manual calibration as production must
         # connect its asserted boundary to work in normal production.
@@ -52,7 +52,7 @@ CASE Cal OF 1: IF TestOn THEN Cal:=2; END_IF; 2: Cal:=1; END_CASE;
         self.assertEqual(result['trace_targets_stage'], 'final')
         self.assertIn('工件阶段[0]', Path(result['trace_targets']).read_text().splitlines())
         self.assertNotIn('Line.Cal', Path(result['trace_targets']).read_text().splitlines())
-        roles = json.loads((self.out / 'evidence/scope_results.json').read_bytes())['decisions']
+        roles = json.loads((self.out / '过程/scope_results.json').read_bytes())['decisions']
         cal = next(r for r in roles if r['name'] == 'Line.Cal')
         self.assertEqual((cal['admission'], cal['exclusion_evidence']['kind']), ('review', 'service_section_review'))
 
@@ -61,7 +61,7 @@ CASE Cal OF 1: IF TestOn THEN Cal:=2; END_IF; 2: Cal:=1; END_CASE;
         ref.write_text('Line.Cal\n', encoding='utf-8')
         first = generate(self.source, self.out, reference=ref)
         self.assertIn('Line.Cal', Path(first['trace_targets']).read_text().splitlines())
-        inv = json.loads((self.out / 'evidence/step_variable_discovery.json').read_bytes())
+        inv = json.loads((self.out / '过程/step_variable_discovery.json').read_bytes())
         path = self.root / 'review.json'
         path.write_text(json.dumps(neutral(inv)), encoding='utf-8')
         final = generate(self.source, self.out, reference=ref, scope_results=path)
@@ -113,7 +113,7 @@ IF Q[5]=0 THEN AcceptTray:=TRUE; END_IF;
                 path.write_text(json.dumps(review), encoding='utf-8')
                 final = generate(self.source, out, scope_results=path, reference=reference)
                 self.assertEqual(set(Path(final['trace_targets']).read_text().splitlines()), names)
-                rows = json.loads((out / 'evidence/scope_results.json').read_bytes())['decisions']
+                rows = json.loads((out / '过程/scope_results.json').read_bytes())['decisions']
                 latch = next(r for r in rows if r['name'] == 'Q[1]')
                 self.assertEqual(latch['admission'], 'retained' if use_reference else 'review')
                 self.assertEqual(latch['exclusion_evidence']['kind'], 'operating_enable_only')

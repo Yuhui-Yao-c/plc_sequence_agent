@@ -32,6 +32,7 @@ from plc_trace.capture.plcopen_tasks import (
 )
 from plc_trace.capture.station_scope import at_path, declaration
 from plc_trace.capture.setup_migration import can_migrate_pending
+from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, task_root
 from plc_trace.capture.setup_output import (
     SCOPE_ACTIONS, artifact_name, legacy_pending, matches_request, publish, read_status, recorded_artifact,
     select_run_dir, verify_files, verify_scope_upgrade,
@@ -710,7 +711,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
     out = Path(out)
     if choose_available:
         out = select_run_dir(out.parent.resolve() / out.name, request, compatible=compatible_pending)
-    out = out.resolve()
+    out = task_root(out)
     if (any(p and p.is_relative_to(out) for p in (source_input, source, reference, Path.cwd()))
             or (force and member_types and member_types.is_relative_to(out))
             or PROJECT_ROOT.is_relative_to(out)):
@@ -916,7 +917,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
             files['unresolved_types.csv'] = _csv_bytes(('变量', '类型问题'), sorted(unresolved.items()))
         member_template = None
         if member_gaps and not preview:
-            member_template = out / 'missing_member_types.csv'
+            member_template = out / artifact_name('missing_member_types.csv')
             files['missing_member_types.csv'] = _csv_bytes(MEMBER_COLUMNS, member_gaps)
         config, exported = None, set()
         configurable = [c for c in ordered if c['name'] not in unresolved]
@@ -930,7 +931,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
                              else _inovance_config(template, configurable, task, digest))
             exported = verify_config(files[config], capture_format, configurable)
         delivery = {
-            'trace_targets': str(out / targets), 'trace_target_count': len(ordered),
+            'trace_targets': str(out / artifact_name(targets, preview=preview)), 'trace_target_count': len(ordered),
             'trace_targets_stage': 'preview' if preview else 'final',
             'member_type_template': str(member_template) if member_template else None,
             'member_types_sha256': member_sha or (pending or {}).get('member_types_sha256'),
@@ -939,7 +940,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
                                       for (owner, member), kind in sorted(verified_members.items())],
         }
         if preview:
-            delivery.update(preview_configuration=str(out / config) if config else None,
+            delivery.update(preview_configuration=str(out / artifact_name(config, preview=True)) if config else None,
                             preview_configured_variables=len(exported), preview_unresolved_types=unresolved)
         final_channels = {} if preview else channels
         final_exported = set() if preview else exported
@@ -947,7 +948,8 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
             'version': __version__, 'mode': 'trace_setup',
             'status': discovery_status or ('done' if config and len(exported) == len(ordered) else 'needs_review'),
             'next_action': SCOPE_ACTIONS.get(discovery_status, 'deliver_results'),
-            'out': str(out), 'configuration': str(out / config) if config and not preview else None,
+            'out': str(out), 'process_dir': str(out / PROCESS), 'delivery_dir': str(out / DELIVERY),
+            'configuration': str(out / artifact_name(config)) if config and not preview else None,
             'configured_variables': len(final_exported), **delivery,
             'source': str(source), 'source_sha256': digest, 'source_format': source_format,
             'pattern': matcher.single_pattern if matcher else None,
@@ -1034,11 +1036,11 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
         if member_types and fingerprint(member_types) != member_sha:
             raise ValueError('成员类型表在执行期间发生变化，请重新运行')
         report['request_sha256'] = request
-        files = {artifact_name(name): data for name, data in files.items()}
+        files = {artifact_name(name, preview=preview): data for name, data in files.items()}
         report['artifact_sha256'] = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
         if scope_bytes is not None:
             report['scope_input_sha256'] = previous_scope_sha or hashlib.sha256(scope_bytes).hexdigest()
-        files['workflow_status.json'] = json.dumps(report, ensure_ascii=False, indent=2).encode('utf-8')
+        files[artifact_name(STATUS)] = json.dumps(report, ensure_ascii=False, indent=2).encode('utf-8')
         publish(out, files, force=force, completing=pending is not None)
         return report
 

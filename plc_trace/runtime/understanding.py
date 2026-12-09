@@ -1,7 +1,6 @@
 """Offline wait-step analysis of concrete source writes and optional sampled signals."""
 import csv
 import json
-import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -9,7 +8,8 @@ from tempfile import TemporaryDirectory
 
 from plc_trace import __version__
 from plc_trace.analysis.wait_steps import WaitIndex
-from plc_trace.runtime.workflow import _check_output_location, _fresh_output, fingerprint, lock_run_dir, pipeline_fingerprint
+from plc_trace.runtime.workflow import _check_output_location, fingerprint, lock_run_dir, pipeline_fingerprint
+from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
 from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
 from plc_trace.trace.wait_observations import Observations
 from plc_trace.trace.phase_replay import build_phase_report
@@ -23,7 +23,7 @@ def add_arguments(parser):
                         help='可重复，省略则分析全部有具体写步出口的步序')
     parser.add_argument('--trace', help='可选，Sysmac CSV、分卷目录或原生 .trace 文件')
     parser.add_argument('--sample-interval-ms', type=float, help='已知固定采样周期（毫秒）')
-    parser.add_argument('--out', required=True, help='独立运行目录')
+    parser.add_argument('--out', required=True, help='任务目录。可指定本次 Trace 运行目录以追加等待核对')
     parser.add_argument('--force', action='store_true', help='归档已有工作流产物后重新生成')
 
 
@@ -54,7 +54,7 @@ def csv_summary(path, steps):
 def run(args):
     source = Path(args.source).resolve()
     trace = Path(args.trace).resolve() if args.trace else None
-    out = Path(args.out).resolve()
+    out = task_root(args.out)
     _check_output_location(out)
     if any(p.is_relative_to(out) for p in [source, Path(args.source).absolute()]) or (
             trace and (trace.is_relative_to(out) or out.is_relative_to(trace) or Path(args.trace).absolute().is_relative_to(out))):
@@ -64,17 +64,63 @@ def run(args):
             raise ValueError('指定采样周期需要 --trace')
         _specified_period(args.sample_interval_ms)
     with lock_run_dir(out):
-        if out.exists() and (not out.is_dir() or (any(out.iterdir()) and not args.force)):
-            raise ValueError('请指定空的输出目录，或用 --force 归档已有工作流结果')
+        parent = read_status(out)
+        attached = parent.get('mode') == 'trace'
+        evidence = Path(PROCESS) / '等待核对' if attached else Path(PROCESS)
+        marker = (evidence / STATUS).as_posix()
+        summary = (Path(DELIVERY) / 'wait_steps.csv').as_posix()
         inputs = dict(source_sha256=fingerprint(source), trace_sha256=trace_input_digest(trace) if trace else None)
+        pipeline = pipeline_fingerprint()
+        if attached:
+            prepared = checked_child(out, Path(PROCESS) / 'trace_prepared.json')
+            if not prepared.is_file():
+                raise ValueError('追加等待核对需要当前布局的 Trace 任务，请先用新版生成采集表')
+            cached = json.loads(prepared.read_bytes())
+            base = cached['inputs']
+            if (parent.get('run_id') != cached['run_id'] or pipeline != base['pipeline_sha256']
+                    or inputs['source_sha256'] != base['source_sha256']
+                    or trace and inputs['trace_sha256'] != base['trace_sha256']):
+                raise ValueError('等待核对与本轮 Trace 的源码、采集或程序版本不一致')
+            if trace and args.sample_interval_ms is None:
+                args.sample_interval_ms = base['options']['sample_interval_ms']
+        elif parent and parent.get('mode') != 'wait-steps':
+            raise ValueError('输出目录属于其他任务，请指定本次 Trace 目录或空目录')
+        request = dict(**inputs, pipeline_sha256=pipeline, steps=sorted(set(args.step or ())),
+                       sample_interval_ms=args.sample_interval_ms, parent_run_id=parent.get('run_id') if attached else None)
+        current = checked_child(out, marker)
+        prior = json.loads(current.read_bytes()) if current.is_file() else {}
+        owned = {}
+        if prior:
+            if prior.get('mode') != 'wait-steps' or prior.get('out') != str(out):
+                raise ValueError('已有核对文件不属于本次任务')
+            expected = {summary, *((evidence / n).as_posix() for n in (
+                'wait_steps.json', 'wait_observations.jsonl', 'trace_step_phases.json', 'trace_phase_visits.jsonl'))}
+            owned = dict(prior.get('artifact_sha256', {}))
+            if not {summary, (evidence / 'wait_steps.json').as_posix()} <= owned.keys() <= expected:
+                raise ValueError('已有等待核对报告的文件清单无效')
+            current_hashes = {name: fingerprint(path) for name in owned
+                              if (path := checked_child(out, name)).is_file()}
+            if not args.force and current_hashes != owned:
+                raise ValueError('已有等待核对文件缺失或已修改，请核对该次运行')
+            owned = current_hashes
+            owned[marker] = fingerprint(current)
+            if not args.force and prior.get('request') == request:
+                print(json.dumps(prior, ensure_ascii=False, indent=2))
+                return prior
+            if not args.force:
+                raise ValueError('已有其它范围的等待核对，请合并 --step 并用 --force 替换本次核对')
+        elif not attached and out.exists() and (not out.is_dir() or (any(out.iterdir()) and not args.force)):
+            raise ValueError('请指定空的输出目录，或用 --force 归档已有工作流结果')
         print('解析 PLC 写步出口、放行条件与信号写入点', file=sys.stderr, flush=True)
         index = WaitIndex(source)
         steps = [index.analyze(*key) for key in index.targets(args.step)]
         if not steps:
             raise ValueError('源码中没有找到可解析的具体写步出口')
         with TemporaryDirectory(dir=out.parent, prefix='.plc-waits-') as temporary:
-            stage = Path(temporary) / 'result'
-            stage.mkdir()
+            staged_run = Path(temporary) / 'result'
+            stage = staged_run / evidence
+            stage.mkdir(parents=True)
+            (staged_run / DELIVERY).mkdir()
             recordings = []
             if trace:
                 print('逐次核对采样边界、对端步序与已采集的条件', file=sys.stderr, flush=True)
@@ -90,26 +136,25 @@ def run(args):
             phase_counts = build_phase_report(stage, plans, plans, outcomes, index.trace_aliases(),
                                               trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
-            csv_summary(stage/'wait_steps.csv', steps)
+            csv_summary(staged_run / summary, steps)
             write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v3', dialect=index.dialect,
                        source_issues=index.issues, recordings=recordings, steps=[s.report for s in steps]))
             if inputs['source_sha256'] != fingerprint(source) or (trace and inputs['trace_sha256'] != trace_input_digest(trace)):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')
             status = dict(mode='wait-steps', version=__version__, out=str(out), source=str(source),
-                          trace=str(trace) if trace else None, **inputs, pipeline_sha256=pipeline_fingerprint(),
+                          trace=str(trace) if trace else None, **inputs, pipeline_sha256=pipeline, request=request,
+                          process_dir=str(out / evidence), delivery_dir=str(out / DELIVERY), summary=str(out / summary),
                           source_steps=len(steps), classifications=counts, recordings=len(recordings), step_phases=phase_counts,
                           status='done_with_review' if any(v for k,v in index.issues.items() if k != 'adapter_counts') or counts['review'] or phase_counts['review_exits'] or any(
                               s.report['unresolved_exits'] or any(e['competing_write'] or e['classification']=='review'
                               for e in s.report['exits']) or (trace and not s.report['trace']['observed_exits'])
                               for s in steps) else 'done')
-            write_json(stage/'workflow_status.json', status)
-            previous = _fresh_output(out, args.force)
-            try:
-                out.rmdir()
-                os.replace(stage, out)
-            except OSError:
-                if previous and not out.exists():
-                    Path(previous).rename(out)
-                raise
+            status['artifact_sha256'] = {p.relative_to(staged_run).as_posix(): fingerprint(p)
+                                         for p in staged_run.rglob('*') if p.is_file()}
+            write_json(staged_run / marker, status)
+            if attached:
+                publish_update(out, staged_run, owned, marker, archive=bool(prior))
+            else:
+                publish_run(out, staged_run, args.force)
     print(json.dumps(status, ensure_ascii=False, indent=2))
     return status

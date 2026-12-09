@@ -5,6 +5,7 @@ A missing state is NOT automatically a GT error. Source comments are not code.
 from __future__ import annotations
 import argparse,csv,json
 from pathlib import Path
+from plc_trace.runtime.run_layout import process_directory
 from plc_trace.analysis.boundary_logic import parse,canonical,positive_states,comparisons,BoundarySyntaxError
 from plc_trace.analysis.boundary_normalizer import load_graph,empty_graph,normalize_rows,write_csv
 
@@ -18,7 +19,7 @@ def read_rows(p):
         return list(csv.DictReader(f,delimiter='\t' if '\t' in first else ','))
 
 def diagnose(run,start,end='',graph=None):
-    run=Path(run)
+    run=process_directory(run)
     if graph is None:
         gp=run/'source_transition_graph.json';graph=load_graph(gp) if gp.exists() else empty_graph()
     label=positive_states(parse(start))
@@ -53,8 +54,8 @@ def diagnose(run,start,end='',graph=None):
             '行号口径':'输出阶段行号为CSV记录行号（含表头），不是含多行单元格的文本物理行号','不是覆盖率统计':not bool(end)}
 
 def run_lookup(run,starts,out,ends=None):
-    out=Path(out);run=Path(run).resolve()
-    if out.resolve()==run:raise ValueError('诊断输出需独立子目录；不得覆盖预测文件')
+    out=Path(out);root=Path(run).resolve();run=process_directory(root)
+    if out.resolve() in (root, run):raise ValueError('诊断输出需独立子目录；不得覆盖预测文件')
     if ends and len(ends)!=len(starts):raise ValueError('开始/结束标签数量不同')
     out.mkdir(parents=True,exist_ok=True)
     gp=run/'source_transition_graph.json';graph=load_graph(gp) if gp.exists() else empty_graph()

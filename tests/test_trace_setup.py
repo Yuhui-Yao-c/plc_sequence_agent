@@ -58,7 +58,7 @@ class TraceSetupTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report['version'], __version__)
         variables = ['Cell.Phase[2]', 'Cell.Phase[3]', 'Cell.Phase[10]']
-        self.assertEqual((self.out / 'static_variables.txt').read_text(encoding='utf-8').splitlines(), variables)
+        self.assertEqual((self.out / '交付/static_variables.txt').read_text(encoding='utf-8').splitlines(), variables)
         self.assertEqual(report['dynamic_variables'], ['Cell.Phase[Map[Grid[8]]]'])
         self.assertEqual(before, self.source.read_bytes())
         trace = Path(report['configuration'])
@@ -152,9 +152,8 @@ class TraceSetupTests(unittest.TestCase):
         self.assertEqual(report['status'], 'needs_review')
         self.assertIsNone(report['configuration'])
         self.assertEqual(set(report['unresolved_types']), {'Flags', 'States[3]', 'Unknown'})
-        self.assertEqual({p.name for p in self.out.iterdir()}, {'static_variables.txt', 'workflow_status.json',
-                                                               'evidence'})
-        self.assertEqual([p.name for p in (self.out / 'evidence').iterdir()], ['unresolved_types.csv'])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
+        self.assertEqual({p.name for p in (self.out / '过程').iterdir()}, {'workflow_status.json', 'unresolved_types.csv'})
         self.assertEqual(set(Path(report['trace_targets']).read_text().splitlines()), {'Flags', 'States[3]', 'Unknown'})
         rebuilt = generate(self.source, self.out, 'Unknown', default_type='DINT', force=True)
         self.assertEqual(rebuilt['status'], 'done')
@@ -169,8 +168,8 @@ class TraceSetupTests(unittest.TestCase):
         self.assertEqual(Path(first['configuration']).read_bytes(), before)
         self.assertEqual(list(self.root.glob('setup.previous-*')), [])
         generate(self.source, self.out, 'Step[2]', force=True)
-        archive, = self.root.glob('setup.previous-*')
-        self.assertEqual((archive / Path(first['configuration']).name).read_bytes(), before)
+        archive, = (self.out / '过程/历史运行').iterdir()
+        self.assertEqual((archive / '交付' / Path(first['configuration']).name).read_bytes(), before)
         other = self.root / 'trace-analysis'
         other.mkdir()
         (other / 'workflow_status.json').write_text('{"mode":"trace"}', encoding='utf-8')
@@ -190,7 +189,7 @@ class TraceSetupTests(unittest.TestCase):
         args = {'reference': ref, 'choose_available': True}
         first = generate(self.source, self.out, **args)
         self.assertEqual(first['status'], 'scope_review_pending')
-        inventory = json.loads((self.out / 'evidence/step_variable_discovery.json').read_bytes())
+        inventory = json.loads((self.out / '过程/step_variable_discovery.json').read_bytes())
         scope = self.root / 'scope.json'
         scope.write_text(json.dumps({'inventory_sha256': inventory['inventory_sha256'], 'decisions': [
             {'name': r['name'], 'role': 'uncertain', 'reason': '独立地址可核对', 'basis': ['t1']}
@@ -214,8 +213,8 @@ class TraceSetupTests(unittest.TestCase):
         self.assertEqual({c['name']: c['type'] for c in final['channels']},
                          {'Left.Phase': 'UINT', 'Right.Phase': 'DINT', 'Known': 'INT'})
         self.assertTrue(final['configuration_complete'])
-        self.assertEqual(list(self.out.glob('*trace_config*.csv')), [Path(final['configuration'])])
-        self.assertFalse((self.out / 'missing_member_types.csv').exists())
+        self.assertEqual(list((self.out / '交付').glob('*trace_config*.csv')), [Path(final['configuration'])])
+        self.assertFalse((self.out / '交付/missing_member_types.csv').exists())
         self.assertTrue(supplement.exists())
         self.assertEqual(generate(self.source, self.out, scope_results=scope, **args), final)
         self.assertFalse((self.root / 'setup_2').exists())
@@ -245,7 +244,7 @@ class TraceSetupTests(unittest.TestCase):
             + ' '.join(f'CASE {n} OF 2: IF Ready THEN {n}:=8; END_IF; 8: {n}:=2; END_CASE;' for n in names)
             + '</ST></BodyContent></Program>')
         generate(self.source, self.out)
-        inventory = json.loads((self.out / 'evidence/step_variable_discovery.json').read_bytes())
+        inventory = json.loads((self.out / '过程/step_variable_discovery.json').read_bytes())
         old = []
         for n in names:
             old.append({'name': n, 'role': 'component_sequence', 'basis': ['t1'], 'reason': '机械动作',
@@ -257,7 +256,7 @@ class TraceSetupTests(unittest.TestCase):
         self.assertEqual((empty['status'], empty['legacy_timing_reviews'], empty['static_variables']),
                          ('needs_review', 2, 0))
         self.assertIsNone(empty['configuration'])
-        self.assertFalse(list(self.out.glob('*trace_config*.csv')))
+        self.assertFalse(list((self.out / '交付').glob('*trace_config*.csv')))
         old[-1]['timing_basis'] = {'scope': 'workstation', 'operation': '送料', 'boundary_write': 't1'}
         first.write_text(json.dumps(review))
         partial = generate(self.source, self.out, scope_results=first)

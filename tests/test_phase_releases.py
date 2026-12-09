@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tests import reported_workbook
 from openpyxl import load_workbook
 from plc_trace.cli import main
 
@@ -179,7 +180,7 @@ class ReleaseTests(unittest.TestCase):
         args = ['plc_cli.py','trace','--source',str(self.path),'--trace',str(trace),'--out',str(dest)]
         with patch('sys.argv', args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
-        book = load_workbook(next(dest.glob('*.xlsx')), read_only=True)
+        book = load_workbook(reported_workbook(dest), read_only=True)
         try:
             coverage = iter(book['拆分核对'].values)
             fields = next(coverage)

@@ -65,7 +65,7 @@ class BranchSemanticsTests(unittest.TestCase):
         with patch('sys.argv', ['plc_cli.py', 'trace', '--source', str(source), '--trace', str(path),
                                 '--out', str(run)]), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
-        return run
+        return run / '过程'
 
     def read(self, run, name):
         with (run / name).open(encoding='utf-8-sig', newline='') as stream:

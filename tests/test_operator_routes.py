@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tests import reported_workbook
 from openpyxl import load_workbook
 
 from plc_trace.analysis.wait_steps import WaitIndex
@@ -132,10 +133,10 @@ class OperatorRouteTests(unittest.TestCase):
                 args = ['plc_cli.py','trace','--source',str(src),'--trace',str(data),'--out',str(out)]
                 with patch('sys.argv',args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                     main()
-                with (out/'trace_branch_observations.csv').open(encoding='utf-8-sig') as f:
+                with (out/'过程/trace_branch_observations.csv').open(encoding='utf-8-sig') as f:
                     record, = [r for r in csv.DictReader(f) if r['开始标签']=='Phase=73']
                 self.assertEqual(bool(record['采样归属分支']), levels[2]==levels[3])
-                book = load_workbook(next(out.glob('*.xlsx')),read_only=True)
+                book = load_workbook(reported_workbook(out),read_only=True)
                 try:
                     row, = [r for r in book.active.values if r[8:10]==('Phase=73','Phase=91')]
                     self.assertEqual((row[3],row[6]),(expected,20))

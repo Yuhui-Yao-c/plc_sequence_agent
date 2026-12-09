@@ -21,7 +21,7 @@ node plc_trace/resources/hmi/export-index.mjs "mt8000/project" "hmi_index.json"
 
 MT8000 的 `Application.<GVL>.<变量路径>` 按 PLCopen 声明和本地遮蔽解析。无明确 PLC 摘要时，每个连接通过两组独立的 PLC 声明核对工程，其中一组须能解析到具体的数组元素或成员。只有一个通用开关时可使用已核实 PLC 摘要的索引。其它适配器可提供由工程通信映射核验的 `plc_symbol`、`plc_type`，并在索引顶层指定完整 `plc_sha256`。按作用域使用的绑定增加与 PLC 写点 `program` 相同的 `scope`。非 PLCopen 工程须有此作用域及明确的映射；例如 Sysmac 的程序名。多个连接都命中同一写点时进入核对台账。只有与源程序实际操作数相符的证据进入描述。设备属性、比例换算和物理地址若尚未解析，适配器应保留原始引用并将其角色标为候选。
 
-本轮 `evidence/hmi_bindings.json` 以分支 ID 或阶段 ID 保存原表达式、PLC 程序位置、所用文字、连接和控件位置。完整索引可移用于同一屏工程的其它采集。PLC 摘要、HMI 摘要和程序指纹用于追溯及续跑检查。
+本轮 `过程/evidence/hmi_bindings.json` 以分支 ID 或阶段 ID 保存原表达式、PLC 程序位置、所用文字、连接和控件位置。完整索引可移用于同一屏工程的其它采集。PLC 摘要、HMI 摘要和程序指纹用于追溯及续跑检查。
 
 ## 来源
 

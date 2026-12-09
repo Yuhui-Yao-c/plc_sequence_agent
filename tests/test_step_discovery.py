@@ -35,7 +35,7 @@ class StepDiscoveryTests(unittest.TestCase):
     def prepare(self, xml):
         self.source.write_text(xml, encoding='utf-8')
         result = generate(self.source, self.out)
-        return result, json.loads((self.out / 'evidence/step_variable_discovery.json').read_text(encoding='utf-8'))
+        return result, json.loads((self.out / '过程/step_variable_discovery.json').read_text(encoding='utf-8'))
 
     @staticmethod
     def scope(inventory, names):
@@ -88,7 +88,7 @@ class StepDiscoveryTests(unittest.TestCase):
         self.assertEqual(initial['preview_configured_variables'], 1)
         self.assertEqual(Path(initial['trace_targets']).read_text().splitlines(), ['Cursor'])
         self.assertIn('Cursor:INT', preview.read_text(encoding='utf-8-sig'))
-        scope = self.out / 'evidence/scope_review_input.json'
+        scope = self.out / '过程/scope_review_input.json'
         scope.write_text(json.dumps(self.scope(inventory, {'Cursor'})))
         note = self.out / '现场笔记.txt'
         note.write_text('现场补充', encoding='utf-8')
@@ -100,7 +100,7 @@ class StepDiscoveryTests(unittest.TestCase):
 
         replace = Path.replace
         def simulate_locked_status(source, destination):
-            if source.parent.name == 'ready' and destination.name == 'workflow_status.json':
+            if source.parent.parent.name == 'ready' and destination.name == 'workflow_status.json':
                 raise PermissionError('locked status')
             return replace(source, destination)
         with patch.object(Path, 'replace', simulate_locked_status), self.assertRaisesRegex(PermissionError, 'locked status'):
@@ -110,7 +110,8 @@ class StepDiscoveryTests(unittest.TestCase):
 
         final = generate(self.source, self.out, scope_results=scope)
         self.assertFalse(preview.exists())
-        self.assertEqual(initial['trace_targets'], final['trace_targets'])
+        self.assertFalse(Path(initial['trace_targets']).exists())
+        self.assertEqual(Path(final['trace_targets']).parent, self.out / '交付')
         self.assertEqual(Path(final['trace_targets']).read_text().splitlines(), ['Cursor'])
         self.assertEqual(final['static_variables'], 1)
         self.assertEqual(generate(self.source, self.out, scope_results=scope), final)
@@ -139,8 +140,8 @@ class StepDiscoveryTests(unittest.TestCase):
         self.assertEqual({k for k, r in rows.items() if r['eligibility'] == 'scope_required'}, {'Left.K', 'Right.K'})
         self.assertTrue(all(e['target'] == 'Valve' for e in rows['Left.K']['effects']))
         self.assertEqual(self.finish(inv, {'Left.K'})['channels'][0]['name'], 'Left.K')
-        self.assertTrue(list(self.out.glob('*.trace')))
-        self.assertEqual(json.loads((self.out/'evidence/scope_results.json').read_bytes())['inventory_sha256'],
+        self.assertTrue(list((self.out / '交付').glob('*.trace')))
+        self.assertEqual(json.loads((self.out/'过程/scope_results.json').read_bytes())['inventory_sha256'],
                          inv['inventory_sha256'])
 
     def test_legacy_pending_status_requires_the_same_recomputed_evidence(self):
@@ -157,7 +158,8 @@ class StepDiscoveryTests(unittest.TestCase):
         legacy['version'] = '14.0.0'
         legacy['static_variables'] = 0
         legacy['discovery'] = 'step_variable_discovery.json'
-        audit = self.out / 'evidence'
+        audit = self.out / '过程'
+        Path(status['preview_configuration']).unlink()
         for artifact in audit.iterdir():
             if artifact.name in ('optional_variables.csv', 'capture_context.csv'):
                 artifact.unlink()  # Absent in the earlier pending fixture.
@@ -165,7 +167,7 @@ class StepDiscoveryTests(unittest.TestCase):
                 artifact.rename(self.out / artifact.name)
         audit.rmdir()
         (self.out / 'static_variables.txt').write_bytes(b'')
-        Path(status['preview_configuration']).unlink()
+        (self.out / '交付').rmdir()
         marker.write_text(json.dumps(dict(legacy, inventory_sha256='different')))
         with self.assertRaisesRegex(ValueError, '候选证据'):
             self.finish(inventory, {'Line.K'})
@@ -388,7 +390,7 @@ class StepDiscoveryTests(unittest.TestCase):
         result = self.finish(inv, {'AxisX', 'Lane', 'Ticket'})
         self.assertEqual({c['name'] for c in result['channels']}, {'AxisX','Lane','Ticket'})
         self.assertEqual(result['scope_uncertain'], 0)
-        decision = json.loads((self.out/'evidence/scope_results.json').read_bytes())['decisions']
+        decision = json.loads((self.out/'过程/scope_results.json').read_bytes())['decisions']
         self.assertEqual(next(r for r in decision if r['name']=='Ticket')['gated_by'], ['axisx'])
         self.assertEqual(result['status'], 'done')
         with Path(result['configuration']).open(encoding='utf-8-sig', newline='') as f:
@@ -435,7 +437,7 @@ class StepDiscoveryTests(unittest.TestCase):
         result = self.finish(inv, {'Head.Mark'})
         self.assertEqual({c['name'] for c in result['channels']}, {'Head.Mark'})
         self.assertEqual(result['retained_variables'], [])
-        self.assertIn('Drive.Mark', (self.out / 'evidence/optional_variables.csv').read_text(encoding='utf-8-sig'))
+        self.assertIn('Drive.Mark', (self.out / '过程/optional_variables.csv').read_text(encoding='utf-8-sig'))
 
     def test_registered_slot_in_own_unit_with_foreign_array_and_program(self):
         var = '<Variable name="{}"><Type><TypeName>ARRAY[0..5] OF INT</TypeName></Type></Variable>'
@@ -513,7 +515,7 @@ class StepDiscoveryTests(unittest.TestCase):
         path = self.root/'review.json'
         path.write_text(json.dumps(scope))
         result = generate(self.source, self.out, scope_results=path)
-        self.assertEqual(set((self.out/'static_variables.txt').read_text().splitlines()), expected)
+        self.assertEqual(set(Path(result['trace_targets']).read_text().splitlines()), expected)
         self.assertEqual((result['configured_variables'], result['configuration_complete'], result['status']),
                          (1, False, 'needs_review'))
         self.assertEqual(set(result['unresolved_types']), {'A.Position','B.Position'})
@@ -521,10 +523,10 @@ class StepDiscoveryTests(unittest.TestCase):
         self.assertTrue(config.name.endswith('_partial.csv'))
         with config.open(encoding='utf-8-sig', newline='') as f:
             self.assertEqual(next(r[5:] for r in csv.reader(f) if r[:1] == ['Index']), ['Pack:INT'])
-        with (self.out/'evidence/capture_context.csv').open(encoding='utf-8-sig', newline='') as f:
+        with (self.out/'过程/capture_context.csv').open(encoding='utf-8-sig', newline='') as f:
             contexts = {(r['步序变量'],r['外层执行条件']) for r in csv.DictReader(f)}
         self.assertEqual(contexts, {('A.Position','A.Mode=4'), ('B.Position','B.Mode=4'), ('Pack','')})
-        with (self.out/'evidence/optional_variables.csv').open(encoding='utf-8-sig', newline='') as f:
+        with (self.out/'过程/optional_variables.csv').open(encoding='utf-8-sig', newline='') as f:
             self.assertEqual([(r['步序变量'],r['用途']) for r in csv.DictReader(f)], [('Warm','设备服务')])
         self.assertEqual(generate(self.source, self.out), result)
 
@@ -554,7 +556,7 @@ class StepDiscoveryTests(unittest.TestCase):
         path.write_text(json.dumps(scope))
         result = generate(self.source, self.out, scope_results=path)
         self.assertEqual(result['configured_variables'], 1)
-        with (self.out/'evidence/capture_context.csv').open(encoding='utf-8-sig', newline='') as f:
+        with (self.out/'过程/capture_context.csv').open(encoding='utf-8-sig', newline='') as f:
             boundary, = csv.DictReader(f)
         self.assertEqual((boundary['外层执行条件'], boundary['生产动作或等待']), ('Mode=3','移至取料位'))
         self.assertIn('AtPart', boundary['写入条件'])
@@ -581,7 +583,7 @@ class StepDiscoveryTests(unittest.TestCase):
         path.write_text(json.dumps(scope))
         result = generate(self.source,self.out,scope_results=path)
         self.assertEqual([r['name'] for r in result['channels']], ['P.Cell.Cursor'])
-        with (self.out/'evidence/optional_variables.csv').open(encoding='utf-8-sig',newline='') as f:
+        with (self.out/'过程/optional_variables.csv').open(encoding='utf-8-sig',newline='') as f:
             self.assertEqual([r['步序变量'] for r in csv.DictReader(f)], ['P.Bench.Cursor'])
 
     def test_feedback_proof_uses_only_parsed_operands(self):
@@ -690,7 +692,7 @@ class StepDiscoveryTests(unittest.TestCase):
         final = generate(self.source, self.out, scope_results=path)
         self.assertEqual((final['sequence_variables'],final['referenced_step_slots'],final['configured_variables']), (1,1,1))
         self.assertEqual({c['name'] for c in final['channels']}, {'A[0]'})
-        with (self.out/'evidence/optional_variables.csv').open(encoding='utf-8-sig', newline='') as f:
+        with (self.out/'过程/optional_variables.csv').open(encoding='utf-8-sig', newline='') as f:
             self.assertEqual([(r['步序变量'],r['用途']) for r in csv.DictReader(f)], [('A[2]','仅固定引用')])
-        group, = json.loads((self.out/'evidence/step_variable_discovery.json').read_bytes())['step_arrays']
+        group, = json.loads((self.out/'过程/step_variable_discovery.json').read_bytes())['step_arrays']
         self.assertEqual((group['array'],group['bounds'],group['referenced_slots']), ('A',[0,3],['A[2]']))

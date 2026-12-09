@@ -145,6 +145,7 @@ class DispatchAnnotationsTests(unittest.TestCase):
             with patch('sys.argv', ['plc_cli.py', 'trace', '--source', str(source), '--trace', str(trace),
                                     '--out', str(output)]), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 main()
+            output = output / '过程'
             evidence = json.loads((output / 'trace_branch_evidence.json').read_bytes())
             def csv_rows(name):
                 with (output / name).open(encoding='utf-8-sig', newline='') as f:

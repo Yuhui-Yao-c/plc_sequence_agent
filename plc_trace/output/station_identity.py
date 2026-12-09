@@ -48,6 +48,8 @@ Usage (CLI):
 import argparse, json, os, re, csv
 from collections import Counter, defaultdict
 
+from plc_trace.runtime.run_layout import process_directory
+
 
 # IEC61131-3 standard type prefixes that can be safely stripped for DISPLAY only.
 # udt_ = user-defined type; st/St/ST followed by uppercase = struct type prefix.
@@ -303,8 +305,9 @@ def main():
     ap.add_argument('--run', required=True, help='predict run directory')
     ap.add_argument('--candidates', default=None, help='override candidate pairs CSV path')
     a = ap.parse_args()
-    identity, audit = build_identity(a.run, a.candidates)
-    out = os.path.join(a.run, 'station_identity.json')
+    run = process_directory(a.run)
+    identity, audit = build_identity(run, a.candidates)
+    out = run / 'station_identity.json'
     with open(out, 'w', encoding='utf-8') as f:
         json.dump(identity, f, ensure_ascii=False, indent=1)
     print(f'station_identity: {len(identity)} roots '
