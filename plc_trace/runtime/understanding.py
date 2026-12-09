@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from plc_trace import __version__
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.runtime.workflow import _check_output_location, fingerprint, lock_run_dir, pipeline_fingerprint
-from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
+from plc_trace.runtime.run_layout import LEGACY_DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
 from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
 from plc_trace.trace.wait_observations import Observations
 from plc_trace.trace.phase_replay import build_phase_report
@@ -68,7 +68,7 @@ def run(args):
         attached = parent.get('mode') == 'trace'
         evidence = Path(PROCESS) / '等待核对' if attached else Path(PROCESS)
         marker = (evidence / STATUS).as_posix()
-        summary = (Path(DELIVERY) / 'wait_steps.csv').as_posix()
+        summary = 'wait_steps.csv'
         inputs = dict(source_sha256=fingerprint(source), trace_sha256=trace_input_digest(trace) if trace else None)
         pipeline = pipeline_fingerprint()
         if attached:
@@ -93,10 +93,12 @@ def run(args):
         if prior:
             if prior.get('mode') != 'wait-steps' or prior.get('out') != str(out):
                 raise ValueError('已有核对文件不属于本次任务')
-            expected = {summary, *((evidence / n).as_posix() for n in (
+            prior_summary = (f'{LEGACY_DELIVERY}/{summary}' if prior.get('version') == '24.0.0'
+                             and prior.get('delivery_dir') == str(out / LEGACY_DELIVERY) else summary)
+            expected = {prior_summary, *((evidence / n).as_posix() for n in (
                 'wait_steps.json', 'wait_observations.jsonl', 'trace_step_phases.json', 'trace_phase_visits.jsonl'))}
             owned = dict(prior.get('artifact_sha256', {}))
-            if not {summary, (evidence / 'wait_steps.json').as_posix()} <= owned.keys() <= expected:
+            if not {prior_summary, (evidence / 'wait_steps.json').as_posix()} <= owned.keys() <= expected:
                 raise ValueError('已有等待核对报告的文件清单无效')
             current_hashes = {name: fingerprint(path) for name in owned
                               if (path := checked_child(out, name)).is_file()}
@@ -120,7 +122,6 @@ def run(args):
             staged_run = Path(temporary) / 'result'
             stage = staged_run / evidence
             stage.mkdir(parents=True)
-            (staged_run / DELIVERY).mkdir()
             recordings = []
             if trace:
                 print('逐次核对采样边界、对端步序与已采集的条件', file=sys.stderr, flush=True)
@@ -143,7 +144,7 @@ def run(args):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')
             status = dict(mode='wait-steps', version=__version__, out=str(out), source=str(source),
                           trace=str(trace) if trace else None, **inputs, pipeline_sha256=pipeline, request=request,
-                          process_dir=str(out / evidence), delivery_dir=str(out / DELIVERY), summary=str(out / summary),
+                          process_dir=str(out / evidence), delivery_dir=str(out), summary=str(out / summary),
                           source_steps=len(steps), classifications=counts, recordings=len(recordings), step_phases=phase_counts,
                           status='done_with_review' if any(v for k,v in index.issues.items() if k != 'adapter_counts') or counts['review'] or phase_counts['review_exits'] or any(
                               s.report['unresolved_exits'] or any(e['competing_write'] or e['classification']=='review'

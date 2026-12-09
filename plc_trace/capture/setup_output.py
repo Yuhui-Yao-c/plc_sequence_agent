@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from plc_trace.runtime.workflow import fingerprint
 from plc_trace.runtime.run_layout import (
-    DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, select_directory, status_file,
+    LEGACY_DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, select_directory, status_file,
 )
 
 SCOPE_ACTIONS = {
@@ -19,13 +19,13 @@ EVIDENCE_FILES = frozenset({
     'capture_context.csv', 'optional_variables.csv', 'scope_candidates.jsonl', 'scope_results.json',
     'scope_recheck.json', 'step_array_coverage.csv', 'step_variable_discovery.json', 'unresolved_types.csv',
 })
-ROOT_FILES = {'static_variables.txt', 'missing_member_types.csv', 'workflow_status.json'}
+ROOT_FILES = {'static_variables.txt', 'missing_member_types.csv'}
 _VENDOR_FILE = re.compile(r'.+_trace_config(?:_preview)?(?:_partial)?\.(?:csv|trace)')
 
 
 def artifact_name(basename, *, preview=False):
     process_file = basename in EVIDENCE_FILES or basename == STATUS or preview
-    return f'{PROCESS if process_file else DELIVERY}/{basename}'
+    return f'{PROCESS}/{basename}' if process_file else basename
 
 
 def recorded_artifact(status, basename):
@@ -141,17 +141,17 @@ def verify_scope_upgrade(previous, roles, families):
         raise ValueError('补判须保留已核实的工位变量族')
 
 
-def publish(out, files, *, force, completing):
+def publish(out, files, *, force, completing, preview=False):
     marker = artifact_name(STATUS)
     with TemporaryDirectory(prefix='.trace-setup-', dir=out.parent) as temporary:
         stage = Path(temporary) / 'ready'
         stage.mkdir()
-        for folder in (PROCESS, DELIVERY):
-            (stage / folder).mkdir()
+        (stage / PROCESS).mkdir()
         for name, contents in files.items():
-            folder, sep, base = name.partition('/')
-            if (folder not in (PROCESS, DELIVERY) or not sep or any(c in base for c in '/\\:\x00') or
-                    not (base in ROOT_FILES or base in EVIDENCE_FILES or _VENDOR_FILE.fullmatch(base))):
+            base = name.rpartition('/')[-1]
+            if (not base or any(c in base for c in '/\\:\x00')
+                    or not (base in ROOT_FILES or base in EVIDENCE_FILES or base == STATUS or _VENDOR_FILE.fullmatch(base))
+                    or name != artifact_name(base, preview=preview)):
                 raise ValueError(f'无效的采集产物路径：{name}')
             (stage / name).write_bytes(contents)
         if not completing:
@@ -168,3 +168,7 @@ def publish(out, files, *, force, completing):
         if previous_marker.is_file():
             owned[previous_marker.relative_to(out).as_posix()] = fingerprint(previous_marker)
         publish_update(out, stage, owned, marker)
+        if previous.get('delivery_dir') == str(out / LEGACY_DELIVERY):
+            old = out / LEGACY_DELIVERY
+            if not old.is_symlink() and old.is_dir() and not any(old.iterdir()):
+                old.rmdir()

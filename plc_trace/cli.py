@@ -4,7 +4,7 @@ import argparse, hashlib, json, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from plc_trace import __version__
-from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, checked_child, publish_update, read_status, select_directory, task_root
+from plc_trace.runtime.run_layout import PROCESS, STATUS, checked_child, publish_update, read_status, select_directory, task_root
 from plc_trace.runtime.workflow import create, fingerprint, lock_run_dir, pipeline_fingerprint
 
 def _extract_source_evidence(src,out,include_comments=True,include_station_identity=True):
@@ -80,7 +80,6 @@ def _trace_prepared_files(out):
 def _run_trace_mode(src,root,args,inputs=None):
  """Prepare observed Trace pairs, then validate descriptions and render."""
  out = checked_child(root, PROCESS)
- delivery = checked_child(root, DELIVERY)
  trace = Path(args.trace).resolve()
  if not src.is_file():
   raise FileNotFoundError(f'PLC源码不存在：{src}')
@@ -119,7 +118,7 @@ def _run_trace_mode(src,root,args,inputs=None):
   except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
    raise SystemExit(f'Trace准备结果无法续跑（{exc}）。请用新目录或显式 --force 重建。') from exc
  stats = {'version':__version__,'mode':'trace','source':str(src),'trace':str(trace),'out':str(root),
-          'process_dir':str(out),'delivery_dir':str(delivery),'request_sha256':_request_id(inputs),
+          'process_dir':str(out),'delivery_dir':str(root),'request_sha256':_request_id(inputs),
           'preparation_reused': cached is not None}
  stage = 'source'
  previous_book = None
@@ -175,14 +174,14 @@ def _run_trace_mode(src,root,args,inputs=None):
   proc = stats['proc_name'] or '工序'
   pending = bool(stats['b_tier_pending_rows'] or stats['b_tier_invalid_rows'])
   filename = f'{proc}_trace步序采集表.xlsx'
-  workbook = checked_child(root, Path(PROCESS if pending else DELIVERY) / filename)
+  workbook = checked_child(root, Path(PROCESS) / filename if pending else filename)
   marker = (Path(PROCESS) / STATUS).as_posix()
   old_status = read_status(root)
   previous_book = old_status.get('workstation_xlsx')
   owned = {marker: fingerprint(root / marker)} if (root / marker).is_file() else {}
   if previous_book:
    old_path = Path(previous_book['out'])
-   if (old_status.get('run_id') != stats['run_id'] or old_path not in (out / filename, delivery / filename)):
+   if (old_status.get('run_id') != stats['run_id'] or old_path not in (out / filename, root / filename)):
     raise ValueError('已有采集表不属于本次运行')
    if old_path.exists():
     owned[old_path.relative_to(root).as_posix()] = previous_book['sha256']

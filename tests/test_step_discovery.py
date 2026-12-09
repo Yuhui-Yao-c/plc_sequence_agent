@@ -111,7 +111,7 @@ class StepDiscoveryTests(unittest.TestCase):
         final = generate(self.source, self.out, scope_results=scope)
         self.assertFalse(preview.exists())
         self.assertFalse(Path(initial['trace_targets']).exists())
-        self.assertEqual(Path(final['trace_targets']).parent, self.out / '交付')
+        self.assertEqual(Path(final['trace_targets']).parent, self.out)
         self.assertEqual(Path(final['trace_targets']).read_text().splitlines(), ['Cursor'])
         self.assertEqual(final['static_variables'], 1)
         self.assertEqual(generate(self.source, self.out, scope_results=scope), final)
@@ -140,7 +140,7 @@ class StepDiscoveryTests(unittest.TestCase):
         self.assertEqual({k for k, r in rows.items() if r['eligibility'] == 'scope_required'}, {'Left.K', 'Right.K'})
         self.assertTrue(all(e['target'] == 'Valve' for e in rows['Left.K']['effects']))
         self.assertEqual(self.finish(inv, {'Left.K'})['channels'][0]['name'], 'Left.K')
-        self.assertTrue(list((self.out / '交付').glob('*.trace')))
+        self.assertTrue(list(self.out.glob('*.trace')))
         self.assertEqual(json.loads((self.out/'过程/scope_results.json').read_bytes())['inventory_sha256'],
                          inv['inventory_sha256'])
 
@@ -167,7 +167,6 @@ class StepDiscoveryTests(unittest.TestCase):
                 artifact.rename(self.out / artifact.name)
         audit.rmdir()
         (self.out / 'static_variables.txt').write_bytes(b'')
-        (self.out / '交付').rmdir()
         marker.write_text(json.dumps(dict(legacy, inventory_sha256='different')))
         with self.assertRaisesRegex(ValueError, '候选证据'):
             self.finish(inventory, {'Line.K'})

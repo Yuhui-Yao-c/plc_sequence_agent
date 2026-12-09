@@ -6,7 +6,7 @@ compatibility: opencode
 
 # 动作描述
 
-本任务的批次、证据及状态文件均相对于运行状态的 `process_dir`（任务根目录下的 `过程/`）。正式采集表在 `delivery_dir`（`交付/`）。
+本任务的批次、证据及状态文件均相对于运行状态的 `process_dir`（任务根目录下的 `过程/`）。正式采集表直接保存在任务根目录（`delivery_dir` 与 `out` 相同）。
 
 ## 触发
 

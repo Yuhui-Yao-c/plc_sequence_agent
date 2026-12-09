@@ -163,9 +163,9 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(setup.returncode, 0, setup.stderr)
         self.out = occupied.with_name('工序_trace_setup')
         self.assertEqual(self.read('workflow_status.json')['mode'], 'trace_setup')
-        variables = (self.out / '交付/static_variables.txt').read_bytes()
+        variables = (self.out / 'static_variables.txt').read_bytes()
         self.assertEqual(variables, b'Cell.Phase[4]\n')
-        configuration = (self.out / '交付/PLC_trace_config.trace').read_bytes()
+        configuration = (self.out / 'PLC_trace_config.trace').read_bytes()
 
         custom_root = self.root / '配置 输出'
         custom_root.mkdir()
@@ -175,8 +175,8 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(custom.returncode, 0, custom.stderr)
         self.out = custom_root / '工序_trace_setup_2'
         self.assertEqual(Path(self.read('workflow_status.json')['out']), self.out.resolve())
-        self.assertEqual((self.out / '交付/static_variables.txt').read_bytes(), variables)
-        self.assertEqual((self.out / '交付/PLC_trace_config.trace').read_bytes(), configuration)
+        self.assertEqual((self.out / 'static_variables.txt').read_bytes(), variables)
+        self.assertEqual((self.out / 'PLC_trace_config.trace').read_bytes(), configuration)
         self.assertEqual(reserved.read_text(encoding='utf-8'), 'existing file')
         self.assertFalse((custom_root / 'static_variables.txt').exists())
 
@@ -202,10 +202,10 @@ class WorkflowRunTests(unittest.TestCase):
             full += ['--pattern', pattern]
         with patch('sys.argv', full), redirect_stdout(io.StringIO()):
             main()
-        self.assertEqual((expected / '交付/static_variables.txt').read_bytes(),
-                         (self.out / '交付/static_variables.txt').read_bytes())
-        self.assertEqual((expected / '交付/PLC_trace_config.trace').read_bytes(),
-                         (self.out / '交付/PLC_trace_config.trace').read_bytes())
+        self.assertEqual((expected / 'static_variables.txt').read_bytes(),
+                         (self.out / 'static_variables.txt').read_bytes())
+        self.assertEqual((expected / 'PLC_trace_config.trace').read_bytes(),
+                         (self.out / 'PLC_trace_config.trace').read_bytes())
         invalid = subprocess.run([sys.executable, str(cli), str(self.source),
                                   str(self.trace), str(self.trace), '-t'], cwd=self.root,
                                  capture_output=True, check=False)
@@ -248,8 +248,8 @@ class WorkflowRunTests(unittest.TestCase):
 
     def test_trace_rebuild_archives_and_only_resumes_current_results(self):
         self.cli('trace')
-        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
-        self.assertEqual(list((self.out / '交付').iterdir()), [])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'过程'})
+        self.assertEqual(Path(self.read('workflow_status.json')['delivery_dir']), self.out)
         preview = Path(self.read('workflow_status.json')['workstation_xlsx']['out'])
         self.assertEqual(preview.parent, self.out / '过程')
         self.assertTrue(preview.is_file())
@@ -291,7 +291,8 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(status['b_tier_pending_rows'], 0)
         self.assertEqual(status['unresolved_rows'], 0)
         final = Path(status['workstation_xlsx']['out'])
-        self.assertEqual(final.parent, self.out / '交付')
+        self.assertEqual(final.parent, self.out)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'过程', final.name})
         self.assertTrue(final.is_file())
         self.assertFalse(preview.exists())
         with (self.out / '过程/action_desc_final.csv').open(encoding='utf-8-sig') as stream:
@@ -308,10 +309,11 @@ class WorkflowRunTests(unittest.TestCase):
         original = self.read('workflow_status.json')
         self.cli('wait-steps', '--trace', str(self.trace), '--step', 'Cell.Phase[4]=10')
         self.assertEqual(self.read('workflow_status.json'), original)
-        summary = self.out / '交付/wait_steps.csv'
+        summary = self.out / 'wait_steps.csv'
         evidence = self.out / '过程/等待核对'
         status = json.loads((evidence / 'workflow_status.json').read_bytes())
         self.assertEqual(Path(status['summary']), summary)
+        self.assertEqual(Path(status['delivery_dir']), self.out)
         self.assertEqual(status['request']['parent_run_id'], original['run_id'])
         self.assertTrue((evidence / 'wait_observations.jsonl').is_file())
         self.assertEqual(list(self.root.glob('*wait*')), [])
@@ -327,10 +329,10 @@ class WorkflowRunTests(unittest.TestCase):
             self.cli('wait-steps', '--step', 'Cell.Phase[4]=20')
         self.cli('wait-steps', '--step', 'Cell.Phase[4]=20', '--force')
         old, = (self.out / '过程/历史运行').iterdir()
-        self.assertEqual((old / '交付/wait_steps.csv').read_bytes(), reviewed)
+        self.assertEqual((old / 'wait_steps.csv').read_bytes(), reviewed)
         self.assertFalse((evidence / 'wait_observations.jsonl').exists())
         self.assertEqual(self.read('workflow_status.json')['mode'], 'trace')
-        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'过程', 'wait_steps.csv'})
 
     def test_wait_attachment_rejects_wrong_source_and_protects_a_foreign_summary(self):
         self.cli('trace')
@@ -340,7 +342,7 @@ class WorkflowRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '不一致'):
             self.cli('wait-steps', '--step', 'Cell.Phase[4]=10', '--force')
         self.source.write_bytes(source)
-        summary = self.out / '交付/wait_steps.csv'
+        summary = self.out / 'wait_steps.csv'
         summary.write_bytes(b'field work')
         with self.assertRaisesRegex(ValueError, '已有其他文件'):
             self.cli('wait-steps', '--step', 'Cell.Phase[4]=10')
@@ -363,7 +365,7 @@ class WorkflowRunTests(unittest.TestCase):
         for folder in ('过程', '交付'):
             with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, '任务根目录'):
                 self.cli('trace', '--out', str(self.out / folder), '--force')
-        self.assertEqual({p.name for p in self.out.iterdir()}, {'交付', '过程'})
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'过程'})
 
     def test_trace_preparation_preserves_full_source_evidence(self):
         self.cli('trace')

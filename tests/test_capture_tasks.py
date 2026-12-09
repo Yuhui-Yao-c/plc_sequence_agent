@@ -77,7 +77,7 @@ class CaptureTaskTests(unittest.TestCase):
         self.project(self.resource('App', '<task name="MainTask"/><task name="Sampler B"/>'))
         report = self.run_setup()
         self.assertEqual((report['status'], report['configuration'], report['task_name']), ('needs_review', None, None))
-        self.assertEqual((self.out / '交付/static_variables.txt').read_text().strip(), 'Cell.Phase')
+        self.assertEqual((self.out / 'static_variables.txt').read_text().strip(), 'Cell.Phase')
         self.assertIn('Sampler B', report['task_note'])
         chosen = self.run_setup(task_name='sampler b', force=True)
         self.assertEqual((chosen['status'], chosen['task_name']), ('done', 'Sampler B'))

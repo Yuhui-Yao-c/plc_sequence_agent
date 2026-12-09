@@ -1,4 +1,5 @@
 """Recognize compatible unfinished runs and recompute their scope with the current pipeline."""
+from plc_trace.runtime.run_layout import LEGACY_DELIVERY, PROCESS
 
 
 def can_migrate_pending(status, out, *, source, digest, automatic, capture_format, task_name,
@@ -8,7 +9,11 @@ def can_migrate_pending(status, out, *, source, digest, automatic, capture_forma
                    and status.get('trace_targets') == str(out / 'trace_targets_preview.txt'))
     fixed_list = (status.get('version') in {'19.0.0', '19.0.1', '19.0.2', '23.8.0'} and status.get('trace_targets_stage') == 'preview'
                   and status.get('trace_targets') == str(out / 'static_variables.txt'))
-    if not (automatic and (legacy_list or fixed_list) and status.get('mode') == 'trace_setup'
+    split_list = (status.get('version') == '24.0.0' and status.get('trace_targets_stage') == 'preview'
+                  and status.get('trace_targets') == str(out / PROCESS / 'static_variables.txt')
+                  and status.get('process_dir') == str(out / PROCESS)
+                  and status.get('delivery_dir') == str(out / LEGACY_DELIVERY))
+    if not (automatic and (legacy_list or fixed_list or split_list) and status.get('mode') == 'trace_setup'
             and status.get('selection_mode') == 'automatic' and status.get('patterns') == []
             and status.get('status') in {'scope_review_pending', 'scope_recheck_pending'}
             and status.get('out') == str(out) and status.get('source') == str(source)

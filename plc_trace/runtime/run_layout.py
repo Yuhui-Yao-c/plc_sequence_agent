@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-DELIVERY = '交付'
+LEGACY_DELIVERY = '交付'
 PROCESS = '过程'
 HISTORY = '历史运行'
 STATUS = 'workflow_status.json'
@@ -17,7 +17,7 @@ def task_root(path):
         raise ValueError('任务根目录不能是符号链接')
     root = path.resolve()
     for ancestor in (root, *root.parents):
-        if ancestor.name in (PROCESS, DELIVERY):
+        if ancestor.name in (PROCESS, LEGACY_DELIVERY):
             process = ancestor.parent / PROCESS
             if any((process / marker).is_file() for marker in (STATUS, 'workflow_manifest.json')):
                 raise ValueError(f'--out 需要任务根目录：{ancestor.parent}')
@@ -102,8 +102,7 @@ def select_directory(base, match, compatible=None):
 
 def publish_run(root, stage, force=False):
     """Install a staged run. Keep previous versions inside the new process directory."""
-    for name in (PROCESS, DELIVERY):
-        (stage / name).mkdir(exist_ok=True)
+    (stage / PROCESS).mkdir(exist_ok=True)
     if root.is_symlink() or (root.exists() and not root.is_dir()):
         raise ValueError(f'输出路径须为运行目录：{root}')
     previous = None
@@ -152,12 +151,6 @@ def publish_update(root, stage, owned, marker, *, archive=False):
         backup.mkdir()
         saved, installed, created = [], [], []
         try:
-            for name in (DELIVERY, PROCESS):
-                if (stage / name).is_dir():
-                    folder = checked_child(root, name)
-                    if not folder.exists():
-                        folder.mkdir()
-                        created.append(folder)
             for key in keys:
                 path = checked_child(root, key)
                 if key in owned:
@@ -194,5 +187,5 @@ def publish_update(root, stage, owned, marker, *, archive=False):
     # A migrated checkpoint may have an empty legacy evidence directory.
     for folder in {Path(key).parent for key in owned.keys() - new}:
         path = root / folder
-        if folder.parts and folder.as_posix() not in (PROCESS, DELIVERY) and path.is_dir() and not any(path.iterdir()):
+        if folder.parts and folder.as_posix() != PROCESS and path.is_dir() and not any(path.iterdir()):
             path.rmdir()

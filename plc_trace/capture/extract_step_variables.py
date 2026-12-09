@@ -32,7 +32,7 @@ from plc_trace.capture.plcopen_tasks import (
 )
 from plc_trace.capture.station_scope import at_path, declaration
 from plc_trace.capture.setup_migration import can_migrate_pending
-from plc_trace.runtime.run_layout import DELIVERY, PROCESS, STATUS, task_root
+from plc_trace.runtime.run_layout import PROCESS, STATUS, task_root
 from plc_trace.capture.setup_output import (
     SCOPE_ACTIONS, artifact_name, legacy_pending, matches_request, publish, read_status, recorded_artifact,
     select_run_dir, verify_files, verify_scope_upgrade,
@@ -948,7 +948,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
             'version': __version__, 'mode': 'trace_setup',
             'status': discovery_status or ('done' if config and len(exported) == len(ordered) else 'needs_review'),
             'next_action': SCOPE_ACTIONS.get(discovery_status, 'deliver_results'),
-            'out': str(out), 'process_dir': str(out / PROCESS), 'delivery_dir': str(out / DELIVERY),
+            'out': str(out), 'process_dir': str(out / PROCESS), 'delivery_dir': str(out),
             'configuration': str(out / artifact_name(config)) if config and not preview else None,
             'configured_variables': len(final_exported), **delivery,
             'source': str(source), 'source_sha256': digest, 'source_format': source_format,
@@ -1041,7 +1041,7 @@ def generate(source, out, pattern=None, *, capture_format='auto', task_name=None
         if scope_bytes is not None:
             report['scope_input_sha256'] = previous_scope_sha or hashlib.sha256(scope_bytes).hexdigest()
         files[artifact_name(STATUS)] = json.dumps(report, ensure_ascii=False, indent=2).encode('utf-8')
-        publish(out, files, force=force, completing=pending is not None)
+        publish(out, files, force=force, completing=pending is not None, preview=preview)
         return report
 
 

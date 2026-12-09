@@ -25,7 +25,6 @@ def restore_flat_layout(out, status):
         hashes[file.name] = digest
     (out / '过程/workflow_status.json').unlink()
     (out / '过程').rmdir()
-    (out / '交付').rmdir()
     if prior.get('preview_configuration'):
         prior['preview_configuration'] = str(out / Path(prior['preview_configuration']).name)
     static = out / 'static_variables.txt'
@@ -120,7 +119,6 @@ class SetupMigrationTests(unittest.TestCase):
                 old['discovery'] = 'evidence/step_variable_discovery.json'
                 (self.out / '过程/workflow_status.json').unlink()
                 (self.out / '过程').rmdir()
-                (self.out / '交付').rmdir()
                 (self.out / 'workflow_status.json').write_text(json.dumps(dict(
                     old, version=version, artifact_sha256=hashes, request_sha256='old pipeline')))
                 new = self.run_setup()
@@ -128,6 +126,26 @@ class SetupMigrationTests(unittest.TestCase):
                 self.assertEqual(new['trace_targets_stage'], 'preview')
                 self.assertEqual(new['inventory_sha256'], old['inventory_sha256'])
                 self.assertFalse(self.out.with_name('setup_2').exists())
+
+    def test_split_preview_resumes_in_place_and_only_removes_empty_legacy_folder(self):
+        for with_notes in (False, True):
+            with self.subTest(with_notes=with_notes):
+                self.out = self.out.parent / f'preview-{with_notes}'
+                prior = self.run_setup()
+                old_folder = self.out / '交付'
+                old_folder.mkdir()
+                note = old_folder / '现场说明.txt'
+                if with_notes:
+                    note.write_bytes(b'field notes')
+                prior.update(version='24.0.0', delivery_dir=str(old_folder), request_sha256='old pipeline')
+                (self.out / '过程/workflow_status.json').write_text(json.dumps(prior), encoding='utf-8')
+                current = self.run_setup()
+                self.assertEqual(Path(current['out']), self.out)
+                self.assertEqual(Path(current['delivery_dir']), self.out)
+                self.assertEqual(Path(current['trace_targets']), self.out / '过程/static_variables.txt')
+                self.assertEqual(old_folder.exists(), with_notes)
+                if with_notes:
+                    self.assertEqual(note.read_bytes(), b'field notes')
 
     def test_only_compatible_requests_and_unfinished_flat_18_5_1_runs_are_migrated(self):
         old = restore_flat_layout(self.out, self.run_setup(task_name='Run'))

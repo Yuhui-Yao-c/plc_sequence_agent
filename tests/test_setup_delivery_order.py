@@ -22,7 +22,8 @@ class SetupDeliveryOrderTests(unittest.TestCase):
         self.source.write_text(sysmac(declarations, [('Cell', body)]))
 
     def assert_delivery(self, status, stage, names, configuration, gaps=False):
-        targets = self.out / ('交付' if stage == 'final' else '过程') / 'static_variables.txt'
+        folder = self.out if stage == 'final' else self.out / '过程'
+        targets = folder / 'static_variables.txt'
         self.assertEqual(Path(status['trace_targets']), targets)
         self.assertEqual(status['trace_targets_stage'], stage)
         self.assertEqual((status['static_variables'], status['trace_target_count']), (len(names), len(names)))
@@ -32,10 +33,11 @@ class SetupDeliveryOrderTests(unittest.TestCase):
             expected.add(Path(configuration).name)
         if gaps:
             expected.add('missing_member_types.csv')
-        self.assertEqual({entry.name for entry in self.out.iterdir()}, {'交付', '过程'})
-        delivered = {entry.name for entry in (self.out / '交付').iterdir()}
-        self.assertEqual(delivered, expected if stage == 'final' else set())
+        self.assertEqual(Path(status['delivery_dir']), self.out)
+        self.assertEqual({p.name for p in self.out.iterdir()},
+                         {'过程'} | (expected if stage == 'final' else set()))
         if configuration:
+            self.assertEqual(Path(configuration).parent, folder)
             self.assertTrue(Path(configuration).is_file())
         self.assertEqual(status['discovery'], '过程/step_variable_discovery.json')
         self.assertTrue((self.out / status['discovery']).is_file())
@@ -59,7 +61,7 @@ class SetupDeliveryOrderTests(unittest.TestCase):
         first = generate(self.source, self.out)
         self.assertEqual(first['next_action'], 'review_scope')
         self.assertIsNone(first['member_type_template'])
-        self.assertFalse((self.out / '交付/missing_member_types.csv').exists())
+        self.assertFalse((self.out / 'missing_member_types.csv').exists())
         self.assertEqual(set(first['preview_unresolved_types']), {'Arm.Phase', 'Monitor.Stage'})
         self.assertEqual(first['preview_configured_variables'], 1)
         self.assert_delivery(first, 'preview', ['Feed', 'Arm.Phase', 'Monitor.Stage'], first['preview_configuration'])
@@ -75,7 +77,7 @@ class SetupDeliveryOrderTests(unittest.TestCase):
         with Path(final['member_type_template']).open(encoding='utf-8-sig') as f:
             rows = list(csv.DictReader(f))
         self.assertEqual([(r['结构类型'], r['成员'], r['地址数']) for r in rows], [('ExternalJob', 'Phase', '1')])
-        selection = (self.out / '交付/static_variables.txt').read_bytes()
+        selection = (self.out / 'static_variables.txt').read_bytes()
         review = (self.out / '过程/scope_results.json').read_bytes()
 
         supplement = self.root / 'member_types.csv'
@@ -85,10 +87,10 @@ class SetupDeliveryOrderTests(unittest.TestCase):
         self.assertTrue(complete['configuration_complete'])
         self.assertEqual(complete['configured_variables'], 2)
         self.assert_delivery(complete, 'final', ['Feed', 'Arm.Phase'], complete['configuration'])
-        self.assertEqual((self.out / '交付/static_variables.txt').read_bytes(), selection)
+        self.assertEqual((self.out / 'static_variables.txt').read_bytes(), selection)
         self.assertEqual((self.out / '过程/scope_results.json').read_bytes(), review)
         self.assertFalse(Path(final['configuration']).exists())
-        self.assertFalse((self.out / '交付/missing_member_types.csv').exists())
+        self.assertFalse((self.out / 'missing_member_types.csv').exists())
 
     def test_zero_exportable_channels_still_delivers_the_reviewed_address_list(self):
         self.write_source([('Arm', 'LibraryDrive')], ['Arm.Cursor'])

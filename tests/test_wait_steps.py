@@ -249,7 +249,11 @@ class WaitStepsTests(unittest.TestCase):
         args=Namespace(source=str(self.xml),trace=None,sample_interval_ms=None,out=str(self.root/'out'),
                        step=['Phase=8'],force=False)
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            self.assertEqual(run(args)['classifications'],{'wait':1})
+            report = run(args)
+            self.assertEqual(report['classifications'], {'wait': 1})
+            self.assertEqual({p.name for p in Path(args.out).iterdir()}, {'过程', 'wait_steps.csv'})
+            self.assertEqual(Path(report['summary']), Path(args.out) / 'wait_steps.csv')
+            self.assertEqual(report['delivery_dir'], report['out'])
             original={p.relative_to(args.out):p.read_bytes() for p in Path(args.out).rglob('*') if p.is_file()}
             args.force=True
             args.step=['Missing=888']

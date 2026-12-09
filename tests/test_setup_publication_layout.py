@@ -28,8 +28,8 @@ class SetupPublicationLayoutTests(unittest.TestCase):
         marker.write_text(json.dumps(status))
         user_file = self.out / 'scope_review_input.json'
         user_file.write_bytes(b'user')
-        new = {'过程/workflow_status.json': b'new status', '交付/static_variables.txt': old['trace_targets_preview.txt'],
-               '过程/scope_candidates.jsonl': b'new evidence', '交付/line_trace_config.csv': b'vendor'}
+        new = {'过程/workflow_status.json': b'new status', 'static_variables.txt': old['trace_targets_preview.txt'],
+               '过程/scope_candidates.jsonl': b'new evidence', 'line_trace_config.csv': b'vendor'}
 
         def snapshot():
             return {p.relative_to(self.out): p.read_bytes() if p.is_file() else None
@@ -47,7 +47,7 @@ class SetupPublicationLayoutTests(unittest.TestCase):
             publish(self.out, new, force=False, completing=True)
         self.assertEqual(snapshot(), before)
         publish(self.out, new, force=False, completing=True)
-        self.assertEqual(set(snapshot()), {Path(key) for key in new} | {Path('交付'), Path('过程'), Path(user_file.name)})
+        self.assertEqual(set(snapshot()), {Path(key) for key in new} | {Path('过程'), Path(user_file.name)})
         self.assertEqual(user_file.read_bytes(), b'user')
 
     def test_verify_does_not_trust_paths_in_flat_or_nested_manifests(self):

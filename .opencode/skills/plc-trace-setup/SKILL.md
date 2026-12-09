@@ -77,7 +77,7 @@ compatibility: opencode
 
 ## 输出与验收
 
-- 按状态字段 `trace_targets` 核对 `static_variables.txt`，预览在 `过程/`，正式版在 `交付/`。补核期间文件保留拟选地址与待核地址。进入 `trace_targets_stage=final` 后，文件列出正式采集的生产计时地址和独立核验指定的具体步序地址。写入和分派分散时查看 `dispatch_writes` 的两处位置，写前值留空。`过程/capture_context.csv` 记录每个已核实边界的动作、步值、命令/工况、完整导出条件及其解析情况、出处。表中写步示例是源码证据，现场 Trace 才提供实测时长。复现条件时可加采其中的命令、模式和反馈。
+- 按状态字段 `trace_targets` 核对 `static_variables.txt`，预览在 `过程/`，正式版在任务根目录。补核期间文件保留拟选地址与待核地址。进入 `trace_targets_stage=final` 后，文件列出正式采集的生产计时地址和独立核验指定的具体步序地址。写入和分派分散时查看 `dispatch_writes` 的两处位置，写前值留空。`过程/capture_context.csv` 记录每个已核实边界的动作、步值、命令/工况、完整导出条件及其解析情况、出处。表中写步示例是源码证据，现场 Trace 才提供实测时长。复现条件时可加采其中的命令、模式和反馈。
 - `过程/optional_variables.csv` 给出备选地址、用途、理由、类型及出处。`过程/step_array_coverage.csv` 给出专用数组边界。全量候选、其他出口、数据排除和解析范围保存在发现台账。
 - 核对 `过程/workflow_status.json` 的 `static_variables`、`optional_variables`、`configured_variables` 和 `configuration_complete`。Sysmac 按声明类型生成配置，缺失的生产地址类型在 `过程/unresolved_types.csv`。可写入部分配置时文件名含 `_partial`。已确认以 REAL/LREAL 存离散步值的通道沿用原类型。
 - 汇川按源码任务、调度和可定位写点选择采样设置。`needs_review` 表示缺配置、部分配置或独立核验有缺口，查看 `coverage` 的逐地址差集、未核实条件与源码解析缺口。区分 `configuration_complete`（全部入选地址已实际写入）与 `coverage_complete`（本次输入可核验范围内没有剩余缺口）。无论状态，准确报告实际文件路径。若 `configuration` 已存在，同时交付该文件和 `trace_targets` 全部目标，列明已配置和缺失的数量。采集配置样本数为 0。
