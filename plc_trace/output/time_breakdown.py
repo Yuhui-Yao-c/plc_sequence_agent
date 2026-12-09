@@ -20,7 +20,7 @@ from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
 from plc_trace.output.process_stages import read_stages, stage_rows, write_sheets
 from plc_trace.output.step_phases import has_split, phase_evidence, timing_note, write_coverage_sheet, write_phase_sheet
-from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key
+from plc_trace.trace.branch_report import BRANCH_FILE, EVIDENCE_FILE as BRANCH_EVIDENCE, STEP_KINDS_FILE, row_key, step_id
 from plc_trace.trace.sample_continuity import GAP_FILE
 from plc_trace.trace.trace_source_evidence import EVIDENCE_FILE, RELATION_TEXT
 
@@ -266,6 +266,29 @@ def _row_owners(info, native_source):
     return unique(next((tier for tier in tiers if tier), ())), unique(annotations)
 
 
+def _owner_key(row):
+    return row.get('分支ID') or (row['开始标签'], row['结束标签'])
+
+
+def _observation_owner(row, evidence, owners, native):
+    """An unresolved destination need not make the starting routine ambiguous."""
+    if row['分支ID']:
+        return owners.get(row['分支ID'])
+    start = evidence.get(step_id(row['开始标签']), {})
+    # These are all source exits of this exact channel/value, including
+    # unobserved exits. A title, a sample or an adjacent row is not a writer.
+    if start.get('relation') == 'ambiguous_scope' or 'ambiguous_scope' in start.get('source_issues', ()):
+        return None
+    writes = start.get('start_state_writes')
+    if writes:
+        return _row_owners({'start_state_writes': writes}, native)[0]
+    if row['候选写点'] and not row['其他写入来源']:
+        choices = {owners.get(ident) for ident in row['候选写点'].split('、')}
+        if len(choices) == 1:
+            return choices.pop()
+    return None
+
+
 def _component_blocks(groups, row_owners, stages=None):
     """Split only at a channel or ownership change; retain the existing order of observed pairs."""
     station_blocks = []
@@ -285,7 +308,7 @@ def _component_blocks(groups, row_owners, stages=None):
                     pair['_visit_stage'] = label
                     displayed.add(label)
                 visible.append(pair)
-            for owner, batch in groupby(visible, key=lambda p: row_owners.get(p.get('分支ID') or (p['开始标签'], p['结束标签']))):
+            for owner, batch in groupby(visible, key=lambda p: row_owners.get(_owner_key(p))):
                 blocks.append((channel, owner, list(batch)))
         if blocks:
             station_blocks.append((station, blocks))
@@ -298,9 +321,7 @@ def _component_blocks(groups, row_owners, stages=None):
                 if routine:
                     scope += '::' + routine
                     name = program.rsplit('::', 1)[-1]
-                    # Keep namespace and numeric substation segments in the code.
-                    code = re.match(r'^((?:[A-Za-z][A-Za-z0-9]*_)*[A-Za-z]+\d+(?:_\d+)*)(?=$|[_ -])', name)
-                    label = f'{code[1] if code else name}-{routine}'
+                    label = f'{name}_{routine}'
             components[station, channel, owner] = (label, scope)
     counts = Counter(label for label, _ in components.values())
     channel_counts = Counter((label, channel) for (_, channel, _), (label, _) in components.items())
@@ -433,7 +454,7 @@ def _branch_sheet(book, run, kinds):
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def _observation_sheets(book, run, rows):
+def _observation_sheets(book, run, rows, labels, component_width):
     candidates = json.loads((Path(run) / BRANCH_EVIDENCE).read_text(encoding='utf-8'))['candidates']
     fields = ('构成要素', '开始标签', '结束标签', '发生次数', '有效计时次数', '中位数时长ms',
               '分支判定', '样例采集ID', '样例跳变索引', '分支ID')
@@ -446,16 +467,19 @@ def _observation_sheets(book, run, rows):
             c = _cell(ws, 1, col, name)
             c.fill = FILLS['表头']
             ws.column_dimensions[c.column_letter].width = 68 if name in ('候选写点及位置','源码步序路径','其他写入来源','所属程序段') else 30 if col in (2, 3, 7) else 21
+        ws.column_dimensions['A'].width = component_width
         for i, row in enumerate(selected, 2):
             for col, name in enumerate(headers, 1):
                 value = row.get(name, '')
-                if name == '候选写点及位置':
+                if name == '构成要素':
+                    value = labels.get(_owner_key(row), value)
+                elif name == '候选写点及位置':
                     items = (candidates[ident] for ident in row['候选写点'].split('、') if ident)
                     value = '\n'.join(filter(None, [*(f"{e['from']} → {e['to']}　{e['location']}" for e in items), row.get('待核写入')]))
                 elif name in ('发生次数', '有效计时次数', '中位数时长ms', '样例跳变索引', '源码唯一次数', '采样支持次数', '首写点待辨次数') and value:
                     value = float(value)
                 cell = _cell(ws, i, col, value if value != '' else None)
-                if name in ('候选写点及位置','其他写入来源','源码步序路径','所属程序段'):
+                if name in ('构成要素','候选写点及位置','其他写入来源','源码步序路径','所属程序段'):
                     cell.alignment = Alignment(vertical='top', wrap_text=True)
         ws.freeze_panes = 'D2'
         ws.auto_filter.ref = ws.dimensions
@@ -583,10 +607,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         pair_key = key if branch_mode else tuple(key.split('|||', 1))
         owners[pair_key], annotation_owners[pair_key] = _row_owners(info, native_source)
     for row in observations or ():
-        if not row['分支ID'] and row['候选写点'] and not row['其他写入来源']:
-            choices = {owners.get(ident) for ident in row['候选写点'].split('、')}
-            if len(choices) == 1:
-                owners[row['开始标签'], row['结束标签']] = choices.pop()
+        owners[_owner_key(row)] = _observation_owner(row, evidence, owners, native_source)
     stages = read_stages(run) if branch_mode else {}
     kind_file = Path(run) / STEP_KINDS_FILE
     kinds = json.loads(kind_file.read_text(encoding='utf-8')) if kind_file.is_file() else {}
@@ -594,6 +615,20 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
             or any('duty' not in p['parent'] for p in stages.values())):
         raise ValueError('此运行的归属可能含旧版注释依据，请用原 XML 和 Trace 重新运行 plc_cli.py trace')
     station_blocks, components = _component_blocks(groups, owners, stages)
+    longest = max((_width(line) for name, _ in components.values() for line in name.splitlines()), default=0)
+    component_width = min(42, max(COLUMNS[0][1], longest + 3))
+    sheet.column_dimensions['A'].width = component_width
+    # Stage reduction can hide individual pairs from the main sheet. Use
+    # the same component identity on their unabridged observation sheets.
+    by_channel = defaultdict(set)
+    for (_, channel, owner), (name, _) in components.items():
+        by_channel[channel.casefold(), owner].add(name)
+    component_labels = {}
+    for row in observations or ():
+        key = _owner_key(row)
+        matches = by_channel.get((row['控制器'].casefold(), owners.get(key)), ())
+        if len(matches) == 1:
+            component_labels[key], = matches
     review_rows = b_rows = measured = 0
     waits, kind_counts, main_sources = Counter(), Counter(), Counter()
     levels = Counter()
@@ -683,7 +718,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
             label.comment = Comment(f'工位：{station}\n完整通道：{channel}\n{basis}', 'PLC Trace')
             if last > first:
                 sheet.merge_cells(start_row=first, end_row=last, start_column=1, end_column=1)
-            needed = sum(max(1, ceil(_width(line) / (COLUMNS[0][1] - 1))) for line in name.splitlines())
+            needed = sum(max(1, ceil(_width(line) / (component_width - 1))) for line in name.splitlines())
             if needed > last - first + 1:
                 _details(book, label, records[0]['开始标签'], records[0]['结束标签'], '构成要素', label.value)
         subtotal = '本工位各行停留中位数之和，不能作为单次循环时间。'
@@ -707,7 +742,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     if branch_mode:
         write_phase_sheet(book, run, phase_links, plans)
         write_sheets(book, run, stages, phase_links)
-        _observation_sheets(book, run, observations)
+        _observation_sheets(book, run, observations, component_labels, component_width)
         _branch_sheet(book, run, kinds)
         write_coverage_sheet(book, run)
     _write_sampling_gaps(book, run)

@@ -46,7 +46,9 @@ def signature(row, inverse, *, realign=False):
         if isinstance(value, list):
             return tuple(evidence(item) for item in value)
         if isinstance(value, dict):
-            return tuple((k,predicate(v) if k in ('guard','remaining','selector') and isinstance(v,str)
+            return tuple((k,tuple(sorted((symbol(name), level) for name, level in v.items()))
+                          if k == 'witness' and isinstance(v, dict) else
+                          predicate(v) if k in ('guard','remaining','selector') and isinstance(v,str)
                           else evidence(v)) for k,v in sorted(value.items())
                          if not realign or k not in ('offset','wired_exits','exit','observation'))
         if isinstance(value,str):

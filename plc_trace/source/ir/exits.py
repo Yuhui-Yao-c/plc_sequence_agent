@@ -227,7 +227,7 @@ def exit_facts(index, edge, report):
     inspect = _instrument(commands, cases, conditions, candidates)
     origin = index.command_flow.describe(commands, candidates)
     for fact in origin:
-        if fact['incoming'] or fact['other_accesses']:
+        if fact['incoming'] or fact['other_accesses'] or len(fact['sequence_writers']) > 1:
             inspect.setdefault(fact['request'], 'shared_command_input')
         for copy in fact['incoming'] + fact['outgoing']:
             for name in (copy['source'], copy['target'], *copy['selectors']):
@@ -304,6 +304,11 @@ def analysis_report(index, exits):
               for f in facts.values() for c in f['incoming'] + f['outgoing']}
     quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
                    command_transfers=len(copies),
+                   command_writer_conditions=dict(Counter(
+                       item['status'] for f in facts.values() for item in f['conditions']['comparisons'])),
+                   unchecked_writer_pairs=sum(f['conditions']['unchecked'] for f in facts.values()),
+                   excluded_command_accesses=dict(Counter(
+                       item['reason'] for f in facts.values() for item in f['excluded_accesses'])),
                    command_input_status=dict(Counter(f['status'] for f in facts.values())),
                    shared_command_exits=sum('shared_command_input' in e['evidence'] for e in exits.values()),
                    interlocked_output_exits=sum(any(p['method'] == 'ld_interlocked_outputs'

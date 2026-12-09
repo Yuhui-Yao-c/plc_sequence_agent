@@ -110,6 +110,13 @@ def start_duty(exits, start, unresolved=False):
     if len(duties) == 1 and not unresolved:
         return duties[0]
     kinds = {d.kind for d in duties}
+    # One outlet may still contain both motion and a peer release. An
+    # incomplete set of local feedback bindings cannot establish unanimity.
+    if len(exits) > 1 and kinds == {'动作'} and not unresolved and any(
+            e.get('signals') and not (e.get('phase_plan') or {}).get('phases')
+            and any(c.get('same_site') for c in e.get('port_candidates', ())) for e in exits):
+        return provisional('部分出口同时含机构命令和关联许可，完成反馈尚未全部绑定',
+                           flow_default=True).with_review('各出口的动作与等待边界待核')
     if len(kinds) == 1 and not unresolved:
         kind = next(iter(kinds))
         level = ('暂定' if any(d.level == '暂定' for d in duties) else

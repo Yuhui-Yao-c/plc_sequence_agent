@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from plc_trace.description.action_describe import cmd_a, cmd_validate
 from plc_trace.description.trace_description_report import waiting_role
 from plc_trace.output.gen_workstation_xlsx import generate as workbook
-from plc_trace.output.time_breakdown import _row_duty, _row_owners
+from plc_trace.output.time_breakdown import _observation_owner, _row_duty, _row_owners
 from plc_trace.trace.trace_to_pairs import generate, load_trace_timing
 
 
@@ -32,6 +32,22 @@ class TimeBreakdownTests(unittest.TestCase):
         section = {'direct': [{'scope': 'Sorter::Dispatch'}]}
         self.assertEqual(_row_owners(section, True)[0], ('Sorter', 'Dispatch'))
         self.assertIsNone(_row_owners(section, False)[0])
+
+    def test_unaligned_sample_uses_the_start_writers_without_assigning_a_branch(self):
+        row = {'分支ID': '', '开始标签': 'Rack[1]=10', '结束标签': 'Rack[1]=40',
+               '候选写点': 'a、b', '其他写入来源': '全局复位'}
+        run = dict(program='Area::Pick', scope='Area::Pick::Run')
+        reset = dict(program='Area::Pick', scope='Area::Pick::Init')
+        sources = {'STEP:rack[1]=10': {'start_state_writes': [run, run]},
+                   'STEP:rack[1]=0': {'start_state_writes': [reset]}}
+        owners = {'a': ('Area::Pick', 'Run'), 'b': ('Area::Pick', 'Init')}
+        self.assertEqual(_observation_owner(row, sources, owners, False), owners['a'])
+        self.assertEqual(row['分支ID'], '')
+        self.assertEqual(_observation_owner(dict(row, 开始标签='Rack[1]=0'), sources, owners, False), owners['b'])
+        sources['STEP:rack[1]=10']['start_state_writes'].append(reset)
+        self.assertIsNone(_observation_owner(row, sources, owners, False))
+        self.assertEqual(_observation_owner(dict(row, 分支ID='b'), sources, owners, False), owners['b'])
+        self.assertIsNone(_observation_owner(row, {}, owners, False))
 
     def test_component_blocks_share_channels_and_split_at_a_change_of_routine(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -59,10 +75,10 @@ class TimeBreakdownTests(unittest.TestCase):
             sheet = book.active
             blocks = [r for r in sheet.iter_rows(min_row=3) if r[8].value]
             self.assertEqual([r[8].value for r in blocks], [p['开始标签'] for p in rows])
-            self.assertEqual([r[0].value for r in blocks[:2]], ['Zone_EM07_2-Pick\nLine.Phase[1]', 'Zone_EM07_2-Drop'])
+            self.assertEqual([r[0].value for r in blocks[:2]], ['Zone_EM07_2_分拣_Pick\nLine.Phase[1]', 'Zone_EM07_2_分拣_Drop'])
             self.assertIn('Line.Phase[1]', blocks[2][0].value)
             self.assertNotIn('Pick', blocks[2][0].value)
-            self.assertEqual(blocks[3][0].value, 'Zone_EM07_2-Pick\nLine.Phase[2]')
+            self.assertEqual(blocks[3][0].value, 'Zone_EM07_2_分拣_Pick\nLine.Phase[2]')
             self.assertIn(program + '::Drop', blocks[1][0].comment.text)
             self.assertIn('1 次停留时长为估算值', blocks[2][14].value)
             self.assertIn('源码迁移未对齐', blocks[2][15].value)

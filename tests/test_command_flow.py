@@ -6,11 +6,12 @@ import unittest
 from unittest.mock import patch
 
 from plc_trace.analysis.wait_steps import WaitIndex
+from plc_trace.analysis.writer_conditions import writer_conditions
 from plc_trace.source.ir.exits import analysis_report
 from tests.compare_program_analysis import compare
 from tests.test_actuator_interfaces import declaration, sample
 from tests.test_interface_inference import PAIR, fixture
-from tests.test_plcopen_trace_control import contact, ladder, port
+from tests.test_plcopen_trace_control import contact, ladder, port, program
 from tests.test_wait_steps import declarations, st
 
 
@@ -76,6 +77,80 @@ class FlowTests(unittest.TestCase):
         exits = {}
         index.delivery_kinds(program_exits=exits)
         return analysis_report(index, exits)
+
+    def test_inactive_set_and_reset_preserve_the_evidence_and_the_command(self):
+        off = contact(1, [0], 'TRUE').replace('<contact ', '<contact negated="true" ')
+        for storage in ('set', 'reset'):
+            with self.subTest(storage=storage):
+                coil = contact(2, [1], 'Bus.Unknown').replace(
+                    '<contact ', f'<coil storage="{storage}" ').replace('</contact>', '</coil>')
+                xml = fixture().replace('</project>', program('Auxiliary', ladder(off + coil)) + '</project>')
+                index = self.index(xml)
+                proof, = index.actuators.command('Bus.Unknown')['proof']
+                excluded, = proof['excluded_accesses']
+                self.assertEqual((excluded['reason'], excluded['scope'], excluded['guard']),
+                                 ('constant_false_enable', 'Auxiliary', 'FALSE'))
+                self.assertFalse(index.command_flow.other.get('bus.unknown'))
+                self.assertEqual(index.command_flow.facts['bus.unknown']['excluded_accesses'], [excluded])
+                for change in (contact(3, [0], 'Permit') + coil.replace('refLocalId="1"',
+                                  'refLocalId="3"/><connection refLocalId="1"'),
+                               coil.replace('refLocalId="1"', 'refLocalId="99"'),
+                               coil.replace('localId="2"', 'negated="true" localId="2"')):
+                    altered = self.index(xml.replace(coil, change))
+                    self.assertFalse(altered.actuators.command('Bus.Unknown'))
+                    self.assertTrue(altered.command_flow.other['bus.unknown'])
+
+    def test_extra_store_compares_its_own_enable_not_the_step_exit(self):
+        for guard, status in (('Phase=9', 'disjoint_conditions'), ('NOT Present', 'possible_overlap'),
+                              ('Phase=9 OR Permit', 'possible_overlap'), ('Peer>10', 'unknown')):
+            with self.subTest(guard=guard):
+                routine = program('Aux', st(f'IF {guard} THEN Bus.Unknown:=FALSE; END_IF;'))
+                xml = fixture().replace('</project>', routine + '</project>')
+                index = self.index(xml)
+                fact = index.command_flow.facts['bus.unknown']
+                source, = fact['sequence_writers']
+                other, = fact['other_accesses']
+                self.assertEqual((source['scope'], other['scope'], other['value']), ('Cell', 'Aux', 'FALSE'))
+                comparison, = fact['conditions']['comparisons']
+                self.assertEqual(comparison['status'], status)
+                if status == 'possible_overlap':
+                    self.assertEqual(comparison['witness']['Phase'], 8)
+                self.assertFalse(fact['runtime_writer_proven'])
+                self.assertFalse(index.actuators.command('Bus.Unknown'))
+
+    def test_unlowered_fragment_only_ignores_proved_reads_and_disjoint_members(self):
+        for raw, allowed in (('IF Bus.Unknown AND Permit THEN Spare:=TRUE; END_IF', True),
+                             ('Grid[2,Bus.Index]:=TRUE;', True),
+                             ('Other[2,Bus.Index]:=TRUE;', False),  # Other is the second witness's output.
+                             ('Grid[2,Bus.Index]:=TRUE; Bus.Unknown:=FALSE;', False),
+                             ('IF Bus.Unknown THEN Bus:=Alternate; END_IF', False),
+                             ('IF Check(Bus.Unknown) THEN Spare:=TRUE; END_IF', False),
+                             ('Call(Ptr:=ADR(Bus));', False), ('Grid[2,Bus.Unknown]:=TRUE;', False)):
+            with self.subTest(raw=raw):
+                extra = program('Aux', st(raw + '\nINVALID;'))
+                index = self.index(fixture().replace('</project>', extra + '</project>'))
+                self.assertEqual(bool(index.actuators.command('Bus.Unknown')), allowed)
+                if allowed and raw.startswith('IF'):
+                    self.assertEqual(index.command_flow.excluded['bus.unknown'][0]['reason'], 'predicate_read_only')
+
+    def test_two_step_sites_copy_and_reset_are_separate_and_bounded(self):
+        writers = [{'guard': 'Phase=80'}, {'guard': 'Phase=90'}]
+        copies = [{'guard': 'NOT Manual'}]
+        other = [{'kind': 'reset', 'guard': 'Manual'},
+                 {'kind': 'indexed_write', 'guard': 'TRUE'},
+                 {'kind': 'set', 'guard': 'FALSE', 'guard_complete': False}]
+        info = writer_conditions(writers, copies, other)
+        self.assertEqual(info['runtime_order'], 'unverified')
+        self.assertEqual(len(info['comparisons']), 9)
+        self.assertEqual([c['status'] for c in info['comparisons']],
+                         ['possible_overlap'] * 3 + ['unknown'] * 2 + ['possible_overlap'] +
+                         ['unknown'] * 2 + ['disjoint_conditions'])
+        short = writer_conditions(writers, copies, other, limit=2)
+        self.assertEqual(short['unchecked'], 7)
+        self.assertEqual(short['comparisons'], info['comparisons'][:2])
+        for test in (' AND '.join(f'Flag{i}' for i in range(10)), 'Act[I]', '__source_predicate_0'):
+            comparison, = writer_conditions(writers[:1], [{'guard': test}], [])['comparisons']
+            self.assertEqual(comparison['status'], 'unknown')
 
     def test_unknown_ld_type_and_formals_bind_to_opposed_terminals(self):
         for code in (interlocked(), interlocked().replace('KA','Z53').replace('SA','F81')

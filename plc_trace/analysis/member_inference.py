@@ -78,6 +78,7 @@ def verify_members(index, enabled_on_exit):
         flow = index.command_flow
         paired, followers, ambiguous = {}, {}, False
         read_calls = defaultdict(set)
+        exclusions = defaultdict(list)
         witnessed = defaultdict(set)
         for b in bindings:
             owner, output = b.inputs.casefold(), b.outputs.casefold()
@@ -104,6 +105,7 @@ def verify_members(index, enabled_on_exit):
             paths = [owner+'.'+f for f in (field, anchor, original)] + [output+'.'+r for r in replies]
             for path in paths:
                 read_calls[b].update(flow.reads.get(path, ()))
+                exclusions[b].extend(flow.excluded.get(path, ()))
             blocker = next((flow.other[p][0] for p in paths if flow.other.get(p)), None)
             if blocker:
                 _blocked(by_input[owner], blocker)
@@ -154,6 +156,8 @@ def verify_members(index, enabled_on_exit):
                          independent_exit=independent, complementary_exit=complementary,
                          read_only_calls=[dict(call=c, line=line, record=record)
                                           for c, line, record in sorted(read_calls[b])])
+            if exclusions[b]:
+                proof['excluded_accesses'] = exclusions[b]
             if len(chain) > 1:
                 proof.update(copy_chain=[link.instance for link in chain], runtime_writer_proven=False)
             adapter.inferred_members[b, field] = (members[original], proof)

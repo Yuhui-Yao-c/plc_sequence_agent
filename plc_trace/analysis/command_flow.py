@@ -3,6 +3,7 @@ from collections import defaultdict
 
 from plc_trace.analysis.boundary_logic import FALSE
 from plc_trace.analysis.wait_conditions import leaves, operands
+from plc_trace.analysis.writer_conditions import writer_conditions
 from plc_trace.capture.step_discovery import fixed_path, loop_may_write, _storage_region
 from plc_trace.source.ir.record_calls import RecordCalls
 from plc_trace.source.plcopen_trace_control import _root
@@ -25,8 +26,22 @@ def _ports(adapter):
             yield b, fields
 
 
+def _bound_requests(index):
+    """Concrete addresses only. Do not broadcast one axis slot to every controller."""
+    for items in index.effects.values():
+        for _, _, data in items:
+            path = data['target'].casefold()
+            if data.get('drive') and fixed_path(path):
+                owner, _, field = path.rpartition('.')
+                bindings = index.actuators.inputs.get(owner, ())
+                if len(bindings) == 1:
+                    yield bindings[0], field
+
+
 def watched_banks(index):
-    return {name.casefold() for b, _ in _ports(index.actuators) for name in (b.inputs, b.outputs)}
+    names = {name.casefold() for b, _ in _ports(index.actuators) for name in (b.inputs, b.outputs)}
+    names.update(b.inputs.casefold() for b, _ in _bound_requests(index))
+    return names
 
 
 def _primary(access, binding, index):
@@ -69,6 +84,8 @@ class CommandFlow:
         self.incoming = defaultdict(list)
         self.outgoing = defaultdict(list)
         self.other = defaultdict(list)
+        self.excluded = defaultdict(list)
+        self.requests = set()
         self.reads = defaultdict(set)
         self.facts = {}
 
@@ -88,25 +105,45 @@ class CommandFlow:
                 owner, _, member = data['target'].casefold().rpartition('.')
                 if owner in banks and 'port_candidate' in data:
                     fields[_identity(adapter, banks[owner])].add(member)
+        concrete = defaultdict(set)
+        for b, field in _bound_requests(index):
+            if source_condition(b.enable) != FALSE:
+                owner = b.inputs.casefold()
+                banks[owner] = b
+                concrete[owner].add(field)
         calls = RecordCalls()
         for owner, b in banks.items():
             identity = _identity(adapter, b)
-            for field in sorted(fields[identity]):
+            for field in sorted(fields[identity] | concrete[owner]):
                 self._scan(index, calls, b, owner+'.'+field, banks, request=True)
             for _, feedback, _ in adapter.contract_members.get(b, {}).values():
                 self._scan(index, calls, b, b.outputs.casefold()+'.'+feedback.casefold(), banks, request=False)
         # Store each transfer only at its two endpoints. A chain can span
         # scans. Its intermediate values are not additional step commands.
-        for path in sorted(self.incoming.keys() | self.outgoing.keys() | self.other.keys()):
-            owner = path.rpartition('.')[0]
-            if owner not in banks:
+        for path in sorted(self.requests):
+            writers = []
+            seen = set()
+            for w in index.writers.get(path, ()):
+                site = w['source']
+                # Selectors in the same guard may index one instruction more
+                # than once. Do not make a write compete with itself.
+                identity = (site['scope'], site['source_line'], site.get('node'), site.get('offset'),
+                            repr(site.get('binding')), w['guard'])
+                if w['level'] is not True or identity in seen:
+                    continue
+                seen.add(identity)
+                writers.append(dict(controller=w['controller'], step=w['step'], guard=w['guard'],
+                                    guard_complete=w['guard_complete'], scope=site['scope'],
+                                    program=site.get('program'), line=site['source_line'],
+                                    node=site.get('node'), offset=site.get('offset')))
+            incoming, outgoing = self.incoming.get(path, []), self.outgoing.get(path, [])
+            other, excluded = self.other.get(path, []), self.excluded.get(path, [])
+            if not (incoming or outgoing or other or excluded or len(writers) > 1):
                 continue
-            writers = [dict(controller=w['controller'], step=w['step'], guard=w['guard'],
-                            line=w['source']['source_line']) for w in index.writers.get(path, ())
-                       if w['level'] is True]
-            incoming, outgoing, other = self.incoming[path], self.outgoing[path], self.other[path]
             status = ('additional_access' if other else 'multiple_copies' if len(incoming) > 1 else
-                      'direct_and_copy' if incoming and writers else 'copy_only' if incoming else 'copy_source')
+                      'direct_and_copy' if incoming and writers else 'copy_only' if incoming else
+                      'copy_source' if outgoing else 'multiple_sequence_writes' if len(writers) > 1
+                      else 'no_additional_writer')
             order = []
             if len(incoming) == 1:
                 first, = incoming
@@ -119,20 +156,39 @@ class CommandFlow:
                                       **adapter.program.order_between(first, second)))
             self.facts[path] = dict(request=path, status=status, sequence_writers=writers, incoming=incoming,
                                     outgoing=outgoing, transfer_order=order, other_accesses=other,
+                                    excluded_accesses=excluded, conditions=writer_conditions(writers, incoming, other),
                                     runtime_writer_proven=False)
 
     def _scan(self, index, calls, binding, path, banks, *, request):
         storage = index.retained.storage
+        if request:
+            self.requests.add(path)
         for access in storage.accesses(path):
             target = access['target'].casefold()
             kind = access['kind']
+            site = dict(path=path, kind=kind, program=access['program'], scope=access['scope'],
+                        source_line=access['line'], target=target, call=access.get('call'))
+            for key in ('guard', 'node', 'value', 'offset'):
+                if key in access:
+                    site[key] = access[key]
+            if access.get('fragment') in storage.unbound_fragments:
+                site['guard_complete'] = False
             if kind == 'unresolved_fragment':
-                regions = storage.unresolved_regions.get((access['scope'], access['line'], _root(path)))
-                if regions and not loop_may_write(path, regions):
+                key = access['scope'], access['line'], _root(path)
+                regions = storage.unresolved_regions.get(key)
+                reads = storage.predicate_reads.get(key)
+                if (reads or regions) and not loop_may_write(path, regions):
+                    if loop_may_write(path, reads):
+                        self.excluded[path].append(dict(site, reason='predicate_read_only'))
                     continue
             if kind == 'address_taken' and not loop_may_write(path, {_storage_region(target)}):
                 continue
             if _primary(access, binding, index):
+                continue
+            # Only a proved inactive *write* can be dropped. A reset with an
+            # unrelated mode or a mutually exclusive gate may persist between scans.
+            if kind in ('set', 'reset') and access.get('disabled'):
+                self.excluded[path].append(dict(site, reason='constant_false_enable'))
                 continue
             copy = None
             if kind == 'call_argument':
@@ -152,8 +208,7 @@ class CommandFlow:
                     self.incoming[path].append(copy)
                     self.outgoing[copy['source']].append(copy)
                     continue
-            self.other[path].append(dict(reason='possible_additional_write', path=path, kind=kind,
-                                         source_line=access['line'], target=target, call=access.get('call')))
+            self.other[path].append(dict(site, reason='possible_additional_write'))
 
     def paired_source(self, owner, fields):
         """Require two distinct complementary wires from one invocation or ST fragment."""

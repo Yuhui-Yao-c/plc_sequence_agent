@@ -7,6 +7,15 @@ from plc_trace.analysis.step_duty import exit_duty, start_duty
 class StepDutyTests(unittest.TestCase):
     start = 'Cell.Work[41]=73'
 
+    def test_partly_bound_peer_release_cannot_make_all_outlets_definite_motion(self):
+        action = dict(kind='动作', level='源码逻辑', basis='本步发令')
+        known = dict(duty=action, phase_plan={'phases': [{'kind': '动作'}]})
+        partial = dict(duty=action, signals=['Permit'], port_candidates=[{'same_site': True}])
+        self.assertEqual(start_duty([known, partial], self.start).level, '暂定')
+        self.assertEqual(start_duty([known, dict(partial, signals=[])], self.start).level, '源码逻辑')
+        self.assertEqual(start_duty([known, dict(partial, port_candidates=[])], self.start).kind, '动作')
+        self.assertEqual(start_duty([partial], self.start).kind, '动作')
+
     def test_headings_cannot_supply_missing_evidence(self):
         raw = {'classification':'review'}
         for title in ('', '等待前站许可', '工艺延时', '机械手走取料上方位', '机器人到放料上方位', '气缸收回'):

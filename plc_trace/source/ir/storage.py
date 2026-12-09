@@ -6,7 +6,7 @@ aggregate assignment or an escaped address must not disappear from its proof.
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import Expr, IDENT, TRUE, symbol
+from plc_trace.analysis.boundary_logic import BoundarySyntaxError, Expr, FALSE, IDENT, TRUE, parse, symbol
 from plc_trace.analysis.successor_graph import connections, own_expr, pin, pins, tag
 from plc_trace.analysis.wait_conditions import bind, bool_test, operands
 from plc_trace.capture.extract_step_variables import _executable_text
@@ -68,11 +68,36 @@ def _arm(wire, ref, port, resolve, request):
     yield from _logical_arms(expr)
 
 
+def _fragment_references(code):
+    """Separate plain predicate reads from unlowered accesses, including nested indices."""
+    # A failed ST parse is not proof of a write. Only recognize complete, pure
+    # conditions. A call, pointer, assignment or computed index stays unresolved.
+    reads = []
+    for match in re.finditer(r'\b(?:IF|ELSIF)\b([^;]*?)\bTHEN\b', code, re.I):
+        test = match[1]
+        if any(not fixed_path(symbol(name)) for name in re.findall(IDENT, test)):
+            continue
+        try:
+            parse(test)
+        except (BoundarySyntaxError, RecursionError):
+            continue
+        reads.append(match.span(1))
+    # The outer ID consumes its indices. Look ahead so a record used inside
+    # one is still assigned its own region, including in partially parsed ST.
+    spans = iter(reads)
+    span = next(spans, None)
+    for ref in re.finditer(r'(?<!\w)(?=(' + IDENT + r'))', code):
+        while span and ref.start() >= span[1]:
+            span = next(spans, None)
+        yield symbol(ref[1]), bool(span and span[0] <= ref.start() and ref.end(1) <= span[1])
+
+
 class Storage:
     """A bounded, demand-driven storage slice. Never infer transport from a name."""
     def __init__(self):
         self.writes = defaultdict(list)
         self.unresolved_regions = defaultdict(set)
+        self.predicate_reads = defaultdict(set)
         self.record_calls = {}
         self.unbound_fragments = set()
         self.addresses = {}
@@ -205,17 +230,26 @@ class Storage:
     def _ladder(self, node, site, path, wire, address):
         kind = node.get('storage','').casefold()
         arms = []
+        control = {}
         if (tag(node) != 'coil' or kind not in ('set','reset') or wire.duplicate_ids
                 or node.get('edge','none').casefold() not in ('none','')
                 or node.get('negated','').casefold() == 'true'):
             kind = 'other_write'
         else:
+            # Reset arms may have their self-contact peeled for retention
+            # analysis. Always reconstruct the original gate for writer checks.
+            if connections(node):
+                try:
+                    gate = bind(wire.cp(node), lambda name: address(name, site))
+                    control = dict(guard=gate.text(), disabled=gate == FALSE)
+                except ERRORS:
+                    pass
             for ref, port in connections(node):
                 arms.extend(_arm(wire, ref, port, lambda name: address(name, site), path if kind == 'reset' else None))
             for arm in arms:
                 if arm['kind'] == 'contact':
                     self.watched.add(arm['signal'].casefold())
-        self._write(path, site, node.sourceline, kind, node=node.get('localId'), arms=arms)
+        self._write(path, site, node.sourceline, kind, node=node.get('localId'), arms=arms, **control)
 
     def _pointers(self, code, site, line, address, roots):
         for m in re.finditer(r'\bADR\s*\(\s*([\w.]+(?:\[[^\]]+\])?)', code, re.I):
@@ -243,7 +277,8 @@ class Storage:
             value = re.split(r':=|=>', arg)[-1].strip()
             if re.fullmatch(r'[\w.]+(?:\[[^\]]+\][\w.]*)*', value) and _root(resolve(value)) in roots:
                 target = resolve(value)
-                self._write(target, site, op.line, 'call_argument', call=op.target, **order)
+                self._write(target, site, op.line, 'call_argument', call=op.target,
+                            guard=bind(op.guard, resolve).text(), **order)
                 self.record_calls[order['fragment'], order['ordinal']] = op
 
     def _structured(self, source, line, site, index, roots, outer):
@@ -287,10 +322,11 @@ class Storage:
         if lower.issues:
             # Preserve the broad blocker for existing consumers. For a member
             # inquiry, also retain which subrecords actually occur in the text.
-            for match in re.finditer(r'(?<!\w)' + IDENT, code):
-                path = resolve(symbol(match[0]))
+            for name, read_only in _fragment_references(code):
+                path = resolve(name)
                 if _root(path) in roots:
-                    self.unresolved_regions[site['scope'], line, _root(path)].add(_storage_region(path))
+                    regions = self.predicate_reads if read_only else self.unresolved_regions
+                    regions[site['scope'], line, _root(path)].add(_storage_region(path))
             for token in sorted(set(re.findall(r'\b\w+\b', code))):
                 path = resolve(token)
                 if _root(path) in roots:

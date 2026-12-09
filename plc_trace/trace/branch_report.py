@@ -235,7 +235,9 @@ def describe_start(source, graph, state, label, existing):
     if not issues and not (titles - {''}) and len(facts) <= 1:
         annotation = documented_start((n for n in notes if not scopes or n['scope'] in scopes), label)
         if annotation:
-            return annotation
+            # A note supplies wording only. Keep the structural owner even
+            # when this observation cannot select one destination.
+            return dict(annotation, start_state_writes=writes)
     if len(titles) > 1:
         issues.append('conflicting_comments')
     # The same instruction must belong to every possible exit. Commands on later steps

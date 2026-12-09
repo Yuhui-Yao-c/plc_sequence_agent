@@ -177,6 +177,33 @@ class ActionBranchTests(unittest.TestCase):
         self.assertEqual({e.site['operating_guard'] for e in writes}, {'Mode', 'NOT (Mode)'})
         self.assertFalse(BranchIndex(writes).project([('phase',10,20)])[0])
 
+    def test_station_uses_source_routine_even_when_trace_skips_a_step(self):
+        def action(name, logic):
+            return f'<action name="{name}"><body><ST>{logic}</ST></body></action>'
+
+        init = action('Init', 'CASE Phase OF 0: Phase:=100; END_CASE;')
+        run = action('Run自动', 'CASE Phase OF 100: Phase:=110; 110: Phase:=120; 120: Phase:=100; END_CASE;')
+        body = f'<actions>{init}{run}</actions><body><ST>Init(); Run自动();</ST></body>'
+        self.source.write_text('<project>' + program('Area03_搬送外', body) + '</project>', encoding='utf-8')
+        trace = self.root / '20260101080000_00001.csv'
+        base = 1700000000000000000
+        trace.write_text(f'TraceType,Continuous\nSampleTimingType,interval\nStartRawTime,{base}\n'
+                         'Index,RawTime,Phase:INT\n' + ''.join(
+                             f'{i},{base+10**7*i},{v}\n' for i, v in enumerate((0, 100, 120, 100, 110))))
+        out = self.root / 'run'
+        argv = ['plc_cli.py', 'trace', '--source', str(self.source), '--trace', str(trace), '--out', str(out)]
+        with patch('sys.argv', argv), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            main()
+        book = load_workbook(reported_workbook(out))
+        self.addCleanup(book.close)
+        blocks = [r[0] for r in list(book['时序拆解'].values)[2:] if r[0] and r[8]]
+        self.assertEqual(blocks, ['Area03_搬送外_Init', 'Area03_搬送外_Run自动'])
+        for title in ('实测跳变', '分支待核'):
+            jump, = [r for r in audit_rows(book, title)
+                     if r['开始标签'] == 'Phase=100' and r['结束标签'] == 'Phase=120']
+            self.assertEqual(jump['构成要素'], blocks[1])
+            self.assertNotEqual(jump['分支判定'], '分支已观测')
+
     def test_normal_entry_retains_measurements_and_blank_branch_cells(self):
         self.st(SCENARIO)
         trace = self.root / '20260101080000_00001.csv'
