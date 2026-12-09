@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 import re
 
 from plc_trace.source.ir.exits import command_facts, exit_facts, write_conflicts
+from plc_trace.analysis.member_inference import verify_members
+from plc_trace.analysis.write_competition import competition
 from plc_trace.analysis.timed_inputs import timed_inputs, timed_release
 from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
 from plc_trace.analysis.branch_semantics import compare_exits, position, same_block, symbol_reading
@@ -197,10 +199,11 @@ class WaitIndex:
                         effect.update(role='actuator_command', drive=drive, target=request)
                 self.effects[key, site['step']].append((site, gate, effect))
 
+        self.actuators.infer_port_candidates(self)
         if self.dialect == 'plcopen':
             self.retained.build(self._project, self)
             del self._project
-        self.actuators.infer_port_candidates(self)
+            verify_members(self, enabled_on_exit)
         self.releases.bind(self)
         self.external_tasks = ExternalTasks(self)
         self.feedback_writers = defaultdict(dict)
@@ -335,6 +338,11 @@ class WaitIndex:
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
                                                    signals=e['signals'], **({'structure':e['structure']} if e.get('structure') else {}), **({'decision':e['decision']} if e.get('decision') else {}))
                                       for e in report['exits']})
+            for e in report['exits']:
+                relation = e.get('write_competition')
+                if relation and relation.get('necessary_release'):
+                    record['exit_kinds'][e['id']].update(required_for_target=e['to'],
+                        competing_targets=sorted({r['end'] for r in relation['rivals']}))
             if report.get('production_route'):
                 record['production_route'] = report['production_route']
             result[f'{channel}={step}'] = record
@@ -462,6 +470,9 @@ class WaitIndex:
                     continue
                 if context(site) != context(edge.site):
                     continue
+                drive = data.get('drive') or {}
+                if 'feedback_exits' in drive and edge.id not in drive['feedback_exits']:
+                    data = dict(data, drive=dict(drive, feedback=''))
                 if compatible(combine('and', gate, control), name, step, check_remaining=True):
                     matched.append((site, control, data))
                     continue
@@ -670,9 +681,15 @@ class WaitIndex:
                     report['command_required_on_exit'] = False
                 duty = duty.with_review(reason)
                 report['review_reasons'].append('command_overwritten')
+            if any(p['method'] == 'inferred_member' for e in local_effects
+                   for p in e.get('drive', {}).get('proof', ())):
+                report['evidence'].append('inferred_member')
+                duty = duty.with_review('命令成员由同型接口双向接线推断，库内实现不可见')
             if duty.level == '暂定':
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
+            if relation := competition(self, edge, report):
+                report['write_competition'] = relation
             # Source verdict is final before a heading is used to clarify wording.
             if fact.get('rule') == 'cursor_advance' and note:
                 fact['original'] = note

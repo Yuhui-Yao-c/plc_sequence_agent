@@ -10,6 +10,7 @@ from plc_trace.trace.phase_replay import association
 from plc_trace.trace.exchange_observations import ExchangeObservations
 from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.wait_observations import RecordingReader
+from plc_trace.trace.write_observations import WriteObservations
 
 
 def first_writes(outcome):
@@ -51,6 +52,12 @@ class BranchVisits(RecordingReader):
         self.external_samples = {}
         self.exchanges = {}
         self.exchange_samples = {}
+        self.competition_samples = {}
+        self.competitions = WriteObservations(
+            (((e['channel'].casefold(), e['start'], e['end']), k, e['write_competition'])
+             for k, e in (program_exits or {}).items() if e.get('write_competition')), outcomes)
+        self.channels.update(k[0] for k in self.competitions.by_pair)
+        self.wanted.update(self.competitions.tags)
         self.device_steps = {key for key, step in (step_kinds or {}).items()
                              if any((e.get('reading') or {}).get('rule') == 'external_task'
                                     for e in step.get('exit_kinds', {}).values())}
@@ -95,6 +102,9 @@ class BranchVisits(RecordingReader):
                 key = name.casefold(), start, end
                 if start == end or i in frame.cuts or frame.times[i] <= frame.times[i-1]:
                     continue
+                if key in self.competitions.by_pair:
+                    self.competition_samples[(*key, str(recording), frame.indices[i])] = (
+                        self.competitions.observe(frame, name, i))
                 if key in self.exchanges:
                     self.exchange_samples[(*key, str(recording), frame.indices[i])] = (
                         self.exchanges[key].observe(frame, name, i))
@@ -136,8 +146,10 @@ class BranchVisits(RecordingReader):
         complete = row.get('计时状态') == '完整'
         result = self.external_samples.get(ref) if complete else None
         exchange = self.exchange_samples.get(ref) if complete else None
+        competing = self.competition_samples.get(ref) if complete else None
         route = UNKNOWN if f'{key[0]}={key[1]}' in self.device_steps else ''
         return {'首写点依据': kind, '首写点': ident, '判别信号': proof,
                 '请求回执采样': json.dumps(exchange, ensure_ascii=False, separators=(',', ':')) if exchange else '',
+                '竞争写入采样': json.dumps(competing, ensure_ascii=False, separators=(',', ':')) if competing else '',
                 '设备任务放行': result['route'] if result else route,
                 '设备放行依据': (result['write']+' '+ '、'.join(f'{k}={v}' for k,v in sorted(result['values'].items()))) if result else ''}

@@ -353,7 +353,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     profiles = cached.get('branch_semantics', {})
     visits = BranchVisits(outcomes, profiles, cached.get('phase_aliases', {}), unresolved,
                           cached.get('step_kinds', {}), cached.get('program_analysis', {}).get('exits'))
-    if trace_path and (visits.gates or visits.external or visits.exchanges):
+    if trace_path and (visits.gates or visits.external or visits.exchanges or visits.competitions.by_pair):
         visits.run(trace_path, sample_interval_ms)
     links = {}
     event_counts = Counter()
@@ -366,7 +366,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
                    '分支ID': outcome.get('branch', '')}
     dump_rows(run / EVENTS_FILE, ['变量', 'from值', 'to值', '采集ID', '样本索引', '时间戳ms',
                                   '计时状态', '有效停留ms', '分支判定', '分支ID', '首写点依据', '首写点', '判别信号',
-                                  '设备任务放行', '设备放行依据', '请求回执采样'], event_rows())
+                                  '设备任务放行', '设备放行依据', '请求回执采样', '竞争写入采样'], event_rows())
     rows, evidence, states = [], {}, Counter()
     def source_info(edge, status):
         ident = edge.id

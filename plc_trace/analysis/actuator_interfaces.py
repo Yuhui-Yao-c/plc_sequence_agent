@@ -116,6 +116,7 @@ class ActuatorInterfaces:
         self.libraries = LibraryContracts()
         self.contract_proofs = {}
         self.contract_members = {}
+        self.inferred_members = {}
         self.local_ports = {}
         self.compound = set()
         self.program = Program()
@@ -444,6 +445,7 @@ class ActuatorInterfaces:
         if len(self.outputs[binding.outputs.casefold()]) != 1 or len(self.instances[binding.instance.casefold()]) != 1:
             return None
         category = binding.family
+        inferred = self.inferred_members.get((binding, field.casefold()))
         if category == 'controller':
             routes = self.bound_routes.get(binding, ())
             dynamic = slot and not slot.isdecimal() and fixed_path(slot)
@@ -481,7 +483,7 @@ class ActuatorInterfaces:
             feedback = binding.outputs + '.' + binding.feedback_member
         else:
             members = self.contract_members.get(binding) or _OPERATIONS[category]
-            contract = members.get(field.casefold())
+            contract = inferred[0] if inferred else members.get(field.casefold())
             if not contract or contract[2] != (slot is not None):
                 return None
             phrase, reply, indexed = contract
@@ -505,5 +507,7 @@ class ActuatorInterfaces:
         origin = 'wired_motion' if binding.command_member else 'library_contract'
         proof = self.contract_proofs.get(binding) or dict(method=origin, source_lines=[binding.line],
                                                           definition_line=binding.definition_line)
+        if inferred:
+            proof = inferred[1]
         return dict(binding=asdict(binding), request=target, feedback=feedback,
                     operation=operation, text=binding.label + operation, proof=[proof])

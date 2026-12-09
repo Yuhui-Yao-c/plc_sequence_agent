@@ -9,6 +9,7 @@ from statistics import median
 
 from plc_trace.analysis.wait_conditions import leaves, operands, truth
 from plc_trace.trace.exchange_observations import ExchangeObservations
+from plc_trace.trace.write_observations import WriteObservations
 from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.trace_to_pairs import (
     INTEGER_TYPES, NS_PER_MS, _find_tables, _prepare_parts, _sample_period, _specified_period, recording_rows,
@@ -242,6 +243,10 @@ class Observations(RecordingReader):
                 gate_samples=Counter(), peer_at_exit=defaultdict(Counter))
         self.channels = self.steps.keys()
         self.wanted = set(self.channels)
+        self.competitions = WriteObservations(
+            ((e.write.channel, e.write.start, e.write.end), e.write.id, e.report.get('write_competition'))
+            for step in steps for e in step.exits)
+        self.wanted.update(self.competitions.tags)
         for step in steps:
             self.wanted.update(step.report['signal_writers'])
             self.wanted.update(step.report['peer_controllers'])
@@ -309,6 +314,10 @@ class Observations(RecordingReader):
                         gates[0]['release_fully_sampled']):
                     total['observed_condition_waits'] += 1
         device = {}
+        if not (left or right) and (step.channel.casefold(), step.value, dest) in self.competitions.by_pair:
+            samples = self.competitions.observe(frame, step.channel, end)
+            device['competition_samples'] = samples
+            total.setdefault('competition_counts', Counter()).update(s['status'] for s in samples)
         if 'exchange_counts' in total and not (left or right):
             writes = (self.first_writes((step.channel.casefold(), step.value, dest)) if self.first_writes
                       else [e.write.id for e in step.exits if e.write.end == dest])

@@ -55,11 +55,28 @@ def signature(row, inverse, *, realign=False):
             return symbol(value)
         return value
 
+    def competition(relation):
+        if not relation:
+            return None
+        # Hashes change when a statement moves. Keep which rival is enabled
+        # by linking case references to their actual outlet, not just a count.
+        refs = {r['id']:i for i,r in enumerate(relation['rivals'])}
+        canonical = dict(relation, inspect=sorted(map(symbol, relation['inspect'])))
+        if 'cases' in relation:
+            canonical['cases'] = [
+                dict(coenabled=[refs[k] for k in case['coenabled']],
+                     values=sorted((symbol(name), value) for name,value in case['values'].items()))
+                for case in relation['cases']]
+        return evidence(canonical)
+
     return dict(
         schedule=evidence(row.get('tasks', [])),
         timed_inputs=evidence(row.get('timed_inputs', [])),
         retained=evidence(row.get('retained_signals', [])),
         competing=evidence(row.get('competing_stores', [])),
+        cursor_writes=competition(row.get('write_competition')),
+        inferred_members=Counter(evidence(p) for c in row['commands'] for p in c['proof']
+                                 if p['method'] == 'inferred_member'),
         checks=evidence(row.get('release_checks', [])),
         outlet=(symbol(row['channel']), row['start'], row['end'], predicate(row['guard']), row['complete']),
         duty=(row['classification'], row['duty']['kind'], row['duty']['level'], row['duty']['flow_default']),

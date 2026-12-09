@@ -101,6 +101,7 @@ class BranchIndex:
                         key = (edge.site.get('program', ''), call['scope'], hosts, call['body'],
                                call['network'], node, port, var.casefold(), n)
                         self.calls_by_port[key].append(edge)
+        rivals = defaultdict(set)
         for edges in self.outgoing.values():
             for i, first in enumerate(edges):
                 for second in edges[i+1:]:
@@ -110,8 +111,17 @@ class BranchIndex:
                         continue
                     condition = combine('and', source_condition(first.site['guard']), source_condition(second.site['guard']))
                     if compatible(condition, first.site.get('selector', first.channel), first.start, check_remaining=True):
-                        first.site['write_conflict'] = second.id
-                        second.site['write_conflict'] = first.id
+                        rivals[first.id].add(second.id)
+                        rivals[second.id].add(first.id)
+        def location(key):
+            edge = self.writes[key]
+            s = edge.site
+            return (edge.end, s['source_line'], s.get('offset', -1), s.get('node', ''), key)
+
+        self.competitors = {key: tuple(sorted(ids, key=location)) for key, ids in rivals.items()}
+        # Preserve upstream blockers even if a partial view omits the rival.
+        for key, ids in self.competitors.items():
+            self.writes[key].site['write_conflict'] = ids[0]
 
     @staticmethod
     def same_route(first, edge):

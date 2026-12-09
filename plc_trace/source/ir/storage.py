@@ -6,7 +6,7 @@ aggregate assignment or an escaped address must not disappear from its proof.
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import Expr, TRUE, symbol
+from plc_trace.analysis.boundary_logic import Expr, IDENT, TRUE, symbol
 from plc_trace.analysis.successor_graph import connections, own_expr, pin, pins, tag
 from plc_trace.analysis.wait_conditions import bind, bool_test, operands
 from plc_trace.capture.extract_step_variables import _executable_text
@@ -72,6 +72,8 @@ class Storage:
     """A bounded, demand-driven storage slice. Never infer transport from a name."""
     def __init__(self):
         self.writes = defaultdict(list)
+        self.unresolved_regions = defaultdict(set)
+        self.named_actuals = {}
         self.addresses = {}
         self.copies = defaultdict(list)
         self.watched = set()
@@ -234,7 +236,12 @@ class Storage:
                 continue
             value = re.split(r':=|=>', arg)[-1].strip()
             if re.fullmatch(r'[\w.]+(?:\[[^\]]+\][\w.]*)*', value) and _root(resolve(value)) in roots:
-                self._write(resolve(value), site, op.line, 'call_argument', call=op.target, **order)
+                target = resolve(value)
+                self._write(target, site, op.line, 'call_argument', call=op.target, **order)
+                actual = [formal for formal, (mode, raw) in ports.items()
+                          if mode == ':=' and raw.casefold() == value.casefold()]
+                if len(actual) == 1 and sum(raw.casefold() == value.casefold() for _, raw in ports.values()) == 1:
+                    self.named_actuals[order['fragment'], order['ordinal'], target.casefold()] = actual[0]
 
     def _structured(self, source, line, site, index, roots, outer):
         code = ''.join(_executable_text(source, keep_positions=True))
@@ -275,6 +282,12 @@ class Storage:
                     declaration_line=declaration, line=op.line, scope=site['scope'],
                     program=site['program'], guard=bind(op.guard, resolve).text(), indices=op.loops, **order))
         if lower.issues:
+            # Preserve the broad blocker for existing consumers. For a member
+            # inquiry, also retain which subrecords actually occur in the text.
+            for match in re.finditer(r'(?<!\w)' + IDENT, code):
+                path = resolve(symbol(match[0]))
+                if _root(path) in roots:
+                    self.unresolved_regions[site['scope'], line, _root(path)].add(_storage_region(path))
             for token in sorted(set(re.findall(r'\b\w+\b', code))):
                 path = resolve(token)
                 if _root(path) in roots:

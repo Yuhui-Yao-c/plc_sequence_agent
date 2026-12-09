@@ -495,6 +495,12 @@ def _row_duty(pair, source, plan=None):
     if (not branch and candidate_id and candidate_id == pair.get('同端点候选分支') and step.get('fact_schema') == 6
             and (record := step.get('exit_kinds', {}).get(candidate_id, {}).get('duty'))):
         candidate = Duty(**record)
+        target = step['exit_kinds'][candidate_id].get('required_for_target')
+        if (target is not None and candidate.level == '源码逻辑' and candidate.kind == '等待'
+                and not pair.get('其他写入来源') and not pair.get('待核写入')
+                and pair.get('结束标签', '').casefold() == f"{start.rsplit('=', 1)[0]}={target}".casefold()):
+            others = '、'.join(map(str, step['exit_kinds'][candidate_id]['competing_targets']))
+            return candidate.with_review(f'写入 {target} 必须满足此条件。另有写入 {others} 的分支，执行顺序待核')
         shared = step.get('duty', {})
         if (shared.get('kind') == candidate.kind and shared.get('level') in ('源码逻辑', '工时口径')
                 and not pair.get('其他写入来源') and not pair.get('待核写入')

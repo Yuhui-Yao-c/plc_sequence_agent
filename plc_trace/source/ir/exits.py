@@ -225,6 +225,10 @@ def exit_facts(index, edge, report):
     retained = report.get('retained_signals', [])
     delays = report.get('timed_inputs', [])
     inspect = _instrument(commands, cases, conditions, candidates)
+    competition = report.get('write_competition')
+    if competition:
+        for tag in competition['inspect']:
+            inspect.setdefault(tag, 'competing_step_write')
     for path in delays:
         inspect.setdefault(path['signal'], 'timer_output')
         for pin in path['field_inputs']:
@@ -238,7 +242,7 @@ def exit_facts(index, edge, report):
                 evidence=report.get('evidence', []),
                 duty=report['duty'], commands=commands, completion_contracts=bindings,
                 conditions=conditions, port_candidates=candidates, activation_cases=cases,
-                competing_stores=report.get('competing_stores', []),
+                competing_stores=report.get('competing_stores', []), write_competition=competition,
                 inspect_signals=inspect, retained_signals=retained, timed_inputs=delays,
                 release_checks=index.retained.by_request.get(edge.id, []),
                 writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'])
@@ -287,7 +291,13 @@ def analysis_report(index, exits):
              and (b.family != 'controller' or actuators.bound_routes.get(b))}
     flows = [flow for row in exits.values() for flow in row.get('retained_signals', ())]
     contracts = actuators.libraries.audit
+    competitions = [e['write_competition'] for e in exits.values() if e.get('write_competition')]
     quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
+                   competing_step_exits=len(competitions),
+                   competing_step_cases=dict(Counter(c['status'] for c in competitions)),
+                   multiple_rival_exits=sum(len(c['rivals']) > 1 for c in competitions),
+                   inferred_member_instances=len(actuators.inferred_members),
+                   inferred_member_exits=sum('inferred_member' in e['evidence'] for e in exits.values()),
                    retained_signals=dict(Counter(f['status'] for f in flows)),
                    timed_inputs=dict(Counter(p['status'] for e in exits.values() for p in e['timed_inputs'])),
                    timed_wait_exits=sum('timed_field_release' in e.get('evidence', ()) for e in exits.values()),
@@ -300,6 +310,9 @@ def analysis_report(index, exits):
                    command_exits=sum(bool(e['commands'] or e['completion_contracts']) for e in exits.values()),
                    provisional_flow_exits=len(missing), fallback_examples=missing[:5],
                    uncertain_port_exits=sum(bool(e['port_candidates']) for e in exits.values()),
+                   port_candidate_limits=dict(Counter(
+                       c.get('blocked_by', {}).get('reason', c['requires'])
+                       for e in exits.values() for c in e['port_candidates'])),
                    unresolved_call_exits=sum(bool(e['unresolved_calls']) for e in exits.values()),
                    diagnostics=status)
     return dict(schema='plc-program-analysis/v1', dialect=index.dialect, diagnostics=status,
