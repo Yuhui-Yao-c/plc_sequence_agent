@@ -149,6 +149,32 @@ class StateTypes:
             nodes = [*self.aliases.get(name, ()), *self.block_types.get(name, ())]
         return nodes[0] if len(nodes) == 1 else None
 
+    @staticmethod
+    def _in_bounds(array, group):
+        indices, dimensions = group.split(','), array.findall('{*}dimension')
+        try:
+            return len(indices) == len(dimensions) and all(
+                int(d.get('lower')) <= int(i) <= int(d.get('upper'))
+                for i, d in zip(indices, dimensions))
+        except (TypeError, ValueError):
+            return False
+
+    def valid_actual(self, path, scope):
+        """Reject invalid array cells even when the element type lives in a missing library."""
+        root = _MEMBER.fullmatch(path.casefold().partition('.')[0])
+        if not root or not root[2]:
+            return True
+        nodes = self.locals.get(scope, {}).get(root[1], self.globals.get(root[1], ()))
+        if not nodes:
+            return True  # External records can still have a verified interface.
+        for group in re.findall(r'\[([^]]+)\]', root[2]):
+            typ = self._unaliased(nodes)
+            if typ is None or tag(typ) != 'array' or not self._in_bounds(typ, group):
+                return False
+            base = typ.find('{*}baseType')
+            nodes = list(base) if base is not None else ()
+        return True
+
     def resolve(self, variable, scope):
         """Follow concrete storage through arrays, structs and declared FB instances."""
         fields = [_MEMBER.fullmatch(part) for part in variable.casefold().split('.')]
@@ -164,12 +190,7 @@ class StateTypes:
             for group in re.findall(r'\[([^]]+)\]', field[2]):
                 if typ is None or tag(typ) != 'array':
                     return None, declarations
-                indices, dimensions = group.split(','), typ.findall('{*}dimension')
-                try:
-                    if len(indices) != len(dimensions) or any(not int(d.get('lower')) <= int(i) <= int(d.get('upper'))
-                                                               for i, d in zip(indices, dimensions)):
-                        return None, declarations
-                except (TypeError, ValueError):
+                if not self._in_bounds(typ, group):
                     return None, declarations
                 base = typ.find('{*}baseType')
                 typ = self._unaliased(list(base) if base is not None else ())
@@ -661,10 +682,27 @@ class ControlIndex:
                  'phase_aliases': [bound_expr(output[1], actuals)] if 'done' in params else [],
                  'phase_target': bound_expr(params.get('position', ('', ''))[1], actuals)})
 
-    def _account_work(self, gate, target, program):
-        self.other_step_uses.update((a.args[0].casefold(), a.args[1], program) for a in comparisons(gate)
-                                    if a.kind == 'eq' and a.args[0].casefold() in self.wanted
-                                    and a.args[0].casefold() != target.casefold())
+    def _account_work(self, gate, target, program, value=''):
+        """Use the same typed evaluation as the edge index, including self-relative writes."""
+        for atom in comparisons(gate):
+            if atom.kind != 'eq':
+                continue
+            name, start = atom.args[0].casefold(), atom.args[1]
+            if name not in self.wanted:
+                continue
+            if value and target.casefold() == name:
+                destination = state_write_value(value, name, start, self.types.bounds(name, program))
+                if destination is not None and destination != start:
+                    continue
+            self.other_step_uses.add((name, start, program))
+
+    @staticmethod
+    def _wired_assignment(wire, node, operator):
+        data = [p for p in pins(node, 'inputVariables') if p.get('formalParameter', '').upper() != 'EN']
+        if operator and len(data) == 2:
+            left, right = (wire.value(item) for item in data)
+            return f'({left}) {operator} ({right})'
+        return wire.value(data[0]) if len(data) == 1 and not operator else ''
 
     def _st(self, code, site, outer, actuals, read_only):
         def target(lhs):
@@ -701,9 +739,11 @@ class ControlIndex:
             grade = 'plcopen_partial_st_body'
 
         if self.collect_calls:
-            for guard, literal_target in parser.guarded_operations():
+            for lhs, rhs, guard, _, _ in parser.statements:
                 self._account_work(combine_wiring('and', outer, _bound_guard(guard, actuals)),
-                                   target(literal_target) if literal_target else '', site.program)
+                                   target(lhs), site.program, _bind_code(rhs, actuals))
+            for guard in parser.additional_controls:
+                self._account_work(combine_wiring('and', outer, _bound_guard(guard, actuals)), '', site.program)
 
         entries = []
         states = set()
@@ -868,13 +908,8 @@ class ControlIndex:
                 value = 'TRUE' if storage == 'set' else 'FALSE'
                 command = 'coil_' + storage
             else:
-                data = [p for p in pins(node, 'inputVariables') if p.get('formalParameter', '').upper() != 'EN']
                 try:
-                    if operator and len(data) == 2:
-                        left, right = (wire.value(item) for item in data)
-                        value = f'({left}) {operator} ({right})'
-                    else:
-                        value = wire.value(data[0]) if len(data) == 1 and not operator else ''
+                    value = self._wired_assignment(wire, node, operator)
                 except ERRORS as exc:
                     self._issue('unresolved_write', (), site, str(exc))
                     value = ''
@@ -930,29 +965,33 @@ class ControlIndex:
                 continue
             if kind not in ('block', 'coil', 'outVariable', 'inOutVariable'):
                 continue
-            allowed = ''
+            allowed = value = ''
             try:
                 if kind in ('outVariable', 'inOutVariable'):
                     refs = connections(node)
                     if len(refs) == 1 and wire.nodes.get(refs[0][0]) is not None:
                         driver = wire.nodes[refs[0][0]]
-                        if driver.get('typeName', '').upper() == 'MOVE' and own_expr(node) in wire.targets(driver):
-                            continue  # The actual MOVE below accounts for this sink.
+                        if (not driver.get('instanceName') and
+                                (driver.get('typeName', '').upper() == 'MOVE' or
+                                 driver.get('typeName', '').upper() in _ARITHMETIC_BLOCKS)
+                                and own_expr(node) in wire.targets(driver)):
+                            continue  # The wired operation owns this sink. ENO is accounted separately.
                 if kind == 'block':
                     cp = pin(node, 'inputVariables', 'EN')
                     if cp is None:
                         cp = pin(node, 'inputVariables', 'Execute')
                     if cp is None:
                         cp = pin(node, 'inputVariables', 'IN')
-                    if typ == 'MOVE':
-                        data = [p for p in pins(node, 'inputVariables') if p.get('formalParameter', '').upper() != 'EN']
+                    operator = _ARITHMETIC_BLOCKS.get(typ)
+                    if (typ == 'MOVE' or operator) and not node.get('instanceName'):
                         targets = wire.targets(node)
-                        if len(targets) == len(data) == 1 and integer(wire.value(data[0])) is not None:
+                        if len(targets) == 1:
                             allowed = bound_expr(targets[0], actuals)
+                            value = _bind_code(self._wired_assignment(wire, node, operator), actuals)
                 else:
                     cp = node
                 gate = combine_wiring('and', outer, _bound_guard(wire.cp(cp), actuals))
-                self._account_work(gate, allowed, program)
+                self._account_work(gate, allowed, program, value)
             except ERRORS:
                 unknown.add(network)
         for network in unknown:

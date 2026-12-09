@@ -1,0 +1,219 @@
+"""A common projection for LD, embedded ST and native step exits.
+
+Program facts are independent of Trace samples, comments and workbook rows.
+The local witnesses below are predicates at the write, not scheduler traces.
+"""
+from collections import Counter
+from dataclasses import asdict, dataclass
+from itertools import product
+from math import prod
+
+from plc_trace.analysis.boundary_logic import substitute
+from plc_trace.analysis.feedback_successor import implies_at
+from plc_trace.analysis.wait_conditions import bool_test, leaves, operands, truth
+
+
+@dataclass(frozen=True)
+class Command:
+    target: str
+    instance: str
+    feedback: str
+    source_line: int
+    enable: str
+    required_at_write: bool | None
+    proof: tuple
+    when_incomplete: bool = False
+
+
+def local_cases(exit_guard, enables, budget=256):
+    """Exhaust the Boolean/equality fragment over equivalence classes, with a hard cost bound."""
+    domains = {}
+    booleans = set()
+    spellings = {}
+    for formula in (exit_guard, *enables):
+        for atom in leaves(formula):
+            test = bool_test(atom)
+            if test:
+                name = test[0]
+                booleans.add(name.casefold())
+            elif atom.kind in ('eq','ne') and isinstance(atom.args[1], int):
+                name = atom.args[0]
+                domains.setdefault(name.casefold(), set()).add(atom.args[1])
+            else:
+                return dict(status='unsupported_predicate')
+            spellings[name] = name.casefold()
+    for key in sorted(booleans):
+        if key in domains:
+            return dict(status='inconsistent_types')
+        domains[key] = {0,1}
+    # One representative for the complement of the finite set of compared constants.
+    for key, levels in domains.items():
+        if key not in booleans:
+            levels.add(next(i for i in range(len(levels)+1) if i not in levels))
+    if prod(map(len, domains.values())) > budget or len(enables)>12:
+        return dict(status='case_budget')
+    cases = {}
+    # Stable witnesses across processes and equivalent operand orderings.
+    names = sorted(domains)
+    for values in product(*(sorted(domains[k]) for k in names)):
+        env = dict(zip(names, values))
+        sample = {name:env[key] for name,key in spellings.items()}
+        if truth(exit_guard, sample) is not True:
+            continue
+        selected = tuple(i for i, condition in enumerate(enables) if truth(condition,sample))
+        cases.setdefault(selected, sample)
+    return dict(status='local_only' if cases else 'unsatisfied', possible_without_command=() in cases,
+                witnesses=[dict(active=list(selected), values=values) for selected,values in sorted(cases.items())])
+
+
+def command_facts(edge, gate, matched, enabled_on_exit):
+    commands, controls = [], []
+    complete = edge.guard_known and not edge.site.get('write_conflict')
+    for site, control, data in matched:
+        if data['role'] != 'actuator_command':
+            continue
+        drive = data.get('drive') or {}
+        required = (enabled_on_exit(edge, gate, site, control) if drive else
+                    bool(edge.guard_known and site.get('guard_complete') and
+                         implies_at(gate, control, edge.channel, edge.start)))
+        when_incomplete = data.get('when_incomplete', False)
+        complete = complete and site.get('guard_complete') and not when_incomplete
+        controls.append(substitute(control, edge.channel, edge.start))
+        commands.append(Command(data['target'], drive.get('binding',{}).get('instance', data['target']),
+                         drive.get('feedback',''), site.get('source_line'), data['guard'],
+                         None if when_incomplete or not site.get('guard_complete') or not edge.guard_known
+                         else required, tuple(drive.get('proof',())), when_incomplete))
+    control_known = any(command.required_at_write for command in commands)
+    # "If necessary, issue until done" is also execution responsibility, not
+    # proof that the request is true on the final scan.
+    responsibility = control_known or any(c.when_incomplete for c in commands)
+    fact = dict(commands=[asdict(cmd) for cmd in commands])
+    if complete and commands and not all(c.required_at_write for c in commands):
+        cases = local_cases(gate, controls)
+        fact['activation_cases'] = cases
+        if cases['status'] == 'local_only' and not cases['possible_without_command']:
+            responsibility = True
+    if not complete and commands:
+        # Retain the prior implication for an explicitly shared timer.
+        responsibility = responsibility or any(
+            enabled_on_exit(edge, gate, s, c) for s,c,e in matched if e.get('drive'))
+    return fact, responsibility
+
+
+def _conditions(index, edge, report):
+    """Keep branch polarity and producer provenance even for incomplete peer guards."""
+    facts = []
+    roles = {r['condition']: r for r in report['conditions']}
+    atoms = {a.key(): a for a in leaves(index.guards[edge.id])}
+    for atom in atoms.values():
+        row = roles[atom.text()]
+        tags = list(dict.fromkeys(operands(atom)))
+        facts.append(dict(expression=atom.text(), role=row['role'], required=row['required'],
+                          operands=tags, peers=row['handshake_peers'], peer_cursor=row['peer_step_controller']))
+    return facts
+
+
+def _instrument(commands, cases, conditions, candidates):
+    """Suggest distinguishing symbols, without assuming their runtime observability."""
+    result = {}
+    if cases and cases.get('status') == 'local_only' and len(cases['witnesses']) > 1:
+        for command in commands:
+            if command['required_at_write'] is not True:
+                for symbol in (command['target'], command['feedback']):
+                    if symbol and '=' not in symbol and ';' not in symbol:
+                        result[symbol] = 'conditional_command'
+    for candidate in candidates:
+        result[candidate['request']] = 'verify_library_interface'
+    for condition in conditions:
+        if condition['peers'] and condition['required']:
+            for name in condition['operands']:
+                result.setdefault(name, 'peer_release')
+    return result
+
+
+def exit_facts(index, edge, report):
+    site = edge.site
+    model = index.actuators.program
+    facts = report.get('command_facts', {})
+    commands = [dict(c) for c in facts.get('commands', ())]
+    conditions = _conditions(index, edge, report)
+    candidates = report.get('port_candidates', [])
+    cases = facts.get('activation_cases')
+    plan = report.get('phase_plan') or {}
+    # Capture a native completion contract even when the frontend represents
+    # the command as a block call rather than a record write.
+    known = {(c['source_line'], c['feedback'].casefold()) for c in commands if c['feedback']}
+    bindings = [dict(instance=c.get('instance'), request=c.get('target'), feedback=c.get('feedback'),
+                     method=c.get('method'), line=c.get('source',{}).get('source_line'))
+                for c in plan.get('commands', ()) if c.get('feedback')
+                and (c.get('source',{}).get('source_line'),c['feedback'].casefold()) not in known]
+    for cmd in commands:
+        if cmd['feedback']:
+            continue
+        # A native call can drive several devices. Never zip by list order.
+        matching = [b for b in bindings if b['line'] == cmd['source_line'] and b['request'] == cmd['target']]
+        if len(matching) == 1:
+            cmd.update(instance=matching[0]['instance'], feedback=matching[0]['feedback'])
+        elif '=' in cmd['instance']:
+            cmd['instance'] = ''
+    return dict(channel=edge.channel, start=edge.start, end=edge.end, source=report['source'],
+                tasks=model.schedule(site.get('program') or site['scope']), guard=report['guard'],
+                complete=report['guard_complete'], classification=report['classification'],
+                duty=report['duty'], commands=commands, completion_contracts=bindings,
+                conditions=conditions, port_candidates=candidates, activation_cases=cases,
+                inspect_signals=_instrument(commands, cases, conditions, candidates),
+                writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'])
+                        for e in report['compatible_effects'] if e['role']=='signal_write'],
+                phases=[dict(kind=p['kind'], start=p.get('start'), end=p.get('end'))
+                        for p in plan.get('phases',())],
+                unresolved_calls=[dict(target=e['target'], source=e['source'])
+                                  for e in report['compatible_effects'] if e['role']=='source_call'],
+                review=report['review_reasons'] + list(plan.get('review',())))
+
+
+def analysis_report(index, exits):
+    program = index.actuators.program
+    totals = Counter()
+    missing = []
+    for key, row in exits.items():
+        duty = row['duty']
+        totals[duty['kind']+' / '+duty['level']] += 1
+        if duty.get('flow_default'):
+            missing.append(key)
+    tags = {v.casefold() for row in exits.values() for c in row['conditions'] for v in c['operands']}
+    # Intern the writer lists. A shared interlock can occur on thousands of paths.
+    writers = {name:[{k:v for k,v in w.items() if k != 'comment'} for w in index.writers[name]]
+               for name in sorted(tags) if index.writers.get(name)}
+    # A partially decoded guard is useful for review, never proof of a handshake.
+    for row in exits.values():
+        if row['duty']['level'] != '暂定':
+            continue
+        for c in row['conditions']:
+            for tag in c['operands']:
+                peers = [w for w in writers.get(tag.casefold(), ())
+                         if w['controller'].casefold() != row['channel']]
+                if peers and any(not w['guard_complete'] for w in peers):
+                    row['inspect_signals'].setdefault(tag, 'incomplete_peer_guard')
+    anchors = {c['instance'] for row in exits.values() for c in row['commands']}
+    status = []
+    if not anchors and not any(v['completion_contracts'] for v in exits.values()) and (
+            program.calls or any(row['unresolved_calls'] for row in exits.values())):
+        status.append('unresolved_device_coverage')
+    if missing:
+        status.append('provisional_assignments')
+    actuators = index.actuators
+    bound = {b.instance.casefold() for group in actuators.inputs.values() for b in group
+             if len(group) == 1 and len(actuators.instances[b.instance.casefold()]) == 1
+             and len(actuators.outputs[b.outputs.casefold()]) == 1
+             and (b.family != 'controller' or actuators.bound_routes.get(b))}
+    quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
+                   bound_instances=len(bound), parser_issues=len(program.issues),
+                   command_exits=sum(bool(e['commands'] or e['completion_contracts']) for e in exits.values()),
+                   provisional_flow_exits=len(missing), fallback_examples=missing[:5],
+                   uncertain_port_exits=sum(bool(e['port_candidates']) for e in exits.values()),
+                   unresolved_call_exits=sum(bool(e['unresolved_calls']) for e in exits.values()),
+                   diagnostics=status)
+    return dict(schema='plc-program-analysis/v1', dialect=index.dialect, diagnostics=status,
+                source_exits=len(exits), duties=dict(totals), provisional_flow=missing,
+                bound_instances=len(bound), controller_evidence=program.diagnostic(),
+                signal_writers=writers, quality=quality, exits=exits)

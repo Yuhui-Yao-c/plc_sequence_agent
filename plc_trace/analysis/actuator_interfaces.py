@@ -3,17 +3,20 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
-from plc_trace.analysis.actuator_models import compound_clamp, indexed_bus_motion, motion_wrapper, port_usage
+from plc_trace.analysis.actuator_models import compound_clamp, motion_wrapper, port_usage
 from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine
-from plc_trace.analysis.fb_transport import bindings
+from plc_trace.analysis.fb_transport import bindings, interface
+from plc_trace.analysis.controller_semantics import summarize
+from plc_trace.source.ir.structured import Lowering
+from plc_trace.source.ir.program import CallSite, Program, first_line
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.branch_semantics import same_block
-from plc_trace.analysis.wait_conditions import leaves, replace_atoms, required
-from plc_trace.analysis.successor_graph import STParser, WireBody, pin, tag, text
+from plc_trace.analysis.wait_conditions import asserted, leaves, replace_atoms, required
+from plc_trace.analysis.successor_graph import WireBody, pin, tag, text
 from plc_trace.capture.extract_step_variables import _executable_text
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.plcopen_trace_control import ERRORS, _bodies, _program, _scope
-from plc_trace.source.source_expressions import call_arguments, required_atoms, source_condition
+from plc_trace.source.source_expressions import required_atoms
 
 
 # These are control interfaces, not word matches on a step, tag or description.
@@ -21,14 +24,13 @@ from plc_trace.source.source_expressions import call_arguments, required_atoms, 
 _FAMILIES = re.compile(r'cylinder|gripper|vacuum|axis|servo|motor', re.I)
 _NON_DRIVE = re.compile(r'alarm|monitor|diagnos|display|simulat|status|parameter|recipe|sensor|emulat', re.I)
 _PORT = re.compile(r'^(?:(\w+?)_)?(in|out|input|output|inputs|outputs)$', re.I)
-_CALL = re.compile(r'(?<![\w.])([^\W\d]\w*)\s*\(')
+_CALL = re.compile(r'(?<![\w.])([^\W\d]\w*)\s*[\[(]')
 _OPERATIONS = {
     'axis': {'location_auto': ('定位至{index}号位', 'PosDone', True),
              'stop_auto': ('停止', '', False), 'jog_auto': ('执行{index}号点动指令', '', True),
              'home_auto': ('回原点', '', False)},
     'motor': {'startright': ('正转', '', False), 'startleft': ('反转', '', False),
               'stop_auto': ('停止', '', False)},
-    'bus_motion': {'topos': ('请求定位至{index}号位', 'PosDone', True)},
     'clamp': {'clamp_auto_r': ('发出夹爪R向指令', 'Clamp_XR', False), 'clamp_auto_v': ('发出夹爪V向指令', 'Clamp_XV', False),
               'press_auto_r': ('发出压紧机构R向指令', '', False), 'press_auto_v': ('发出压紧机构V向指令', '', False)},
     'valve': {'auto_r': ('执行R向指令', 'XR', False), 'auto_v': ('执行V向指令', 'XV', False)},
@@ -112,17 +114,28 @@ class ActuatorInterfaces:
         self.models = {}
         self.local_ports = {}
         self.compound = set()
-        self.bus_motion = set()
+        self.program = Program()
+        self.routes = {}
+        self.bound_routes = defaultdict(list)
 
     def read(self, root, types, address):
+        self.program.load(root)
+        for name, units in types.block_types.items():
+            if len(units) != 1:
+                continue
+            unit, = units
+            routes, issues = summarize(unit, types)
+            for line, issue in issues:
+                self.program.issue(_scope(unit), line, issue)
+            if routes:
+                self.routes[name] = routes
+                self.program.definitions[name] = [asdict(route) for route in routes]
         self.models = {name:model for name, units in types.block_types.items() if len(units) == 1
                        and (model := motion_wrapper(units[0], types))}
         self.compound = {name for name, units in types.block_types.items()
                          if len(units) == 1 and not _NON_DRIVE.search(name) and compound_clamp(units[0])}
-        self.bus_motion = {name for name, units in types.block_types.items() if len(units) == 1
-                       and not _NON_DRIVE.search(name) and indexed_bus_motion(units[0])}
         self.local_ports = {name:port_usage(units[0]) for name, units in types.block_types.items()
-                            if len(units) == 1 and (name in self.compound or name in self.bus_motion or family(name))}
+                            if len(units) == 1 and (name in self.routes or name in self.compound or family(name))}
         for unit in root.iter('{*}pou', '{*}action', '{*}method'):
             scope = _scope(unit)
             program = _program(unit, scope)
@@ -132,7 +145,8 @@ class ActuatorInterfaces:
                 continue
             for body in _bodies(unit):
                 if tag(body) == 'ST':
-                    self._st(text(body), body.sourceline, TRUE, scope, program, types, address)
+                    node = next(iter(body), body)
+                    self._st(''.join(node.itertext()), first_line(node), TRUE, scope, program, types, address)
                 else:
                     wire = WireBody(body)
                     for node in body.findall('{*}block'):
@@ -148,59 +162,86 @@ class ActuatorInterfaces:
                             continue
                         if inline:
                             for fragment in inline:
-                                self._st(fragment.text or '', node.sourceline, enabled, scope, program, types, address)
+                                self._st(fragment.text or '', first_line(fragment), enabled, scope, program, types, address)
                             continue
                         args, bad = bindings(node, wire)
                         if not bad:
                             self._bind(instance, kind, args, scope, program, node.sourceline, enabled.text(), types, address)
 
     def recognized(self, kind):
-        return kind.casefold() in self.models or kind.casefold() in self.compound or kind.casefold() in self.bus_motion or family(kind)
+        key = kind.casefold()
+        return (key in self.routes or key in self.models or key in self.compound
+                or family(kind))
 
     def _st(self, source, line, outer, scope, program, types, address):
         code = ''.join(_executable_text(source, keep_positions=True))
-        if re.search(r'\b(?:RETURN|EXIT|JMP)\b', code, re.I):
+        # Filter on declarations only. A call through an array has no
+        # derived name on the array node itself.
+        local = types.locals.get(program, {})
+        def relevant(root):
+            decl = local.get(root, types.globals.get(root, ()))
+            if len(decl) != 1:
+                return False
+            if tag(decl[0]) == 'array':
+                return any(self.recognized(n.get('name','')) for n in decl[0].iter('{*}derived'))
+            return self.recognized(decl[0].get('name', ''))
+        if not any(relevant(m[1].casefold()) for m in _CALL.finditer(code)):
             return
-        matches = []
-        for match in _CALL.finditer(code):
-            name = match[1].casefold()
-            decls = types.locals.get(program, {}).get(name, types.globals.get(name, ()))
-            kind = decls[0].get('name', '') if len(decls) == 1 else ''
-            if self.recognized(kind):
-                matches.append((match, kind))
-        if not matches:
-            return
-        parser = STParser(code, condition_parser=source_condition, strict=False, retain_source=True)
-        try:
-            parser.seq()
-        except ERRORS:
-            pass  # Only calls for which the parser actually recorded a guard qualify.
-        for match, kind in matches:
-            enabled = parser.call_guards.get(match.start())
-            if enabled is None or enabled == FALSE:
+        lower = Lowering()
+        for op in lower.read(code, line, outer):
+            if op.arguments is None:
                 continue
-            args = {}
-            for arg in call_arguments(code, match.end()):
-                formal = re.fullmatch(r'\s*(\w+)\s*(:=|=>)\s*(.*?)\s*', arg, re.S)
-                if not formal or formal[1].casefold() in args:
+            name = op.target.casefold()
+            base = name.partition('[')[0]
+            declarations = local.get(base, types.globals.get(base, ()))
+            if len(declarations) != 1 or not relevant(base):
+                continue
+            decl = declarations[0]
+            if '[' in name:
+                decl, _ = types.resolve(name, program)
+                if decl is None:
+                    self.program.issue(scope, op.line, 'unresolved_instance_index')
+                    continue
+            kind = decl.get('name','')
+            if not self.recognized(kind):
+                continue
+            params = op.ports()
+            if params is None:
+                self.program.issue(scope, op.line, 'unknown_call_signature')
+                continue
+            model = self.models.get(kind.casefold())
+            formals = types.block_types.get(kind.casefold(), ())
+            ports = interface(formals[0]) if len(formals) == 1 else {}
+            for key,(mode, value) in params.items():
+                port = _PORT.fullmatch(key)
+                direction = ports.get(key, {}).get('direction')
+                input_only = (direction == 'inputVars' or
+                              (direction == 'inOutVars' and kind.casefold() in self.routes) or
+                              (not direction and port and port[2].casefold().startswith('in')) or
+                              (model and key == model[0]))
+                if (mode == '=>' and input_only) or (mode == ':=' and direction == 'outputVars'):
+                    self.program.issue(scope, op.line, 'inverted_formal')
                     break
-                port = _PORT.fullmatch(formal[1])
-                model = self.models.get(kind.casefold())
-                if formal[2] == '=>' and ((port and port[2].casefold().startswith('in'))
-                                         or (model and formal[1].casefold() == model[0])):
-                    break
-                args[formal[1].casefold()] = formal[3].strip()
             else:
-                self._bind(match[1], kind, args, scope, program, line, combine('and', outer, enabled).text(),
-                           types, address, st_line=1+code.count('\n', 0, match.start()))
+                self._bind(op.target, kind, {k:v for k,(_,v) in params.items()}, scope, program,
+                           op.line, op.guard.text(), types, address, st_line=1+op.line-line, indices=op.loops)
+        for pos, issue in lower.issues:
+            self.program.issue(scope, pos, issue)
 
-    def _bind(self, instance, kind, args, scope, program, line, enable, types, address, *, st_line=0):
+    def _bind(self, instance, kind, args, scope, program, line, enable, types, address, *, st_line=0, indices=()):
         declarations = types.locals.get(program, {}).get(instance.casefold(), types.globals.get(instance.casefold(), ()))
-        if declarations and (len(declarations) != 1 or declarations[0].get('name', '').casefold() != kind.casefold()):
+        if '[' in instance:
+            resolved, _ = types.resolve(instance, program)
+            if resolved is None or resolved.get('name','').casefold() != kind.casefold():
+                self.program.issue(scope, line, 'unresolved_instance_type')
+                return
+        elif declarations and (len(declarations) != 1 or declarations[0].get('name', '').casefold() != kind.casefold()):
             return
         local = types.block_types.get(kind.casefold(), ())
         if len(local) > 1 or any(args.get(pin, '').upper() in ('FALSE', 'BOOL#FALSE', '0') for pin in ('enable', 'en')):
             return
+        call = CallSite(instance, kind, program, scope, line, enable, indices)
+        self.program.calls.add(call)
         banks = defaultdict(dict)
         for formal, value in args.items():
             port = _PORT.fullmatch(formal)
@@ -216,36 +257,142 @@ class ActuatorInterfaces:
         category = family(kind)
         if kind.casefold() in self.compound:
             category = 'clamp'
-        elif kind.casefold() in self.bus_motion:
-            category = 'bus_motion'
+        routes = self.routes.get(kind.casefold(), ())
         bus_input, bus_output = '', ''
-        if category in ('clamp', 'bus_motion'):
+        if category == 'clamp':
             banks = {'': banks.get('', {})}
-        if category == 'bus_motion':
+        if any(r.method == 'indexed_bus' for r in routes):
             bus_input, bus_output = args.get('eip_input', ''), args.get('eip_output', '')
             if not (fixed_path(bus_input) and fixed_path(bus_output) and bus_input.casefold() != bus_output.casefold()):
                 return
         site = dict(scope=scope, program=program)
+        if routes:
+            banks = {}
+            for r in routes:
+                i, o = (x.partition('.')[0].casefold() for x in (r.request, r.feedback))
+                if fixed_path(args.get(i,'')) and fixed_path(args.get(o,'')):
+                    banks[i,o] = {'input':[(i,args[i])], 'output':[(o,args[o])]}
+            if not banks:
+                self.program.issue(scope, line, 'unresolved_actual_port')
         for pair in banks.values():
             if len(pair.get('input', [])) != 1 or len(pair.get('output', [])) != 1:
                 continue
             input_formal, raw_in = pair['input'][0]
             output_formal, raw_out = pair['output'][0]
+            if not all(types.valid_actual(raw, program) for raw in (raw_in, raw_out)):
+                self.program.issue(scope, line, 'invalid_actual_index')
+                continue
             inputs, outputs = address(raw_in, site), address(raw_out, site)
-            if inputs.casefold() == outputs.casefold():
+            if inputs.casefold() == outputs.casefold() and (not routes or input_formal != output_formal):
                 continue
             owner = raw_in.rpartition('.')[0]
             _, decls = types.resolve(owner, program) if owner else (None, [])
             label = declaration_label(decls[-1][1]) if decls and decls[-1][0] == owner.count('.') else ''
+            if routes:
+                category = 'controller'
             binding = Binding(instance=address(instance, site), type=kind, family=category or 'axis',
                               inputs=inputs, outputs=outputs, label=label or owner or instance,
                               scope=scope, line=line, enable=enable, st_line=st_line,
                               input_formal=input_formal, output_formal=output_formal, bus_input=bus_input, bus_output=bus_output,
                               command_member=model[2] if model else '', feedback_member=model[3] if model else '',
                               definition_line=model[4] if model else local[0].sourceline if local else 0)
+            for route in routes:
+                if (route.request.partition('.')[0].casefold(), route.feedback.partition('.')[0].casefold()) != (input_formal,output_formal):
+                    continue
+                terminals = []
+                for path in route.terminals:
+                    formal, suffix = re.match(r'^(\w+)(.*)$', path).groups()
+                    actual = args.get(formal.casefold(), '')
+                    if fixed_path(actual) and types.valid_actual(actual, program):
+                        terminals.append(address(actual+suffix, site))
+                if route.method == 'indexed_bus' and len(terminals) != 2:
+                    self.program.issue(scope, line, 'unresolved_bus_terminals')
+                    continue
+                mapping = ()
+                if route.method == 'mapped_pair':
+                    if len(terminals) == 2:
+                        mapping = self.program.physical_pair(*terminals)
+                    if not mapping:
+                        self.program.issue(scope, line, 'missing_io_direction_pair')
+                        continue
+                self.bound_routes[binding].append((route, dict(
+                    method=route.method, source_lines=route.lines, terminal_paths=terminals,
+                    controller=kind, call_line=line, call_guard=enable, scope=scope,
+                    request_formal=route.request, feedback_formal=route.feedback,
+                    mapping_lines=mapping, primitive=route.instance, indices=call.indices,
+                    task=self.program.schedule(program), slots=route.slots)))
             self.inputs[inputs.casefold()].append(binding)
             self.outputs[outputs.casefold()].add((binding.instance.casefold(), inputs.casefold()))
             self.instances[binding.instance.casefold()].add((inputs.casefold(), outputs.casefold()))
+
+    def infer_port_candidates(self, index):
+        """Find repeated request/response pairs at an opaque control boundary.
+
+        A candidate never creates a device command, a completion or a timing
+        boundary. Keep the template, formal pair and operation distinct. Both
+        conflicting directions and independent writers defeat a pairing.
+        """
+        records = defaultdict(list)
+        families = defaultdict(set)
+        for state, items in index.effects.items():
+            for site, gate, effect in items:
+                if asserted(site) is not True or not site.get('guard_complete'):
+                    continue
+                owner, _, field = effect['target'].casefold().rpartition('.')
+                bindings = self.inputs.get(owner, ())
+                if len(bindings) != 1:
+                    continue
+                binding, = bindings
+                if (binding.family not in _OPERATIONS or binding.command_member or
+                        len(self.outputs[binding.outputs.casefold()]) != 1 or
+                        len(self.instances[binding.instance.casefold()]) != 1):
+                    continue
+                # Only complementary scalar command banks with a feedback
+                # contract. Do not infer fields for a generic status record.
+                contract = {k:v[1].casefold() for k,v in _OPERATIONS[binding.family].items()
+                            if v[1] and not v[2]}
+                if len(set(contract.values())) != 2:
+                    continue
+                group = (binding.type.casefold(), binding.input_formal, binding.output_formal,
+                         binding.family, site['kind'])
+                if effect.get('drive'):
+                    if field in contract:
+                        families[group].add(contract[field])
+                    continue
+                if field in contract or not field.isidentifier():
+                    continue
+                usage = self.local_ports.get(binding.type.casefold())
+                if usage and (binding.input_formal, field) not in usage[0]:
+                    continue
+                hits = set()
+                for edge in index.index.outgoing[state]:
+                    control = index.guards[edge.id]
+                    if (edge.complete and site.get('scope') == edge.site.get('scope') and
+                            enabled_on_exit(edge, control, site, gate)):
+                        for atom in required(control).values():
+                            if atom.kind != 'signal':
+                                continue
+                            prefix, _, member = atom.args[0].casefold().rpartition('.')
+                            if prefix == binding.outputs.casefold() and member in contract.values():
+                                hits.add(member)
+                records[group, field].append((effect, binding, hits))
+        proposals = defaultdict(list)
+        for (group, field), entries in records.items():
+            replies = set().union(*(hits for _,_,hits in entries))
+            owners = {b.instance for _,b,hits in entries if hits}
+            if len(replies) != 1 or len(owners) < 2 or replies & families[group] or not families[group]:
+                continue
+            reply, = replies
+            proposals[group, reply].append((field, entries, owners))
+        for (_, reply), options in proposals.items():
+            if len(options) != 1:
+                continue
+            _, entries, owners = options[0]
+            for effect, binding, hits in entries:
+                effect['port_candidate'] = dict(instance=binding.instance, type=binding.type,
+                    call_line=binding.line, request=effect['target'], possible_reply=binding.outputs+'.'+reply,
+                    support_instances=len(owners), same_site=reply in hits,
+                    reason='repeated_complementary_port', requires='verify_library_interface')
 
     def command(self, target):
         if not self.inputs:
@@ -261,13 +408,44 @@ class ActuatorInterfaces:
         binding, = options
         if len(self.outputs[binding.outputs.casefold()]) != 1 or len(self.instances[binding.instance.casefold()]) != 1:
             return None
+        category = binding.family
+        if category == 'controller':
+            routes = self.bound_routes.get(binding, ())
+            dynamic = slot and not slot.isdecimal() and fixed_path(slot)
+            matches = [(r, proof) for r,proof in routes if r.accepts(field, slot) or
+                       (dynamic and r.method in ('indexed_motion', 'indexed_bus') and
+                        r.request.partition('.')[2].casefold() == field.casefold())]
+            if matches:
+                answers = {r.feedback.casefold() for r,_ in matches}
+                if len(answers) != 1:
+                    self.program.issue(binding.scope, binding.line, 'ambiguous_feedback')
+                    return None
+                route = matches[0][0]
+                feedback = binding.outputs + '.' + route.feedback.partition('.')[2] + (f'[{slot}]' if slot else '')
+                operation = {'indexed_motion':f'定位至{slot}号位', 'motion_pins':'执行定位',
+                             'indexed_bus':f'请求定位至{slot}号位',
+                             'mapped_pair':f'执行{slot}号位指令', 'opposed_outputs':f'换向至 {feedback} 对应位置'}[route.method]
+                if dynamic:
+                    feedback, operation = '', f'定位至参数 {slot} 指定的位置'
+                return dict(binding=asdict(binding), request=target, feedback=feedback,
+                            operation=operation, text=binding.label + operation, proof=[p for _,p in matches])
+            # A motion controller may expose additional library actions.
+            # A missing/ambiguous/out-of-range primary route must never fall
+            # through to a weaker name-based binding.
+            if not any(r.method == 'indexed_motion' for r,_ in routes) or any(
+                    r.request.partition('.')[2].casefold() == field.casefold() for r,_ in routes):
+                return None
+            category = 'axis'
+            # Only extra commands with no slot-bound completion contract.
+            if _OPERATIONS[category].get(field.casefold(), ('', 'unknown'))[1]:
+                return None
         if binding.command_member:
             if slot is not None or binding.command_member.casefold() != field.casefold():
                 return None
             operation = '执行定位'
             feedback = binding.outputs + '.' + binding.feedback_member
         else:
-            contract = _OPERATIONS[binding.family].get(field.casefold())
+            contract = _OPERATIONS[category].get(field.casefold())
             if not contract or contract[2] != (slot is not None):
                 return None
             phrase, reply, indexed = contract
@@ -288,5 +466,8 @@ class ActuatorInterfaces:
             else:
                 operation = phrase.format(index=slot)
             feedback = binding.outputs + '.' + reply + (f'[{slot}]' if indexed else '') if reply else ''
+        origin = 'wired_motion' if binding.command_member else 'library_contract'
         return dict(binding=asdict(binding), request=target, feedback=feedback,
-                    operation=operation, text=binding.label + operation)
+                    operation=operation, text=binding.label + operation,
+                    proof=[dict(method=origin, source_lines=[binding.line],
+                                definition_line=binding.definition_line)])

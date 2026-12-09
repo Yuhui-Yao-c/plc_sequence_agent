@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
+from plc_trace.source.ir.exits import command_facts, exit_facts
 from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
 from plc_trace.analysis.branch_semantics import compare_exits, position, same_block, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, negate, substitute
@@ -21,7 +22,7 @@ from plc_trace.analysis.structural_releases import review_structure, structural_
 from plc_trace.analysis.wait_conditions import asserted, bind, bool_test, factor, leaves, operands, required, wire_tree, without
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
-from plc_trace.description.source_readings import drive_reading
+from plc_trace.description.source_readings import drive_reading, pending_peer_reading
 from plc_trace.description.branch_readings import structural_wording
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import step_comment_text
@@ -191,6 +192,7 @@ class WaitIndex:
                         effect.update(role='actuator_command', drive=drive, target=request)
                 self.effects[key, site['step']].append((site, gate, effect))
 
+        self.actuators.infer_port_candidates(self)
         self.releases.bind(self)
         self.external_tasks = ExternalTasks(self)
         self.feedback_writers = defaultdict(dict)
@@ -295,13 +297,16 @@ class WaitIndex:
                 result[next(iter(channels))].add(name)
         return result
 
-    def delivery_kinds(self, phase_plans=None, coverage=None, branch_semantics=None, process_facts=None):
+    def delivery_kinds(self, phase_plans=None, coverage=None, branch_semantics=None, process_facts=None, *, program_exits=None):
         """Compact source verdicts by complete starting label for a Trace workbook."""
         aliases = self.trace_aliases()
         result = {}
         for channel, step in self.targets(None):
             analysis = self.analyze(channel, step)
             report = analysis.report
+            if program_exits is not None:
+                for exit_ in analysis.exits:
+                    program_exits[exit_.write.id] = exit_facts(self, exit_.write, exit_.report)
             if branch_semantics is not None and len(analysis.exits) > 1:
                 branch_semantics.update(compare_exits(self, (channel, step), analysis))
             if phase_plans is not None:
@@ -533,10 +538,9 @@ class WaitIndex:
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('actuator_command',has_action)] if ok])
             if has_action:
-                report['command_required_on_exit'] = any(
-                    enabled_on_exit(edge, gate, site, control) if data.get('drive') else
-                    gate_known(edge) and site.get('guard_complete') and implies_at(gate, control, name, step)
-                    for site, control, data in matched if data['role'] == 'actuator_command')
+                facts, responsibility = command_facts(edge, gate, matched, enabled_on_exit)
+                report['command_facts'] = facts
+                report['command_required_on_exit'] = responsibility
             plan = source_plan(self, edge, gate, report, matched)
             if plan is not None:
                 report['phase_plan'] = plan
@@ -605,6 +609,12 @@ class WaitIndex:
                 for path in fact.get('paths', ()):
                     peers.update(w['controller'] for w in path['grants'])
             duty = exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1)
+            candidates = [e['port_candidate'] for e in local_effects if e.get('port_candidate')]
+            if candidates:
+                report['port_candidates'] = candidates
+                if not has_action and duty.flow_default and not (protocol or sync or timed):
+                    duty = Duty('动作', '同型设备的互补端口存在重复的请求和回执关联', '暂定',
+                                '需核实设备库实现及端口定义，未采用候选反馈划分阶段')
             if duty.level == '暂定':
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
@@ -617,11 +627,19 @@ class WaitIndex:
                 display = direct_write_description(edge, note)
             else:
                 display = structural_wording(self, edge, note, report.get('reading'))
-            display = drive_reading(edge, gate, matched, report['duty']) or display
+            display = (drive_reading(edge, gate, matched, report['duty']) or display
+                       or pending_peer_reading(self, edge, gate, report))
             if display:
                 report['reading'] = display
+            # Coverage by the union of enables does not identify which
+            # individual call ran. Keep those calls in the source wording.
+            commands = report.get('command_facts', {})
+            cases = commands.get('activation_cases', {})
+            collective_only = (cases.get('status') == 'local_only' and not cases['possible_without_command']
+                               and all(c['required_at_write'] is False for c in commands['commands']))
             if (not report.get('reading') and not report.get('phase_plan', {}).get('phases')
-                    and report.get('command_required_on_exit') is False and report['duty']['kind'] == '动作'):
+                    and (report.get('command_required_on_exit') is False or collective_only)
+                    and report['duty']['kind'] == '动作'):
                 report['reading'] = conditional_commands(self, edge, local_effects)
             exits.append(Exit(edge, gate, report))
         unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]

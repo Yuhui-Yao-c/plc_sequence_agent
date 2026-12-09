@@ -68,7 +68,7 @@ def _trace_prepared_files(out):
  files += [out/'action_desc_a.csv', out/'workflow_manifest.json']
  for name in ('variable_documentation.json', 'step_comments.json', 'station_identity.json',
               'native_command_evidence.csv', 'plcopen_action_trace.csv', 'source_stage_candidates.csv',
-              'source_transition_edges.csv', 'source_branch_index.json', 'indexed_candidates.csv', 'indexed_events.csv'):
+              'source_transition_edges.csv', 'source_branch_index.json', 'program_analysis.json', 'indexed_candidates.csv', 'indexed_events.csv'):
   if (out/name).is_file():
    files.append(out/name)
  from plc_trace.source.hmi_index import INDEX, BINDINGS
@@ -143,6 +143,9 @@ def _run_trace_mode(src,root,args,inputs=None):
                                  decision_reference=getattr(args, 'decision_reference', None),
                                  manual_decision_ends=getattr(args, 'manual_decision_ends', None))
    stats.update({k: trace_stats[k] for k in _TRACE_STATS})
+   analysis_file = out/'program_analysis.json'
+   if analysis_file.is_file():
+    stats['semantic_quality'] = json.loads(analysis_file.read_bytes())['quality']
    if hmi:
     stage = 'hmi'
     from plc_trace.description.hmi_terms import prepare as prepare_hmi
@@ -156,7 +159,7 @@ def _run_trace_mode(src,root,args,inputs=None):
    if _trace_inputs(src, trace, args) != inputs:
     raise ValueError('准备过程中源码、Trace或程序发生变化，请重建')
    prepared = {'run_id': stats['run_id'], 'inputs': inputs, 'files': _trace_prepared_files(out),
-               'stats': {k: stats[k] for k in (*_TRACE_STATS, 'candidate_count', 'hmi') if k in stats}}
+               'stats': {k: stats[k] for k in (*_TRACE_STATS, 'candidate_count', 'hmi', 'semantic_quality') if k in stats}}
    tmp_path = cache_path.with_suffix('.tmp')
    tmp_path.write_text(json.dumps(prepared, ensure_ascii=False, indent=2), encoding='utf-8')
    tmp_path.replace(cache_path)
@@ -198,6 +201,7 @@ def _run_trace_mode(src,root,args,inputs=None):
          or stats['pairs_without_valid_duration'] or stats['common_gap_count']
          or stats['action_branches'].get('process_stages', {}).get('timing_disagreements')
          or stats['action_branches'].get('process_stages', {}).get('unmatched_references')
+         or 'unresolved_device_coverage' in stats.get('semantic_quality', {}).get('diagnostics', ())
          or rendered['action_kind_review_rows'] or rendered['action_kind_route_review_rows']):
     stats['status'] = 'done_with_review'
    else:

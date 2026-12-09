@@ -7,6 +7,7 @@ from plc_trace.analysis.phase_coverage import unpaired_writes
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.capture.step_discovery import discover_source_writes
 from plc_trace.runtime.workflow import fingerprint, pipeline_fingerprint
+from plc_trace.source.ir.exits import analysis_report
 from plc_trace.source.source_format import detect_source_format
 
 INDEX_FILE = 'source_branch_index.json'
@@ -44,8 +45,11 @@ def write_index(source, run, reuse=None):
         records['phase_aliases'] = {name: sorted(values) for name, values in waits.trace_aliases().items()}
         records['branch_semantics'] = {}
         records['process_facts'] = {}
+        program_exits = {}
         records['step_kinds'] = waits.delivery_kinds(records['phase_plans'], records['phase_coverage'],
-                                                   records['branch_semantics'], records['process_facts'])
+                                                   records['branch_semantics'], records['process_facts'],
+                                                   program_exits=program_exits)
+        records['program_analysis'] = analysis_report(waits, program_exits)
         # Discovery can recover a write even when the phase reader cannot expand
         # its surrounding logic. It still belongs in the source-wide audit.
         from plc_trace.trace.action_branches import Write
@@ -58,6 +62,12 @@ def write_index(source, run, reuse=None):
                     '完整出口条件': site['guard'], '程序段': site['scope'], 'XML行': site['source_line']}
         records['unpaired_writes'] = unpaired_writes(waits)
         cached = {'identity': stamp, 'sha256': digest(records), 'records': records}
+    if 'program_analysis' in cached['records']:
+        analysis = Path(run) / 'program_analysis.json'
+        scratch = analysis.with_suffix('.tmp')
+        scratch.write_text(json.dumps(cached['records']['program_analysis'], ensure_ascii=False,
+                                     separators=(',', ':')), encoding='utf-8')
+        scratch.replace(analysis)
     target = Path(run) / INDEX_FILE
     temporary = target.with_suffix('.tmp')
     temporary.write_text(json.dumps(cached, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')

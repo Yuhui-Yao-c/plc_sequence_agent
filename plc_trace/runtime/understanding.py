@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from plc_trace import __version__
 from plc_trace.analysis.wait_steps import WaitIndex
+from plc_trace.source.ir.exits import analysis_report, exit_facts
 from plc_trace.runtime.workflow import _check_output_location, fingerprint, lock_run_dir, pipeline_fingerprint
 from plc_trace.runtime.run_layout import LEGACY_DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
 from plc_trace.trace.trace_to_pairs import _specified_period, trace_input_digest
@@ -96,7 +97,7 @@ def run(args):
             prior_summary = (f'{LEGACY_DELIVERY}/{summary}' if prior.get('version') == '24.0.0'
                              and prior.get('delivery_dir') == str(out / LEGACY_DELIVERY) else summary)
             expected = {prior_summary, *((evidence / n).as_posix() for n in (
-                'wait_steps.json', 'wait_observations.jsonl', 'trace_step_phases.json', 'trace_phase_visits.jsonl'))}
+                'wait_steps.json', 'program_analysis.json', 'wait_observations.jsonl', 'trace_step_phases.json', 'trace_phase_visits.jsonl'))}
             owned = dict(prior.get('artifact_sha256', {}))
             if not {prior_summary, (evidence / 'wait_steps.json').as_posix()} <= owned.keys() <= expected:
                 raise ValueError('已有等待核对报告的文件清单无效')
@@ -138,6 +139,9 @@ def run(args):
                                               trace, args.sample_interval_ms)
             counts = Counter(s.report['classification'] for s in steps)
             csv_summary(staged_run / summary, steps)
+            exits = {e.write.id: exit_facts(index, e.write, e.report) for s in steps for e in s.exits}
+            program = analysis_report(index, exits)
+            write_json(stage/'program_analysis.json', program)
             write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v3', dialect=index.dialect,
                        source_issues=index.issues, recordings=recordings, steps=[s.report for s in steps]))
             if inputs['source_sha256'] != fingerprint(source) or (trace and inputs['trace_sha256'] != trace_input_digest(trace)):
@@ -145,7 +149,7 @@ def run(args):
             status = dict(mode='wait-steps', version=__version__, out=str(out), source=str(source),
                           trace=str(trace) if trace else None, **inputs, pipeline_sha256=pipeline, request=request,
                           process_dir=str(out / evidence), delivery_dir=str(out), summary=str(out / summary),
-                          source_steps=len(steps), classifications=counts, recordings=len(recordings), step_phases=phase_counts,
+                          semantic_quality=program['quality'], source_steps=len(steps), classifications=counts, recordings=len(recordings), step_phases=phase_counts,
                           status='done_with_review' if any(v for k,v in index.issues.items() if k != 'adapter_counts') or counts['review'] or phase_counts['review_exits'] or any(
                               s.report['unresolved_exits'] or any(e['competing_write'] or e['classification']=='review'
                               for e in s.report['exits']) or (trace and not s.report['trace']['observed_exits'])

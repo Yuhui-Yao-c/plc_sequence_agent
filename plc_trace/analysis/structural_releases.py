@@ -194,7 +194,7 @@ def published_permissions(index, edge, writes):
 
 
 def cursor_advance(index, edge, gate):
-    """Prove a literal cursor write with no step-specific release or secondary operation."""
+    """Prove a resolved cursor write with no step-specific release or secondary operation."""
     site = edge.site
     if ((edge.channel, edge.start) in index.other_step_work or (edge.channel, None) in index.other_step_work
             or site.get('kind') == 'plcopen_partial_st_body'

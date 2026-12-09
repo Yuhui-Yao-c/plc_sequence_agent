@@ -45,6 +45,30 @@ def drive_reading(edge, gate, effects, duty):
                 source=source_location(edge.site), drives=drives, done=done, exit_timers=timers)
 
 
+def pending_peer_reading(index, edge, gate, report):
+    """Describe the proven release polarity without asserting an unproved writer guard."""
+    if (not report['duty']['flow_default'] or report['compatible_effects']
+            or not report['guard_complete'] or report.get('reading')):
+        return
+    controls = [c for c in report['conditions'] if not c['at_known_entry']]
+    if len(controls) != 1 or not controls[0]['required']:
+        return
+    term = next((a for a in required(gate).values() if a.text() == controls[0]['condition']), None)
+    if not term or not (test := bool_test(term)):
+        return
+    tag, level = test
+    writers = index.writers.get(tag.casefold(), ())
+    before = {p.start for p in index.index.incoming[edge.channel, edge.start]}
+    issued = [w for w in writers if w['controller'].casefold() == edge.channel
+              and w['step'] in before and w['level'] is (not level)]
+    peers = [w for w in writers if w['controller'].casefold() != edge.channel and w['level'] is level]
+    if not issued or not peers or all(w['guard_complete'] for w in issued + peers):
+        return
+    return dict(rule='pending_peer_level', kind='等待', text=f"等待 {tag} {'置位' if level else '复位'}",
+                basis='写步要求该触点满足指定电平。前步与对端存在相反写点，写入使能尚未完全解析',
+                source=source_location(edge.site), candidate_writers=[w['source'] for w in issued + peers])
+
+
 def routing_description(edges, channel, step):
     """Name a choice only when concrete exits in one caller test different process operands."""
     if len({e.end for e in edges}) < 2 or len({e.body for e in edges}) != 1:

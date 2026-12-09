@@ -1,6 +1,6 @@
 # PLC Trace 工作流
 
-本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.0.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.1.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
 
 ## 输出目录
 
@@ -39,6 +39,23 @@ python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-in
 同一对步号只有一个直接源码候选、实测时长仍归整段时，主表合并展示并引用该写点。「源码分支」保留写点、条件和该分支自己的计时，「实测跳变」保留原始次数与驻留时间。存在多个实际写点时，各分支分别保留。排查某行可以从其证据链的分支 ID 对照 `trace_branch_evidence.json`、`trace_step_kinds.json` 与 `trace_branch_events.csv`。
 
 出口经线圈或中继许可放行时，可在证据中核对输入地址、常量范围循环的数组映射、置位方、应答方及并联支路。正常工况和旁路分别保留。同一步发起的一次握手和对端应答分别归到各自的写步口。步号采样只计可见区间，数据交接和本轴到位各按自己的源码边界标注。
+
+### 如何核对某一路机构及其回执
+
+25.1.0 在入口一和独立 `wait-steps` 的过程目录写入 `program_analysis.json`。同轮追加核对时，该文件位于 `过程/等待核对/`。以主表证据链中的分支 ID 查 `exits`。一个实测区间可以覆盖多个源码写点，一个源码写点也可以驱动多台机构。
+
+| 要核对的问题 | 对应字段 |
+| --- | --- |
+| 哪个任务、网段、写步指令产生该出口 | `source`、`tasks`、`guard`、`complete` |
+| 本步发了哪些命令，哪个实例产生反馈 | `commands`、`completion_contracts`。每项保留请求、反馈及来源，部分原生调用只有块级证据 |
+| 哪些是许可、前步确认或对端信号 | `conditions` 保留必要性和角色。用操作数的小写名称查 `signal_writers`，复查写入极性和完整性 |
+| 是否存在不发新命令的放行组合 | `activation_cases` 中的 `active` 按从零开始的下标引用本出口的 `commands`。空列表表示该局部组合下没有新发令 |
+| 哪些输入值得补采 | `inspect_signals` 给出可核对的信号与原因。它不会改写采集配置，也没有保证这些信号可在当前周期观测 |
+| 为什么只给暂定 | `duty`、`review`、`port_candidates`、`unresolved_calls` 和 `controller_evidence.issues` |
+
+`workflow_status.json` 中的 `semantic_quality` 按本次分析的源码出口计数。控制器调用和实例数覆盖 PLCopen 控制器分析，Sysmac 原生块另见各出口的完成契约。出现 `unresolved_device_coverage` 时检查相关调用和控制库。纯协调程序可能确实不发机构命令。`provisional_flow_exits` 只统计沿用默认口径的出口，不能替代主表暂定行数。
+
+分析仅对可确定上下界的调用循环展开，保留未解析控制流、竞争写入、端口方向和任务周期等证据。对封装内的符号循环保留索引范围，动态上界不证明具体运行次数。命令在某个写步条件下成立，也不能证明机构本次实际移动。不同任务的周期、优先级和注册顺序仅作证据。没有采到独立完成边界时，仍按可观测区间计时。
 
 ## 同一次步序访问和离步后的流程选择
 
@@ -259,3 +276,13 @@ python -m plc_trace.description.action_describe validate --run "outputs/包mylar
 ```
 
 完整源码包解压到新的项目目录，现有输入可按绝对路径引用。程序指纹递归覆盖 Python 包、资源、命名 Agent、技能和项目配置，更新后按当前版本重新准备旧批次。比较版本时核对状态对、时长、原注释、B 档证据、复核和工作簿，并单独校验本轮标识与指纹。
+
+### 横展回归
+
+先用同一套输入分别运行两版，或对同一版本的本地符号改名副本运行独立核对。以下命令比较两个 v1 程序证据文件。返回值 0 表示所比较字段一致，1 表示存在差异。
+
+```powershell
+python -m tests.compare_program_analysis "原工程/过程/program_analysis.json" "副本/过程/program_analysis.json" --rename Drive=U17
+```
+
+测试比较出口、职责、命令及反馈、候选接口、阶段和条件组合。即使大类不变，少了一只气缸也会单独报告。默认按分支 ID 对齐。只有明确提供改名映射时，才允许在同一源码位置用唯一的同条件出口重配因字符偏移变化而改变的 ID，并列出 `realigned`。改名应事先核实作用域和唯一性。对比结果只表示所列字段是否一致，不证明运行轨迹等价。
