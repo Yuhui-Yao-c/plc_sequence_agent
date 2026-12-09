@@ -73,7 +73,8 @@ class Storage:
     def __init__(self):
         self.writes = defaultdict(list)
         self.unresolved_regions = defaultdict(set)
-        self.named_actuals = {}
+        self.record_calls = {}
+        self.unbound_fragments = set()
         self.addresses = {}
         self.copies = defaultdict(list)
         self.watched = set()
@@ -101,6 +102,11 @@ class Storage:
                 else:
                     ladders.append((body, site))
                     fragments.extend((n, site, body) for n in body.iter('{*}STCode'))
+        # A template may contain a global store. Until it is instantiated,
+        # retain it as a potential writer only, never as a concrete copy.
+        self.unbound_fragments = {n for n, (node, _, _) in enumerate(fragments)
+                                  if any(p.get('pouType', '').casefold() in ('functionblock', 'function')
+                                         for p in node.iterancestors('{*}pou'))}
         # Prefilter only. An actual binding always comes from the lowered call.
         targets = {_root(name) for name in contacts}
         for node, site, _ in fragments:
@@ -238,10 +244,7 @@ class Storage:
             if re.fullmatch(r'[\w.]+(?:\[[^\]]+\][\w.]*)*', value) and _root(resolve(value)) in roots:
                 target = resolve(value)
                 self._write(target, site, op.line, 'call_argument', call=op.target, **order)
-                actual = [formal for formal, (mode, raw) in ports.items()
-                          if mode == ':=' and raw.casefold() == value.casefold()]
-                if len(actual) == 1 and sum(raw.casefold() == value.casefold() for _, raw in ports.values()) == 1:
-                    self.named_actuals[order['fragment'], order['ordinal'], target.casefold()] = actual[0]
+                self.record_calls[order['fragment'], order['ordinal']] = op
 
     def _structured(self, source, line, site, index, roots, outer):
         code = ''.join(_executable_text(source, keep_positions=True))

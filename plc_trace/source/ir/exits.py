@@ -225,6 +225,13 @@ def exit_facts(index, edge, report):
     retained = report.get('retained_signals', [])
     delays = report.get('timed_inputs', [])
     inspect = _instrument(commands, cases, conditions, candidates)
+    origin = index.command_flow.describe(commands, candidates)
+    for fact in origin:
+        if fact['incoming'] or fact['other_accesses']:
+            inspect.setdefault(fact['request'], 'shared_command_input')
+        for copy in fact['incoming'] + fact['outgoing']:
+            for name in (copy['source'], copy['target'], *copy['selectors']):
+                inspect.setdefault(name, 'command_transfer')
     competition = report.get('write_competition')
     if competition:
         for tag in competition['inspect']:
@@ -240,7 +247,7 @@ def exit_facts(index, edge, report):
                 tasks=model.schedule(site.get('program') or site['scope']), guard=report['guard'],
                 complete=report['guard_complete'], classification=report['classification'],
                 evidence=report.get('evidence', []),
-                duty=report['duty'], commands=commands, completion_contracts=bindings,
+                duty=report['duty'], commands=commands, completion_contracts=bindings, command_flow=origin,
                 conditions=conditions, port_candidates=candidates, activation_cases=cases,
                 competing_stores=report.get('competing_stores', []), write_competition=competition,
                 inspect_signals=inspect, retained_signals=retained, timed_inputs=delays,
@@ -292,7 +299,15 @@ def analysis_report(index, exits):
     flows = [flow for row in exits.values() for flow in row.get('retained_signals', ())]
     contracts = actuators.libraries.audit
     competitions = [e['write_competition'] for e in exits.values() if e.get('write_competition')]
+    facts = {f['request']:f for row in exits.values() for f in row.get('command_flow', ())}
+    copies = {(c['source'], c['target'], c['fragment'], c['ordinal'])
+              for f in facts.values() for c in f['incoming'] + f['outgoing']}
     quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
+                   command_transfers=len(copies),
+                   command_input_status=dict(Counter(f['status'] for f in facts.values())),
+                   shared_command_exits=sum('shared_command_input' in e['evidence'] for e in exits.values()),
+                   interlocked_output_exits=sum(any(p['method'] == 'ld_interlocked_outputs'
+                       for c in e['commands'] for p in c['proof']) for e in exits.values()),
                    competing_step_exits=len(competitions),
                    competing_step_cases=dict(Counter(c['status'] for c in competitions)),
                    multiple_rival_exits=sum(len(c['rivals']) > 1 for c in competitions),

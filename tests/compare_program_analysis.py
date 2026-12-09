@@ -55,6 +55,15 @@ def signature(row, inverse, *, realign=False):
             return symbol(value)
         return value
 
+    def activation(cases):
+        if not cases or 'witnesses' not in cases:
+            return evidence(cases)
+        # A rename can move an input before another in lexical order. Compare
+        # actual valuations after normalization, preserving command indices.
+        witnesses = [dict(w, values=sorted((symbol(name), value) for name, value in w['values'].items()))
+                     for w in cases['witnesses']]
+        return evidence(dict(cases, witnesses=witnesses))
+
     def competition(relation):
         if not relation:
             return None
@@ -74,6 +83,7 @@ def signature(row, inverse, *, realign=False):
         timed_inputs=evidence(row.get('timed_inputs', [])),
         retained=evidence(row.get('retained_signals', [])),
         competing=evidence(row.get('competing_stores', [])),
+        command_flow=Counter(evidence(f) for f in row.get('command_flow', ())),
         cursor_writes=competition(row.get('write_competition')),
         inferred_members=Counter(evidence(p) for c in row['commands'] for p in c['proof']
                                  if p['method'] == 'inferred_member'),
@@ -86,7 +96,7 @@ def signature(row, inverse, *, realign=False):
         candidates=Counter((symbol(c['instance']), symbol(c['request']), symbol(c['possible_reply']))
                            for c in row['port_candidates']),
         phases=[(p['kind'],symbol(p['start']),symbol(p['end'])) for p in row['phases']],
-        cases=symbol(json.dumps(row['activation_cases'], sort_keys=True, ensure_ascii=False)),
+        cases=activation(row['activation_cases']),
     )
 
 

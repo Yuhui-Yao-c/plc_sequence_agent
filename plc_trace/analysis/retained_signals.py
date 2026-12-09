@@ -8,7 +8,7 @@ from collections import defaultdict
 from plc_trace.analysis.boundary_logic import Expr, combine, compatible, negate
 from plc_trace.analysis.branch_semantics import position, same_block
 from plc_trace.analysis.feedback_successor import implies_at
-from plc_trace.analysis.member_inference import candidate_banks
+from plc_trace.analysis.command_flow import watched_banks
 from plc_trace.analysis.wait_conditions import bool_test, leaves, replace_atoms, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.ir.storage import Storage
@@ -155,7 +155,7 @@ class RetainedSignals:
                     queries.append((edge, *test))
         contacts = {t[0].casefold() for gate in index.guards.values() for atom in leaves(gate)
                     if (t := bool_test(atom)) and fixed_path(t[0])}
-        watched = {name.casefold() for _,name,_ in queries} | candidate_banks(index)
+        watched = {name.casefold() for _,name,_ in queries} | watched_banks(index)
         self.storage.read(root, index, watched, contacts)
         for edge, name, level in queries:
             record = self._resolve(index, edge, name, level)

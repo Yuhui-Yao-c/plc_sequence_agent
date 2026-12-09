@@ -1,4 +1,4 @@
-"""Summarize typed ST controllers using their data flow, never their project names."""
+"""Summarize typed ST and LD controllers using their data flow, never their project names."""
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import combinations
@@ -6,6 +6,7 @@ import re
 
 from plc_trace.analysis.boundary_logic import IDENT, TRUE, symbol
 from plc_trace.analysis.fb_transport import interface
+from plc_trace.analysis.interlocked_outputs import interlocked_outputs
 from plc_trace.analysis.successor_graph import tag
 from plc_trace.analysis.wait_conditions import required
 from plc_trace.source.ir.structured import Lowering
@@ -362,6 +363,8 @@ def summarize(unit, types):
     inputs = names('inputVars','inOutVars')
     outputs = names('inOutVars','outputVars')
     bodies = _bodies(unit)
+    if len(bodies) == 1 and tag(bodies[0]) == 'LD':
+        return tuple(Route(**r) for r in interlocked_outputs(unit, bodies[0], ports, types)), []
     if len(bodies)!=1 or tag(bodies[0])!='ST' or not inputs or not outputs:
         return (), []
     body, = bodies

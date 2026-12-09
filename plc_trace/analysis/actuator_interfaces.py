@@ -15,7 +15,7 @@ from plc_trace.analysis.branch_semantics import same_block
 from plc_trace.analysis.wait_conditions import asserted, leaves, replace_atoms, required
 from plc_trace.analysis.successor_graph import WireBody, pin, pins, tag, text
 from plc_trace.capture.extract_step_variables import _executable_text
-from plc_trace.capture.step_discovery import fixed_path
+from plc_trace.capture.step_discovery import fixed_path, loop_may_write, _storage_region
 from plc_trace.source.plcopen_trace_control import ERRORS, _bodies, _program, _scope
 from plc_trace.source.source_expressions import required_atoms
 
@@ -301,8 +301,16 @@ class ActuatorInterfaces:
             banks = {}
             for r in routes:
                 i, o = (x.partition('.')[0].casefold() for x in (r.request, r.feedback))
-                if fixed_path(args.get(i,'')) and fixed_path(args.get(o,'')):
-                    banks[i,o] = {'input':[(i,args[i])], 'output':[(o,args[o])]}
+                if not fixed_path(args.get(i,'')) or not fixed_path(args.get(o,'')):
+                    continue
+                if r.method == 'ld_interlocked_outputs':
+                    if modes is not None and (modes.get(i) not in (':=', 'inout') or modes.get(o) != '=>'):
+                        continue
+                    if any(loop_may_write(args[k], {_storage_region(raw)}) for k in (i, o)
+                           for other, raw in args.items() if k != other and fixed_path(raw)):
+                        self.program.issue(scope, line, 'aliased_controller_port')
+                        continue
+                banks[i,o] = {'input':[(i,args[i])], 'output':[(o,args[o])]}
             if not banks:
                 self.program.issue(scope, line, 'unresolved_actual_port')
         for pair in banks.values():
@@ -459,9 +467,12 @@ class ActuatorInterfaces:
                     return None
                 route = matches[0][0]
                 feedback = binding.outputs + '.' + route.feedback.partition('.')[2] + (f'[{slot}]' if slot else '')
-                operation = {'indexed_motion':f'定位至{slot}号位', 'motion_pins':'执行定位',
-                             'indexed_bus':f'请求定位至{slot}号位',
-                             'mapped_pair':f'执行{slot}号位指令', 'opposed_outputs':f'换向至 {feedback} 对应位置'}[route.method]
+                if route.method == 'ld_interlocked_outputs':
+                    operation = f'执行 {route.terminals[0].partition(".")[2]} 方向指令'
+                else:
+                    operation = {'indexed_motion':f'定位至{slot}号位', 'motion_pins':'执行定位',
+                                 'indexed_bus':f'请求定位至{slot}号位',
+                                 'mapped_pair':f'执行{slot}号位指令', 'opposed_outputs':f'换向至 {feedback} 对应位置'}[route.method]
                 if dynamic:
                     feedback, operation = '', f'定位至参数 {slot} 指定的位置'
                 return dict(binding=asdict(binding), request=target, feedback=feedback,

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import re
 
 from plc_trace.source.ir.exits import command_facts, exit_facts, write_conflicts
+from plc_trace.analysis.command_flow import CommandFlow
 from plc_trace.analysis.member_inference import verify_members
 from plc_trace.analysis.write_competition import competition
 from plc_trace.analysis.timed_inputs import timed_inputs, timed_release
@@ -199,10 +200,12 @@ class WaitIndex:
                         effect.update(role='actuator_command', drive=drive, target=request)
                 self.effects[key, site['step']].append((site, gate, effect))
 
+        self.command_flow = CommandFlow()
         self.actuators.infer_port_candidates(self)
         if self.dialect == 'plcopen':
             self.retained.build(self._project, self)
             del self._project
+            self.command_flow.build(self)
             verify_members(self, enabled_on_exit)
         self.releases.bind(self)
         self.external_tasks = ExternalTasks(self)
@@ -685,6 +688,10 @@ class WaitIndex:
                    for p in e.get('drive', {}).get('proof', ())):
                 report['evidence'].append('inferred_member')
                 duty = duty.with_review('命令成员由同型接口双向接线推断，库内实现不可见')
+            if any(self.command_flow.incoming.get(c['target'].casefold())
+                   for c in report.get('command_facts', {}).get('commands', ())):
+                report['evidence'].append('shared_command_input')
+                duty = duty.with_review('该机构请求同时存在步序写入和同步复制，实际生效来源待核')
             if duty.level == '暂定':
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)

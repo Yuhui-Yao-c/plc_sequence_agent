@@ -4,24 +4,11 @@ All evidence comes from this project. An inferred use never becomes a registry
 entry or a statement about what code is present inside the library.
 """
 from collections import defaultdict
-import re
 
-from plc_trace.analysis.boundary_logic import FALSE, IDENT, TRUE, compatible, symbol
+from plc_trace.analysis.boundary_logic import FALSE, compatible
 from plc_trace.analysis.branch_semantics import position, same_block
-from plc_trace.analysis.successor_graph import tag
 from plc_trace.analysis.wait_conditions import asserted, bool_test, operands, required
-from plc_trace.capture.extract_step_variables import _executable_text
-from plc_trace.capture.step_discovery import loop_may_write, _storage_region
-from plc_trace.source.ir.structured import Lowering
-from plc_trace.source.plcopen_trace_control import _bodies, _root
 from plc_trace.source.source_expressions import source_condition
-
-
-def candidate_banks(index):
-    """Include non-sequence writes in the existing storage scan, on demand."""
-    if not any(e.get('port_candidate') for items in index.effects.values() for _, _, e in items):
-        return set()
-    return {bank.casefold() for b in index.actuators.contract_members for bank in (b.inputs, b.outputs)}
 
 
 def _key(binding, adapter):
@@ -49,79 +36,6 @@ def _observation(index, binding, state, site, enable, replies, enabled_on_exit):
                 feedback = test[0].casefold()[len(outputs):]
                 if feedback in replies:
                     yield feedback, test[1], edge.id
-
-
-def _only_reads(index, access, path):
-    """Discharge a whole-record call only for a visible, non-escaping ST input.
-
-    A synchronous copy from A.member to B.member leaves A intact. B still
-    has a competing producer. Reject unbound, indirect and compound accesses.
-    """
-    storage = index.retained.storage
-    target = access['target'].casefold()
-    formal = storage.named_actuals.get((access['fragment'], access['ordinal'], target))
-    if not formal or not (path == target or path.startswith(target + '.')):
-        return False
-    unit, _ = index.plcopen_types.resolve(access['call'], access['program'])
-    if unit is None or tag(unit) != 'pou' or unit.get('pouType', '').casefold() != 'functionblock':
-        return False
-    params = [n for n in unit.findall('{*}interface/*/{*}variable') if n.get('name', '').casefold() == formal]
-    if len(params) != 1 or tag(params[0].getparent()) not in ('inputVars', 'inOutVars'):
-        return False
-    bodies = _bodies(unit)
-    if (len(bodies) != 1 or tag(bodies[0]) != 'ST' or
-            any(tag(n) in ('action', 'method') for n in unit.iter() if isinstance(n.tag, str))):
-        return False
-    code = ''.join(_executable_text(''.join(bodies[0].itertext()), keep_positions=True))
-    member = formal + path[len(target):]
-    lower = Lowering()
-    operations = list(lower.read(code, 1, TRUE))
-    if lower.issues or re.search(r'\b(?:ADR|REF)\s*\(|\bREF=|\^', code, re.I):
-        return False
-    reads = 0
-    for match in re.finditer(r'(?<!\w)' + IDENT, code):
-        ref = symbol(match[0]).casefold()
-        if not loop_may_write(member, {_storage_region(ref)}):
-            continue
-        if ref != member:
-            return False
-        reads += 1
-    # Every mention has to be explained by a simple assignment RHS.
-    return reads == sum(op.arguments is None and symbol(op.value).casefold() == member for op in operations)
-
-
-def _external_store(index, binding, path, *, request=False, read_calls=None):
-    """A direct write, alias or another call can invalidate the apparent pairing."""
-    for access in index.retained.storage.accesses(path):
-        target = access['target'].casefold()
-        if access['kind'] == 'unresolved_fragment':
-            regions = index.retained.storage.unresolved_regions.get((access['scope'], access['line'], _root(path)))
-            if regions and not loop_may_write(path, regions):
-                continue
-        if access['kind'] == 'address_taken' and not loop_may_write(path, {_storage_region(target)}):
-            continue
-        # The matched typed call itself consumes/produces the whole record.
-        if access['scope'] == binding.scope and target in (binding.inputs.casefold(), binding.outputs.casefold()):
-            if (access['kind'] == 'call_argument' and access['line'] == binding.line and
-                    index.address(access['call'], access).casefold() == binding.instance.casefold()):
-                continue
-            if access['kind'] == 'block_write' and access['line'] == binding.line:
-                continue
-        if access['kind'] == 'call_argument' and _only_reads(index, access, path):
-            if read_calls is not None:
-                read_calls.add((access['call'], access['line'], target))
-            continue
-        if request and target == path and access['kind'] in ('assignment', 'set'):
-            if any(w['source']['scope'] == access['scope'] and w['level'] is True and
-                   ((access['kind'] == 'set' and w['source'].get('node') == access['node']
-                     and w['source']['source_line'] == access['line']) or
-                    (access['kind'] == 'assignment' and access['origin'] == w['source']['source_line']
-                     and access['offset'] == w['source'].get('offset')))
-                   for w in index.writers.get(path, ())):
-                continue
-        return dict(reason='possible_additional_write', path=path, kind=access['kind'],
-                    source_line=access['line'], target=target, call=access.get('call'))
-    return None
 
 
 def _blocked(records, reason):
@@ -161,7 +75,8 @@ def verify_members(index, enabled_on_exit):
                 a['target'].casefold() == b.inputs.casefold()+'.'+original
                 for a in index.retained.storage.accesses(b.inputs+'.'+original)) for b in bindings):
             continue
-        paired, ambiguous = {}, False
+        flow = index.command_flow
+        paired, followers, ambiguous = {}, {}, False
         read_calls = defaultdict(set)
         witnessed = defaultdict(set)
         for b in bindings:
@@ -186,12 +101,20 @@ def verify_members(index, enabled_on_exit):
             if not observations[field]:
                 _blocked(by_input[owner], dict(reason='missing_local_pair'))
                 continue
-            queries = [(owner+'.'+f, True) for f in (field, anchor, original)]
-            queries.extend((output+'.'+r, False) for r in replies)
-            blocker = next((issue for path, req in queries if (issue := _external_store(
-                index, b, path, request=req, read_calls=read_calls[b]))), None)
+            paths = [owner+'.'+f for f in (field, anchor, original)] + [output+'.'+r for r in replies]
+            for path in paths:
+                read_calls[b].update(flow.reads.get(path, ()))
+            blocker = next((flow.other[p][0] for p in paths if flow.other.get(p)), None)
             if blocker:
                 _blocked(by_input[owner], blocker)
+                continue
+            if any(flow.incoming.get(p) for p in paths):
+                # A follower can never corroborate its own master or another
+                # candidate. Only a complete pair from a verified source qualifies.
+                source = flow.paired_source(owner, (field, anchor))
+                if source and not flow.incoming.get(owner+'.'+original):
+                    followers[b] = (source, observations)
+                _blocked(by_input[owner], dict(reason='unverified_copy_origin'))
                 continue
             paired[b] = observations
         # Two independent command sites and two opposite-direction controls.
@@ -201,10 +124,23 @@ def verify_members(index, enabled_on_exit):
         if ambiguous or len(anchors) < 2 or any(
                 len({state for b in anchors for state, _ in paired[b][f]}) < 2 for f in (field, anchor)):
             continue
+        # Trace back to a clean two-direction root. A cycle has no such
+        # root. Keep the proof as a chain, without claiming same-scan order.
+        independent_count = len(paired)
+        roots = {b.inputs.casefold(): (b,) for b in anchors}
+        while followers:
+            ready = [b for b, (src, _) in followers.items() if src in roots]
+            if not ready:
+                break
+            for b in ready:
+                src, obs = followers.pop(b)
+                paired[b] = obs
+                roots[b.inputs.casefold()] = (*roots[src], b)
         for b, obs in paired.items():
             local_state, local_exit = min(obs[field])
+            chain = roots.get(b.inputs.casefold(), ())
             witness = next(((x, ref, reverse)
-                            for x in sorted(anchors - {b}, key=lambda x: x.instance.casefold())
+                            for x in sorted(anchors - {b} - set(chain), key=lambda x: x.instance.casefold())
                             for state, ref in sorted(paired[x][field]) if state != local_state
                             for opposite, reverse in sorted(paired[x][anchor]) if opposite != state), None)
             if not witness:
@@ -213,11 +149,13 @@ def verify_members(index, enabled_on_exit):
             support, independent, complementary = witness
             proof = dict(adapter.contract_proofs[b], method='inferred_member', member=field,
                          contract_member=original, feedback=members[original][1], call_guard=b.enable,
-                         support_instances=len(paired), bidirectional_instances=len(anchors),
+                         support_instances=independent_count, bidirectional_instances=len(anchors),
                          local_exit=local_exit, independent_instance=support.instance,
                          independent_exit=independent, complementary_exit=complementary,
                          read_only_calls=[dict(call=c, line=line, record=record)
                                           for c, line, record in sorted(read_calls[b])])
+            if len(chain) > 1:
+                proof.update(copy_chain=[link.instance for link in chain], runtime_writer_proven=False)
             adapter.inferred_members[b, field] = (members[original], proof)
             for f, _, site, _, effect in by_input[b.inputs.casefold()]:
                 if f == field and effect.get('port_candidate') and asserted(site) is True:
@@ -225,6 +163,6 @@ def verify_members(index, enabled_on_exit):
                     if drive:
                         # A repeated member identifies an instruction. Only the
                         # exits that require its feedback may use that boundary.
-                        drive['feedback_exits'] = sorted(witnessed[id(effect)])
+                        drive['feedback_exits'] = [] if len(chain) > 1 else sorted(witnessed[id(effect)])
                         effect.pop('port_candidate')
                         effect.update(role='actuator_command', drive=drive)
