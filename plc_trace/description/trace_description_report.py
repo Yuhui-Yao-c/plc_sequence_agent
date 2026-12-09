@@ -169,6 +169,8 @@ def annotation_evidence_text(info):
     """Resolve only the references actually selected for the starting annotation."""
     if fact := info.get('outlet_reading'):
         lines = [fact['basis'] + _location(fact['source'], '、'.join(info['description_refs']))]
+        if fact.get('rule') == 'retained_release':
+            lines.append('关联写点见 XML 行 ' + '、'.join(map(str, fact['related_lines'])))
         if fact.get('rule') == 'production_with_bypass':
             for command in fact['commands']:
                 lines.append(f"{command['call']}（{command['target']}） → {command['feedback']}" + _location(command['source']))

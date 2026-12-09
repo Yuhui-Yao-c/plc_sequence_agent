@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass
 from itertools import product
 from math import prod
 
-from plc_trace.analysis.boundary_logic import substitute
+from plc_trace.analysis.boundary_logic import combine, compatible, substitute
+from plc_trace.analysis.branch_semantics import position, same_block
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.wait_conditions import bool_test, leaves, operands, truth
 
@@ -64,6 +65,34 @@ def local_cases(exit_guard, enables, budget=256):
         cases.setdefault(selected, sample)
     return dict(status='local_only' if cases else 'unsatisfied', possible_without_command=() in cases,
                 witnesses=[dict(active=list(selected), values=values) for selected,values in sorted(cases.items())])
+
+
+def write_conflicts(edge, matched):
+    """Retain every competing store. Only native ST gives lexical write order here."""
+    conflicts = []
+    for site, control, effect in matched:
+        if not effect.get('drive'):
+            continue
+        for other, guard, update in matched:
+            if (site is other or update['role'] not in ('signal_write','actuator_command')
+                    or update['target'].casefold() != effect['target'].casefold()
+                    or not compatible(combine('and', control, guard), edge.channel, edge.start,
+                                      check_remaining=True)):
+                continue
+            ordered = (same_block(site, other) and same_block(site, edge.site)
+                       and position(site)[1] >= 0 and position(other)[1] >= 0)
+            if ordered and position(other) < position(site):
+                continue
+            relation = 'order_unresolved'
+            if ordered and position(site) < position(other) < position(edge.site):
+                guaranteed = (site.get('guard_complete') and other.get('guard_complete')
+                              and implies_at(control, guard, edge.channel, edge.start))
+                relation = 'later_write' if guaranteed else 'conditional_later_write'
+            conflicts.append(dict(request=effect['target'], source=effect['source'],
+                                  competing_source=update['source'], operation=update['kind'],
+                                  value=other.get('value'), guard=update['guard'], relation=relation,
+                                  device_observation='unknown'))
+    return conflicts
 
 
 def command_facts(edge, gate, matched, enabled_on_exit):
@@ -156,12 +185,20 @@ def exit_facts(index, edge, report):
             cmd.update(instance=matching[0]['instance'], feedback=matching[0]['feedback'])
         elif '=' in cmd['instance']:
             cmd['instance'] = ''
+    retained = report.get('retained_signals', [])
+    inspect = _instrument(commands, cases, conditions, candidates)
+    for flow in retained:
+        inspect.setdefault(flow['signal'], 'retained_request')
+        for route in flow['exchanges']:
+            inspect[route['reply']] = 'candidate_reply'
     return dict(channel=edge.channel, start=edge.start, end=edge.end, source=report['source'],
                 tasks=model.schedule(site.get('program') or site['scope']), guard=report['guard'],
                 complete=report['guard_complete'], classification=report['classification'],
                 duty=report['duty'], commands=commands, completion_contracts=bindings,
                 conditions=conditions, port_candidates=candidates, activation_cases=cases,
-                inspect_signals=_instrument(commands, cases, conditions, candidates),
+                competing_stores=report.get('competing_stores', []),
+                inspect_signals=inspect, retained_signals=retained,
+                release_checks=index.retained.by_request.get(edge.id, []),
                 writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'])
                         for e in report['compatible_effects'] if e['role']=='signal_write'],
                 phases=[dict(kind=p['kind'], start=p.get('start'), end=p.get('end'))
@@ -206,7 +243,13 @@ def analysis_report(index, exits):
              if len(group) == 1 and len(actuators.instances[b.instance.casefold()]) == 1
              and len(actuators.outputs[b.outputs.casefold()]) == 1
              and (b.family != 'controller' or actuators.bound_routes.get(b))}
+    flows = [flow for row in exits.values() for flow in row.get('retained_signals', ())]
+    contracts = actuators.libraries.audit
     quality = dict(source_exits=len(exits), controller_calls=len(program.calls),
+                   retained_signals=dict(Counter(f['status'] for f in flows)),
+                   competing_store_exits=sum(bool(r.get('competing_stores')) for r in exits.values()),
+                   mapped_exchange_candidates=sum(len(f['exchanges']) for f in flows),
+                   library_interfaces=dict(Counter(c['status'] for c in contracts)),
                    bound_instances=len(bound), parser_issues=len(program.issues),
                    command_exits=sum(bool(e['commands'] or e['completion_contracts']) for e in exits.values()),
                    provisional_flow_exits=len(missing), fallback_examples=missing[:5],
@@ -216,4 +259,4 @@ def analysis_report(index, exits):
     return dict(schema='plc-program-analysis/v1', dialect=index.dialect, diagnostics=status,
                 source_exits=len(exits), duties=dict(totals), provisional_flow=missing,
                 bound_instances=len(bound), controller_evidence=program.diagnostic(),
-                signal_writers=writers, quality=quality, exits=exits)
+                signal_writers=writers, library_interfaces=contracts, quality=quality, exits=exits)

@@ -3,7 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import re
 
-from plc_trace.source.ir.exits import command_facts, exit_facts
+from plc_trace.source.ir.exits import command_facts, exit_facts, write_conflicts
 from plc_trace.analysis.actuator_interfaces import ActuatorInterfaces, enabled_on_exit
 from plc_trace.analysis.branch_semantics import compare_exits, position, same_block, symbol_reading
 from plc_trace.analysis.boundary_logic import Expr, TRUE, combine, compatible, integer, negate, substitute
@@ -16,13 +16,14 @@ from plc_trace.analysis.outlet_facts import bound_axis_reading, conditional_comm
 from plc_trace.analysis.operator_routes import operator_bit, production_route, selector_enable
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
+from plc_trace.analysis.retained_signals import RetainedSignals
 from plc_trace.analysis.step_duty import DEVICE, Duty, exit_duty, start_duty
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.structural_releases import review_structure, structural_reading
 from plc_trace.analysis.wait_conditions import asserted, bind, bool_test, factor, leaves, operands, required, wire_tree, without
 from plc_trace.capture.extract_step_variables import _SourceScan
 from plc_trace.capture.step_discovery import fixed_path
-from plc_trace.description.source_readings import drive_reading, pending_peer_reading
+from plc_trace.description.source_readings import drive_reading, pending_peer_reading, retained_reading
 from plc_trace.description.branch_readings import structural_wording
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.plcopen_trace_control import step_comment_text
@@ -86,6 +87,7 @@ class WaitIndex:
         self.actuators = ActuatorInterfaces()
         self.contracts = CompletionContracts(self.scan)
         self.releases = ReleaseIndex()
+        self.retained = RetainedSignals()
         self.raw_move_sites = []
         self.register_writes = []
         self.data_copies = defaultdict(list)
@@ -96,6 +98,7 @@ class WaitIndex:
             options['on_symbols'] = self.set_symbols
             def read_interfaces(root, types):
                 self.plcopen_types = types
+                self._project = root
                 self.actuators.read(root, types, self.address)
             options['on_interfaces'] = read_interfaces
             options['on_register_write'] = lambda *w: self.register_writes.append(w)
@@ -178,6 +181,7 @@ class WaitIndex:
                     target = self.address(target, site)
                     self.writers[target.casefold()].append(dict(controller=candidate.name, step=site['step'],
                         operation=command, value=site.get('value', level), level=level, comment=site.get('comment', ''),
+                        **({'wired_exits': site['wired_exits']} if site.get('wired_exits') else {}),
                         source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
                 effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site))
                 if is_write and (mapped := self.scan.input_addresses.get(target.casefold())) and OUTPUT_ADDRESS.search(mapped[1]):
@@ -192,6 +196,9 @@ class WaitIndex:
                         effect.update(role='actuator_command', drive=drive, target=request)
                 self.effects[key, site['step']].append((site, gate, effect))
 
+        if self.dialect == 'plcopen':
+            self.retained.build(self._project, self)
+            del self._project
         self.actuators.infer_port_candidates(self)
         self.releases.bind(self)
         self.external_tasks = ExternalTasks(self)
@@ -450,6 +457,8 @@ class WaitIndex:
                 notes.add(note)
             matched = []
             for site, control, data in effects:
+                if site.get('wired_exits') and edge.site.get('source_id') not in site['wired_exits']:
+                    continue
                 if context(site) != context(edge.site):
                     continue
                 if compatible(combine('and', gate, control), name, step, check_remaining=True):
@@ -477,6 +486,8 @@ class WaitIndex:
                 producers = self.handshake(edge, *test) if test and not at_entry and (test[0].casefold(), test[1]) in contacts else []
                 ack = (self.release_of_request(edge, test[0]) if test and not test[1] and not at_entry
                        and atom.key() in necessary else [])
+                if test and self.retained.continuous_release(edge, *test):
+                    producers, ack = [], []
                 if ack:
                     producers = sorted(set(producers) | {w['controller'] for w in ack})
                 exchange = (same_step_exchange(self, edge, atom) if test and not at_entry
@@ -537,11 +548,27 @@ class WaitIndex:
                           conditions=roles, compatible_effects=local_effects, comment=note,
                           evidence=[s for s,ok in [('peer_handshake',protocol),('peer_step',sync),('timer',timed),
                                     ('actuator_command',has_action)] if ok])
+            if flows := self.retained.by_exit.get(edge.id):
+                report['retained_signals'] = flows
             if has_action:
                 facts, responsibility = command_facts(edge, gate, matched, enabled_on_exit)
                 report['command_facts'] = facts
                 report['command_required_on_exit'] = responsibility
-            plan = source_plan(self, edge, gate, report, matched)
+            conflicts = write_conflicts(edge, matched) if has_action and self.dialect == 'plcopen' else []
+            if conflicts:
+                report['competing_stores'] = conflicts
+            overwritten = [c for c in conflicts if c['relation'] == 'later_write'
+                           and str(c['value']).upper() in ('FALSE', 'BOOL#FALSE')
+                           and not any(d.get('drive') and d['target'].casefold() == c['request'].casefold()
+                                       and same_block(s, edge.site) and position(s) > position(c['competing_source'])
+                                       and s.get('guard_complete') and implies_at(gate, ctrl, channel, step)
+                                       for s, ctrl, d in matched)]
+            if overwritten:
+                affected = {c['request'].casefold() for c in overwritten}
+                retained_commands = [(s,c,d) for s,c,d in matched if d['target'].casefold() not in affected]
+            else:
+                retained_commands = matched
+            plan = source_plan(self, edge, gate, report, retained_commands)
             if plan is not None:
                 report['phase_plan'] = plan
                 if plan['phases']:
@@ -608,6 +635,12 @@ class WaitIndex:
                 report['signals'].append(fact['normal'] if field else fact['condition'])
                 for path in fact.get('paths', ()):
                     peers.update(w['controller'] for w in path['grants'])
+            retained = retained_reading(edge, report)
+            if retained and retained['proven']:
+                report.update(classification='wait', reading=retained)
+                report['evidence'].append('retained_peer_release')
+                report['review_reasons'] = [r for r in report['review_reasons']
+                                            if r != 'wait_or_entry_check_undetermined']
             duty = exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1)
             candidates = [e['port_candidate'] for e in local_effects if e.get('port_candidate')]
             if candidates:
@@ -615,6 +648,16 @@ class WaitIndex:
                 if not has_action and duty.flow_default and not (protocol or sync or timed):
                     duty = Duty('动作', '同型设备的互补端口存在重复的请求和回执关联', '暂定',
                                 '需核实设备库实现及端口定义，未采用候选反馈划分阶段')
+            if overwritten:
+                independent = [d for d in local_effects if d['role'] == 'actuator_command'
+                               and d['target'].casefold() not in affected]
+                reason = '本步存在先发令后复位的写入，设备读取时刻待核'
+                if not independent:
+                    duty = Duty('动作', '本步写入机构请求', '暂定')
+                    report['classification'] = 'review'
+                    report['command_required_on_exit'] = False
+                duty = duty.with_review(reason)
+                report['review_reasons'].append('command_overwritten')
             if duty.level == '暂定':
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
@@ -628,7 +671,13 @@ class WaitIndex:
             else:
                 display = structural_wording(self, edge, note, report.get('reading'))
             display = (drive_reading(edge, gate, matched, report['duty']) or display
-                       or pending_peer_reading(self, edge, gate, report))
+                       or retained or pending_peer_reading(self, edge, gate, report))
+            if overwritten:
+                names = '、'.join(dict.fromkeys(c['request'] for c in overwritten))
+                keep = drive_reading(edge, gate, retained_commands, report['duty'])
+                prefix = keep['text'] + '。' if keep else ''
+                display = dict(rule='command_overwritten', kind=duty.kind, text=f'{prefix}发出后复位 {names}，设备响应待核',
+                               basis=reason, source=report['source'])
             if display:
                 report['reading'] = display
             # Coverage by the union of enables does not identify which

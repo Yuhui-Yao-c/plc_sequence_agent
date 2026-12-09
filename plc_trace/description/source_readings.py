@@ -45,6 +45,52 @@ def drive_reading(edge, gate, effects, duty):
                 source=source_location(edge.site), drives=drives, done=done, exit_timers=timers)
 
 
+def retained_reading(edge, report):
+    """Use the observed level as the boundary, even when several writers can release it."""
+    flows = report.get('retained_signals', ())
+    if (len(flows) != 1 or report.get('reading') or report.get('decision')
+            or report.get('phase_plan', {}).get('phases') or report['compatible_effects']
+            or not edge.complete or report['classification'] != 'review'):
+        return
+    flow, = flows
+    if 'level_already_checked' in flow['gaps']:
+        return
+    name = flow['signal']
+    level = '置位' if flow['required_level'] else '复位'
+    proven = flow['status'] == 'peer_release'
+    routes = flow['exchanges']
+    lines = [s['writer']['source']['source_line'] for s in flow['requests']]
+    if routes:
+        replies = '、'.join(dict.fromkeys(r['reply'] for r in routes))
+        lines.extend(r['reset_line'] for r in routes)
+        basis = f'写步要求 {name} {level}。{replies} 接至同一线圈，通信地址和本次回执的对应关系待核'
+        if any(r['alternatives'] for r in routes):
+            basis += '。另有并联放行路径'
+    elif flow['peers']:
+        peers = '、'.join(dict.fromkeys(p['writer']['controller'] for p in flow['peers']))
+        lines.extend(p['writer']['source']['source_line'] for p in flow['peers'])
+        basis = (f'前驱各路径均发出请求，{peers} 读取请求后写回，当前出口要求 {name} {level}' if proven
+                 else f'写步要求 {name} {level}。{peers} 存在读取和写回路径，本次请求与写回关系待核')
+    else:
+        return
+    text = f'等待 {name} {level}'
+    wording = []
+    if routes:
+        for route in routes:
+            lines.extend(c['line'] for c in route['outbound'] + route['inbound'])
+            lines.extend(c['line'] for c in route['alternatives'] if c.get('line'))
+        # Wording only. Never use a device title to infer who released the bit.
+        note = report.get('comment', '')
+        title = re.fullmatch(r'等(?:待)?([^\n，。；]{2,30})完成', note)
+        if title:
+            text = f'{title[1]}，核对 {name} {level}'
+            wording.append(dict(text=note, line=edge.site['source_line'], source='本写点网段'))
+        if any(r['alternatives'] for r in routes):
+            text += '（含并联复位支路）' if level == '复位' else '（含并联置位支路）'
+    return dict(rule='retained_release', kind='等待', text=text, basis=basis, wording_refs=wording,
+                source=source_location(edge.site), related_lines=sorted(set(lines)), proven=proven)
+
+
 def pending_peer_reading(index, edge, gate, report):
     """Describe the proven release polarity without asserting an unproved writer guard."""
     if (not report['duty']['flow_default'] or report['compatible_effects']

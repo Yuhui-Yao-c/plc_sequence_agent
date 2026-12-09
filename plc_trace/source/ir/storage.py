@@ -1,0 +1,228 @@
+"""Slice executable writes and mapped copies for retained PLCopen signals.
+
+Step extraction is deliberately selective. A reset outside a sequence, an
+aggregate assignment or an escaped address must not disappear from its proof.
+"""
+from collections import defaultdict
+import re
+
+from plc_trace.analysis.boundary_logic import Expr, TRUE, symbol
+from plc_trace.analysis.successor_graph import connections, own_expr, pin, pins, tag
+from plc_trace.analysis.wait_conditions import bind, bool_test
+from plc_trace.capture.extract_step_variables import _executable_text
+from plc_trace.capture.step_discovery import fixed_path, loop_may_write, _storage_region
+from plc_trace.source.ir.program import first_line
+from plc_trace.source.ir.structured import Lowering
+from plc_trace.source.plcopen_trace_control import (
+    ERRORS, EvidenceWire, _bodies, _marked_output, _program, _root, _scope,
+)
+
+
+def _branches(expr):
+    if expr.kind == 'or':
+        for child in expr.args:
+            yield from _branches(child)
+    else:
+        yield expr
+
+
+def _logical_arms(expr):
+    for arm in _branches(expr):
+        test = bool_test(arm)
+        yield dict(kind='contact' if test else 'expression', guard=arm.text(),
+                   **(dict(signal=test[0], level=test[1]) if test else {}))
+
+
+def _arm(wire, ref, port, resolve, request):
+    """One incoming wire. Keep FB.Q distinct from IN, including custom time bases."""
+    node = wire.nodes.get(ref)
+    if (request and node is not None and tag(node) == 'contact'
+            and node.get('edge','none').casefold() in ('none','')
+            and node.get('negated','').casefold() != 'true'
+            and resolve(own_expr(node)).casefold() == request.casefold()):
+        # A contact in series after a parallel branch is a common condition.
+        # Peel only a single self-contact. Never expand arbitrary paths to DNF.
+        for r, p in connections(node):
+            for branch in _arm(wire, r, p, resolve, None):
+                yield dict(branch, series=request)
+        return
+    if node is not None and tag(node) == 'block' and _marked_output(node, port, 'Q'):
+        inputs = {}
+        for name in ('EN', 'IN', 'PT'):
+            p = pin(node, 'inputVariables', name)
+            if p is None:
+                continue
+            try:
+                inputs[name] = wire.value(p) if name == 'PT' else bind(wire.cp(p), resolve).text()
+            except ERRORS:
+                inputs[name] = None
+        yield dict(kind='block_output', type=node.get('typeName'), instance=node.get('instanceName'),
+                   port='Q', inputs=inputs, line=node.sourceline)
+        return
+    try:
+        expr = bind(wire.resolve(ref, port), resolve)
+    except ERRORS:
+        yield dict(kind='unresolved_wire', node=ref, port=port)
+        return
+    yield from _logical_arms(expr)
+
+
+class Storage:
+    """A bounded, demand-driven storage slice. Never infer transport from a name."""
+    def __init__(self):
+        self.writes = defaultdict(list)
+        self.addresses = {}
+        self.copies = defaultdict(list)
+        self.watched = set()
+
+    def read(self, root, index, signals):
+        if not signals:
+            return
+        self.watched.update(signals)
+        types = index.plcopen_types
+        for key, declarations in types.globals.items():
+            if len(declarations) == 1:
+                var = declarations[0].getparent().getparent()
+                if var.get('address'):
+                    self.addresses[key] = (var.get('address'), var.sourceline)
+        fragments, ladders = [], []
+        for unit in root.iter('{*}pou', '{*}action', '{*}method'):
+            scope = _scope(unit)
+            site = dict(scope=scope, program=_program(unit, scope))
+            for body in _bodies(unit):
+                if tag(body) == 'ST':
+                    fragments.append((next(iter(body), body), site, None))
+                else:
+                    ladders.append((body, site))
+                    fragments.extend((n, site, body) for n in body.iter('{*}STCode'))
+        # Direct reset contacts can reveal another bank, with unrelated subscripts.
+        # Visit it even when its producer occurred earlier in the document.
+        visited = set()
+        for _ in range(2):
+            roots = {_root(k) for k in self.watched} - visited
+            if not roots:
+                break
+            visited.update(roots)
+            self._scan(ladders, fragments, index, roots)
+
+    def _scan(self, ladders, fragments, index, roots):
+        names = {name.split('.')[-1].partition('[')[0] for name in self.watched if _root(name) in roots} | roots
+        for body, site in ladders:
+            wire = None
+            for node in body.iterchildren('{*}coil','{*}outVariable','{*}inOutVariable'):
+                raw = own_expr(node)
+                if not raw:
+                    continue
+                path = index.address(symbol(raw), site)
+                if _root(path) not in roots:
+                    continue
+                wire = wire or EvidenceWire(body, {}, {})
+                self._ladder(node, site, path, wire, index.address)
+            for node in body.iterchildren('{*}inVariable','{*}block'):
+                if tag(node) == 'inVariable':
+                    self._pointers(own_expr(node), site, node.sourceline, index.address, roots)
+                else:
+                    for section in ('outputVariables', 'inOutVariables'):
+                        for p in pins(node, section):
+                            raw = own_expr(p)
+                            if raw and _root(index.address(symbol(raw), site)) in roots:
+                                self._write(index.address(symbol(raw), site), site, node.sourceline, 'block_write')
+        wires = {}
+        for node, site, body in fragments:
+            source = node.text or ''
+            origin = node.getparent().sourceline if node.getparent() is not None else node.sourceline
+            if not names.intersection(re.findall(r'\w+', source.casefold())):
+                continue
+            outer = TRUE
+            if body is not None:
+                if body not in wires:
+                    wires[body] = EvidenceWire(body, {}, {})
+                block = next(node.iterancestors('{*}block'), None)
+                origin = block.sourceline if block is not None else node.sourceline
+                try:
+                    outer = wires[body].cp(pin(block, 'inputVariables', 'EN'), TRUE)
+                except ERRORS:
+                    outer = Expr('opaque_cmp', ('@unknown_enable',))
+            line = first_line(node)
+            if body is None:
+                line += source[:len(source)-len(source.lstrip())].count('\n')
+                source = source.strip()
+                origin = node.sourceline if tag(node) == 'ST' else origin
+            self._structured(source, line, dict(site, origin=origin), index, roots, outer)
+
+    def _write(self, target, site, line, kind, **info):
+        key = _root(target)
+        self.writes[key].append(dict(target=target, scope=site['scope'], program=site['program'],
+                                      line=line, kind=kind, **info))
+
+    def _ladder(self, node, site, path, wire, address):
+        kind = node.get('storage','').casefold()
+        arms = []
+        if (tag(node) != 'coil' or kind not in ('set','reset') or wire.duplicate_ids
+                or node.get('edge','none').casefold() not in ('none','')
+                or node.get('negated','').casefold() == 'true'):
+            kind = 'other_write'
+        else:
+            for ref, port in connections(node):
+                arms.extend(_arm(wire, ref, port, lambda name: address(name, site), path if kind == 'reset' else None))
+            for arm in arms:
+                if arm['kind'] == 'contact':
+                    self.watched.add(arm['signal'].casefold())
+        self._write(path, site, node.sourceline, kind, node=node.get('localId'), arms=arms)
+
+    def _pointers(self, code, site, line, address, roots):
+        for m in re.finditer(r'\bADR\s*\(\s*([\w.]+(?:\[[^\]]+\])?)', code, re.I):
+            target = address(symbol(m[1]), site)
+            if _root(target) in roots:
+                self._write(target, site, line + code.count('\n', 0, m.start()), 'address_taken')
+
+    def _structured(self, source, line, site, index, roots, outer):
+        code = ''.join(_executable_text(source, keep_positions=True))
+        self._pointers(code, site, line, index.address, roots)
+        resolve = lambda raw: index.address(symbol(raw), site)
+        lower = Lowering()
+        seen = set()
+        for op in lower.read(code, line, outer):
+            if op.arguments is not None:
+                # A function with a writable reference can modify a whole bank.
+                for arg in op.arguments:
+                    value = re.split(r':=|=>', arg)[-1].strip()
+                    if fixed_path(value) and _root(resolve(value)) in roots:
+                        self._write(resolve(value), site, op.line, 'call_argument', call=op.target)
+                continue
+            dest = resolve(op.target)
+            src = resolve(op.value) if fixed_path(op.value) else ''
+            if _root(dest) in roots:
+                key = op.offset, dest if fixed_path(dest) else _storage_region(dest)
+                if key not in seen:
+                    seen.add(key)
+                    kind = 'assignment' if fixed_path(dest) else 'indexed_write'
+                    condition = bind(op.guard, resolve)
+                    arms = list(_logical_arms(condition))
+                    if dest.casefold() in self.watched:
+                        self.watched.update(a['signal'].casefold() for a in arms if a['kind']=='contact')
+                    self._write(dest, site, op.line, kind, offset=op.offset, value=op.value,
+                                guard=condition.text(), arms=arms, indices=op.loops,
+                                origin=site['origin'])
+            if not src or not fixed_path(dest):
+                continue
+            for local, mapped, mode in ((src,dest,'publish'),(dest,src,'sample')):
+                if _root(local) not in roots or _root(mapped) not in self.addresses:
+                    continue
+                raw = op.target if mode == 'publish' else op.value
+                if not index.plcopen_types.valid_actual(raw, site['program']):
+                    continue
+                address, declaration = self.addresses[_root(mapped)]
+                self.copies[local.casefold()].append(dict(
+                    direction=mode, local=local, mapped=mapped, base_address=address,
+                    declaration_line=declaration, line=op.line, scope=site['scope'],
+                    program=site['program'], guard=bind(op.guard, resolve).text(), indices=op.loops))
+        if lower.issues:
+            for token in sorted(set(re.findall(r'\b\w+\b', code))):
+                path = resolve(token)
+                if _root(path) in roots:
+                    self._write(path, site, line, 'unresolved_fragment')
+
+    def accesses(self, name):
+        return [w for w in self.writes.get(_root(name), ())
+                if w['kind'] == 'address_taken' or loop_may_write(name, {_storage_region(w['target'])})]

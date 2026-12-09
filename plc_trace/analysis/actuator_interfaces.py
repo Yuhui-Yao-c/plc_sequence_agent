@@ -7,12 +7,13 @@ from plc_trace.analysis.actuator_models import compound_clamp, motion_wrapper, p
 from plc_trace.analysis.boundary_logic import FALSE, TRUE, combine
 from plc_trace.analysis.fb_transport import bindings, interface
 from plc_trace.analysis.controller_semantics import summarize
+from plc_trace.analysis.library_contracts import LibraryContracts
 from plc_trace.source.ir.structured import Lowering
 from plc_trace.source.ir.program import CallSite, Program, first_line
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.branch_semantics import same_block
 from plc_trace.analysis.wait_conditions import asserted, leaves, replace_atoms, required
-from plc_trace.analysis.successor_graph import WireBody, pin, tag, text
+from plc_trace.analysis.successor_graph import WireBody, pin, pins, tag, text
 from plc_trace.capture.extract_step_variables import _executable_text
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.plcopen_trace_control import ERRORS, _bodies, _program, _scope
@@ -112,6 +113,9 @@ class ActuatorInterfaces:
         self.outputs = defaultdict(set)
         self.instances = defaultdict(set)
         self.models = {}
+        self.libraries = LibraryContracts()
+        self.contract_proofs = {}
+        self.contract_members = {}
         self.local_ports = {}
         self.compound = set()
         self.program = Program()
@@ -120,6 +124,7 @@ class ActuatorInterfaces:
 
     def read(self, root, types, address):
         self.program.load(root)
+        self.libraries.load(root, types)
         for name, units in types.block_types.items():
             if len(units) != 1:
                 continue
@@ -166,12 +171,19 @@ class ActuatorInterfaces:
                             continue
                         args, bad = bindings(node, wire)
                         if not bad:
-                            self._bind(instance, kind, args, scope, program, node.sourceline, enabled.text(), types, address)
+                            modes = {}
+                            for group, mode in (('inputVariables', ':='), ('outputVariables', '=>'), ('inOutVariables', 'inout')):
+                                for p in pins(node, group):
+                                    name = p.get('formalParameter','').casefold()
+                                    if name in args:
+                                        modes[name] = mode if name not in modes else 'ambiguous'
+                            self._bind(instance, kind, args, scope, program, node.sourceline, enabled.text(),
+                                       types, address, modes=modes)
 
     def recognized(self, kind):
         key = kind.casefold()
         return (key in self.routes or key in self.models or key in self.compound
-                or family(kind))
+                or key in self.libraries.by_type or family(kind))
 
     def _st(self, source, line, outer, scope, program, types, address):
         code = ''.join(_executable_text(source, keep_positions=True))
@@ -209,6 +221,11 @@ class ActuatorInterfaces:
             if params is None:
                 self.program.issue(scope, op.line, 'unknown_call_signature')
                 continue
+            if kind.casefold() in self.libraries.by_type:
+                self._bind(op.target, kind, {k:v for k,(_,v) in params.items()}, scope, program,
+                           op.line, op.guard.text(), types, address, st_line=1+op.line-line, indices=op.loops,
+                           modes={k:mode for k,(mode,_) in params.items()})
+                continue
             model = self.models.get(kind.casefold())
             formals = types.block_types.get(kind.casefold(), ())
             ports = interface(formals[0]) if len(formals) == 1 else {}
@@ -228,7 +245,7 @@ class ActuatorInterfaces:
         for pos, issue in lower.issues:
             self.program.issue(scope, pos, issue)
 
-    def _bind(self, instance, kind, args, scope, program, line, enable, types, address, *, st_line=0, indices=()):
+    def _bind(self, instance, kind, args, scope, program, line, enable, types, address, *, st_line=0, indices=(), modes=None):
         declarations = types.locals.get(program, {}).get(instance.casefold(), types.globals.get(instance.casefold(), ()))
         if '[' in instance:
             resolved, _ = types.resolve(instance, program)
@@ -255,6 +272,19 @@ class ActuatorInterfaces:
                 return
             banks = {'': {'input': [(model[0], source)], 'output': [(model[1], sink)]}}
         category = family(kind)
+        contract = None
+        if kind.casefold() in self.libraries.by_type:
+            profile = self.libraries.match(kind, instance, scope, line, args, modes or {},
+                                           bool(declarations) or '[' in instance)
+            if not profile:
+                self.program.issue(scope, line, self.libraries.audit[-1]['status'])
+                return
+            spec, src, dst, contract = profile
+            category = spec['family']
+            if not fixed_path(args.get(src,'')) or not fixed_path(args.get(dst,'')):
+                self.program.issue(scope, line, 'unresolved_actual_port')
+                return
+            banks = {'': {'input': [(src, args[src])], 'output': [(dst, args[dst])]}}
         if kind.casefold() in self.compound:
             category = 'clamp'
         routes = self.routes.get(kind.casefold(), ())
@@ -321,6 +351,10 @@ class ActuatorInterfaces:
                     request_formal=route.request, feedback_formal=route.feedback,
                     mapping_lines=mapping, primitive=route.instance, indices=call.indices,
                     task=self.program.schedule(program), slots=route.slots)))
+            if contract:
+                self.contract_proofs[binding] = contract
+                self.contract_members[binding] = {m['member'].casefold():(m['operation'], m['feedback'], False)
+                                                  for m in spec['commands']}
             self.inputs[inputs.casefold()].append(binding)
             self.outputs[outputs.casefold()].add((binding.instance.casefold(), inputs.casefold()))
             self.instances[binding.instance.casefold()].add((inputs.casefold(), outputs.casefold()))
@@ -343,13 +377,14 @@ class ActuatorInterfaces:
                 if len(bindings) != 1:
                     continue
                 binding, = bindings
-                if (binding.family not in _OPERATIONS or binding.command_member or
+                if ((binding.family not in _OPERATIONS and binding not in self.contract_members) or binding.command_member or
                         len(self.outputs[binding.outputs.casefold()]) != 1 or
                         len(self.instances[binding.instance.casefold()]) != 1):
                     continue
                 # Only complementary scalar command banks with a feedback
                 # contract. Do not infer fields for a generic status record.
-                contract = {k:v[1].casefold() for k,v in _OPERATIONS[binding.family].items()
+                members = self.contract_members.get(binding) or _OPERATIONS[binding.family]
+                contract = {k:v[1].casefold() for k,v in members.items()
                             if v[1] and not v[2]}
                 if len(set(contract.values())) != 2:
                     continue
@@ -445,7 +480,8 @@ class ActuatorInterfaces:
             operation = '执行定位'
             feedback = binding.outputs + '.' + binding.feedback_member
         else:
-            contract = _OPERATIONS[category].get(field.casefold())
+            members = self.contract_members.get(binding) or _OPERATIONS[category]
+            contract = members.get(field.casefold())
             if not contract or contract[2] != (slot is not None):
                 return None
             phrase, reply, indexed = contract
@@ -467,7 +503,7 @@ class ActuatorInterfaces:
                 operation = phrase.format(index=slot)
             feedback = binding.outputs + '.' + reply + (f'[{slot}]' if indexed else '') if reply else ''
         origin = 'wired_motion' if binding.command_member else 'library_contract'
+        proof = self.contract_proofs.get(binding) or dict(method=origin, source_lines=[binding.line],
+                                                          definition_line=binding.definition_line)
         return dict(binding=asdict(binding), request=target, feedback=feedback,
-                    operation=operation, text=binding.label + operation,
-                    proof=[dict(method=origin, source_lines=[binding.line],
-                                definition_line=binding.definition_line)])
+                    operation=operation, text=binding.label + operation, proof=[proof])

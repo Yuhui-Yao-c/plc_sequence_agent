@@ -183,6 +183,9 @@ class Candidate:
     def effect(self, step, site):
         if site.get('target') and site['target'].casefold() != self.name.casefold():
             key = writer_context(site), step, site['target'], site.get('value'), site.get('network'), site.get('guard', '')
+            # Equal ST stores at different offsets can enclose a reset/reissue pair.
+            if site.get('offset', -1) is not None and site.get('offset', -1) >= 0:
+                key += (site['offset'],)
             self.effects.setdefault(key, {**site, 'step': step})
 
     def record(self):

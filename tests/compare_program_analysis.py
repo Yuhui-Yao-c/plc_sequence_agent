@@ -25,7 +25,7 @@ def inverse_map(renames):
     return inverse
 
 
-def signature(row, inverse):
+def signature(row, inverse, *, realign=False):
     def symbol(text):
         return re.sub(r'\b[^\W\d]\w*\b', lambda m: inverse.get(m[0], m[0]), (text or '').casefold())
 
@@ -37,9 +37,27 @@ def signature(row, inverse):
         for c in row['commands']:
             yield (symbol(c['instance']), symbol(c['target']), symbol(c['feedback']),
                    predicate(c['enable']), c['source_line'], c['required_at_write'], c['when_incomplete'],
-                   tuple((p['method'], tuple(map(symbol,p.get('terminal_paths',())))) for p in c['proof']))
+                   tuple((p['method'], p.get('contract'), tuple(map(symbol,p.get('terminal_paths',())))) for p in c['proof']))
+
+    def evidence(value):
+        # Compare the new paths by their actual endpoints and guards. A declared
+        # identifier change can shift the offsets and hashes of the same branch.
+        if isinstance(value, list):
+            return tuple(evidence(item) for item in value)
+        if isinstance(value, dict):
+            return tuple((k,predicate(v) if k in ('guard','remaining','selector') and isinstance(v,str)
+                          else evidence(v)) for k,v in sorted(value.items())
+                         if not realign or k not in ('offset','wired_exits','exit','observation'))
+        if isinstance(value,str):
+            if realign and re.fullmatch(r'BR[0-9a-f]+',value):
+                return 'branch'
+            return symbol(value)
+        return value
 
     return dict(
+        retained=evidence(row.get('retained_signals', [])),
+        competing=evidence(row.get('competing_stores', [])),
+        checks=evidence(row.get('release_checks', [])),
         outlet=(symbol(row['channel']), row['start'], row['end'], predicate(row['guard']), row['complete']),
         duty=(row['classification'], row['duty']['kind'], row['duty']['level'], row['duty']['flow_default']),
         commands=Counter(commands()),
@@ -77,7 +95,8 @@ def compare(before, after, renames=()):
         aligned = {old[k][0]: new[k][0] for k in old.keys() & new.keys() if len(old[k]) == len(new[k]) == 1}
         pairs.update(aligned)
     for key in sorted(pairs):
-        a, b = signature(left[key], {}), signature(right[pairs[key]], inverse)
+        a = signature(left[key], {}, realign=bool(inverse))
+        b = signature(right[pairs[key]], inverse, realign=bool(inverse))
         changed = [name for name in a if a[name] != b[name]]
         if changed:
             counts.update(changed)

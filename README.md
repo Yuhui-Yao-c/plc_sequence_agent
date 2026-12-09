@@ -1,6 +1,6 @@
 # PLC Trace 工作流
 
-本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.1.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
+本分支在原有 PLC Trace 步序采集、通道配置两个入口之上，增加了等待步识别。当前版本为 **25.2.0**，维护分支为 `PLC-understanding`，基线为 `trace-only` 的 19.0.3。运行 `python plc_cli.py --version` 查询本地版本。
 
 ## 输出目录
 
@@ -42,7 +42,7 @@ python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-in
 
 ### 如何核对某一路机构及其回执
 
-25.1.0 在入口一和独立 `wait-steps` 的过程目录写入 `program_analysis.json`。同轮追加核对时，该文件位于 `过程/等待核对/`。以主表证据链中的分支 ID 查 `exits`。一个实测区间可以覆盖多个源码写点，一个源码写点也可以驱动多台机构。
+从 25.1.0 起，入口一和独立 `wait-steps` 的过程目录写入 `program_analysis.json`。同轮追加核对时，该文件位于 `过程/等待核对/`。以主表证据链中的分支 ID 查 `exits`。一个实测区间可以覆盖多个源码写点，一个源码写点也可以驱动多台机构。
 
 | 要核对的问题 | 对应字段 |
 | --- | --- |
@@ -50,12 +50,26 @@ python plc_cli.py trace --source "工序.xml" --trace "另一轮采集" --hmi-in
 | 本步发了哪些命令，哪个实例产生反馈 | `commands`、`completion_contracts`。每项保留请求、反馈及来源，部分原生调用只有块级证据 |
 | 哪些是许可、前步确认或对端信号 | `conditions` 保留必要性和角色。用操作数的小写名称查 `signal_writers`，复查写入极性和完整性 |
 | 是否存在不发新命令的放行组合 | `activation_cases` 中的 `active` 按从零开始的下标引用本出口的 `commands`。空列表表示该局部组合下没有新发令 |
+| 请求在哪一步发出，在哪一步查复位 | 从请求侧的 `release_checks[].observation` 跳到检查出口，再沿 `retained_signals[].requests[].exit` 回查发令出口。按 `incoming` 中的分支 ID 核对前驱 |
+| 哪些代码能清除请求 | `peers` 记录对端读写与可选分支，`other_accesses` 记录独立写点、整组实参、指针和可能重叠的动态下标 |
+| 哪些请求可以跳过，哪些复位有其它来源 | `requests[].bypasses` 描述不发令的选择条件。`exchanges` 中的 `reply` 是复位接线上的候选回执，`series` 是串联条件，`alternatives` 保留其它触点和块输出 |
+| 本步发出的请求有无后续改写 | `competing_stores` 给出两个写点、执行条件和先后关系。LD 上无法确定先后时标记 `order_unresolved` |
 | 哪些输入值得补采 | `inspect_signals` 给出可核对的信号与原因。它不会改写采集配置，也没有保证这些信号可在当前周期观测 |
 | 为什么只给暂定 | `duty`、`review`、`port_candidates`、`unresolved_calls` 和 `controller_evidence.issues` |
 
 `workflow_status.json` 中的 `semantic_quality` 按本次分析的源码出口计数。控制器调用和实例数覆盖 PLCopen 控制器分析，Sysmac 原生块另见各出口的完成契约。出现 `unresolved_device_coverage` 时检查相关调用和控制库。纯协调程序可能确实不发机构命令。`provisional_flow_exits` 只统计沿用默认口径的出口，不能替代主表暂定行数。
 
 分析仅对可确定上下界的调用循环展开，保留未解析控制流、竞争写入、端口方向和任务周期等证据。对封装内的符号循环保留索引范围，动态上界不证明具体运行次数。命令在某个写步条件下成立，也不能证明机构本次实际移动。不同任务的周期、优先级和注册顺序仅作证据。没有采到独立完成边界时，仍按可观测区间计时。
+
+### 跨步请求与设备库
+
+25.2.0 对 PLCopen 中同一游标写过相反电平的必要触点，按实际前驱回溯最近写入。一次查询最多沿 96 条边回溯。分叉和汇合都保留，查到覆盖写入就停止沿该路径追旧值。无写入的环、未知入口、可绕过的请求或未解使能均记录在 `gaps` 中。只有在分析范围内，各前驱都支持发令、对端有必要读取和写回且没有其它可疑写者时，才记录 `peer_release`。它是程序路径证据，无法给出某次循环的实际停留时间。Sysmac 等其它前端继续使用既有逻辑。
+
+映射由赋值方向及带地址的声明确定。例如，把请求槽 1 写到出站数组、把另一阵列读回到槽 7，再由槽 7 复位槽 1，即可建立不同下标之间的候选联系。地址只记录基址。普通内存映射无法确认外部程序实际收发，也无法排除上轮回执。含 `PT` 的自定义块保留原始参数及 `Q` 接线，未经验证不换算秒数。工作流不会用这种关联自动推定第三方动作。
+
+[设备接口契约](plc_trace/resources/device_contracts.json) 只适用于没有可见实现的已登记库块。按供应商、库、精确版本、命名空间、实例类型、命名端口及方向核对，必要时约束允许的使能或仿真值。已登记类型不匹配时停止绑定，并在 `library_interfaces` 记录原因。可见程序体优先。未登记的旧版适配路径保留原证据来源。新增契约应附可核对的接口依据、命令与反馈定义，以及错版本、错端口和禁用反例。禁止在契约中加入项目、工位、步号或数组槽位例外。
+
+`matched_interface_only` 仅表示导出调用与登记接口相符。报告中 `quality.library_interfaces` 按调用计数，`quality.retained_signals` 按出口和触点计数，`quality.mapped_exchange_candidates` 按复位分支计数。三个数都不能作为动作分类准确率。
 
 ## 同一次步序访问和离步后的流程选择
 

@@ -1,0 +1,44 @@
+{
+  "schema": "plc-device-interfaces/v1",
+  "contracts": [
+    {
+      "id": "catl-cylinder-3.3.5.1",
+      "vendor": "INOVANCE",
+      "library": "CATL",
+      "version": "3.3.5.1",
+      "namespace": "CATL",
+      "type": "CATL_FB_CylinderCtr",
+      "inputs": ["Enable", "DisableSelflock_V", "DisableSelflock_R", "SynControl_V", "SynControl_R", "ManualTrigDelay_V", "ManualTrigDelay_R", "AirPressure_Alarm", "CL_In", "CL_P", "Status"],
+      "outputs": ["CL_Out"],
+      "command_port": "CL_In",
+      "status_port": "CL_Out",
+      "family": "valve",
+      "requires": {"Enable": ["TRUE", "BOOL#TRUE", "1"]},
+      "commands": [
+        {"member": "Auto_R", "feedback": "XR", "operation": "执行R向指令"},
+        {"member": "Auto_V", "feedback": "XV", "operation": "执行V向指令"}
+      ],
+      "basis": "原有双向阀接口及对应的命令、到位触点接线。仅核对导出调用签名，未核实库体。"
+    },
+    {
+      "id": "catl-motor-3.3.5.1",
+      "vendor": "INOVANCE",
+      "library": "CATL",
+      "version": "3.3.5.1",
+      "namespace": "CATL",
+      "type": "CATL_FB_IOMotorControl",
+      "inputs": ["MoName", "LeftOutput", "RightOutput", "StrToUnicodeEx", "Reset", "Auto", "HMX_Manual", "Simulate", "FeedSelect", "Popups", "In", "H_In"],
+      "outputs": ["Out", "H_Out"],
+      "command_port": "In",
+      "status_port": "Out",
+      "family": "motor",
+      "requires": {"Simulate": ["0", "FALSE", "BOOL#FALSE"]},
+      "commands": [
+        {"member": "StartRight", "feedback": "", "operation": "正转"},
+        {"member": "StartLeft", "feedback": "", "operation": "反转"},
+        {"member": "Stop_Auto", "feedback": "", "operation": "停止"}
+      ],
+      "basis": "原有电机正反转接口及调用接线。未核实库体和反馈选择，不推断到位。"
+    }
+  ]
+}
