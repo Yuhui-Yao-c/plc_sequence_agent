@@ -102,6 +102,16 @@ def _fact_text(item):
                 'candidate_path': '源码候选分支', 'control_context': '相邻控制上下文'}[category]
         detail = f'{role}，步 {data["from"]} {_transition(data)}'
         guard = data.get('guard')
+    elif category == 'signal_change':
+        op = {'coil_set':'置位', 'coil_reset':'复位'}[data['operation']]
+        detail = '本步按条件' + op + ' ' + data['target']
+        guard = data['guard']
+    elif category == 'source_routes':
+        detail = '起始步各出口的条件 ' + '。'.join(
+            f"步{r['to']} 要求 {r['guard']}" + _location(r['source'],key)
+            for key,r in data['routes'].items())
+    elif category == 'release_tree':
+        detail = '本步核对项 ' + data['condition']
     elif category == 'action_anchor':
         detail = f'动作对象 {data["object"]} = {data["actual"]}'
         if doc := data.get('object_documentation'):
@@ -143,7 +153,19 @@ def action_evidence_text(info, candidate):
     catalog = {item['id']: item for item in info.get('description_context', {}).get('evidence', ())}
     catalog.update((c['id'], {'id': c['id'], 'category': 'current_command', 'data': c})
                    for c in info.get('b_evidence', ()) if c['id'] not in catalog)
+    if route := info.get('description_context', {}).get('routing'):
+        record = info['source_fallback']['reading']
+        catalog[route['route_ref']] = dict(id=route['route_ref'],category='source_routes',local=True,data=record)
+    if release := info.get('step_semantics', {}).get('release_ref'):
+        frame = info['step_semantics']
+        catalog[release] = dict(id=release, category='release_tree', local=True,
+                                data=dict(frame['source'], condition=frame['condition']))
+    for w in info.get('step_semantics', {}).get('writes', ()):
+        if ref := w.get('write_ref'):
+            catalog[ref] = dict(id=ref, category='signal_change', local=True, data={**w, **w['source']})
     lines = []
+    if aliases := candidate.get('aliases'):
+        lines.append('分句命名 ' + '、'.join(f'{key} → {name}' for key, name in aliases.items()))
     # Early batches have row-level references only.
     for phrase, refs in candidate.get('clause_evidence') or [('', candidate['refs'])]:
         if phrase:
@@ -303,7 +325,7 @@ def annotation_evidence_text(info):
     lines = []
     for ref in references:
         record = records.get(ref, {})
-        text = info['description']  # A multi-step source note can contain other branches.
+        text = info.get('wording_review', {}).get('original', info['description'])  # A multi-step source note can contain other branches.
         lines.append(f'起始步原注「{text}」' + _location(record, ref))
     note = info.get('dispatch_annotation', {})
     if note.get('mode') == 'condition':
@@ -317,6 +339,8 @@ def annotation_evidence_text(info):
 
 def semantic_evidence(info):
     lines = []
+    if review := info.get('wording_review'):
+        lines.append(review['reason'] + '。原注「' + review['original'] + '」')
     if candidates := info.get('semantic_candidates'):
         lines.append('起始步描述对应的候选写点 ' + '、'.join(candidates))
     p = info.get('branch_semantic')

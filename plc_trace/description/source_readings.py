@@ -147,9 +147,11 @@ def routing_description(edges, channel, step):
         if len(unique) != 1:
             break
         selectors.append((edge.end, unique[0]))
-    if len(selectors) == len(edges) == len({e.end for e in edges}) and len(edges) <= 8:
+    if len(selectors) != len(edges) or len({e.end for e in edges}) != len(edges) or len(edges) > 8:
+        selectors = []
+    if selectors:
         summary = '按出口条件分流，' + '，'.join(f'步{end}需{signal}' for end, signal in sorted(selectors))
-    return dict(rule='source_routes', text=summary,
+    return dict(rule='source_routes', text=summary, symbols=symbols, selectors=sorted(selectors),
                 basis='同一起始步在同一程序体内有不同的条件写点', routes=refs,
                 source=source_location(edges[0].site))
 

@@ -17,6 +17,7 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 from plc_trace.analysis.step_duty import DUTY_SCHEMA, KINDS, Duty, exit_duty, unassigned
+from plc_trace.description.step_semantics import evidence_lines
 from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
 from plc_trace.output.process_stages import read_stages, stage_rows, write_sheets
@@ -91,6 +92,17 @@ def _details(book, original, start, end, heading, text):
         back.hyperlink = Hyperlink(ref=back.coordinate,
                                    location=f'{quote_sheetname(original.parent.title)}!{original.coordinate}')
         sheet.row_dimensions[row].height = min(409, max(20, 15 * height + 5))
+    # openpyxl silently cuts a long cell mid-expression. Keep complete lines
+    # and an explicit pointer on the main sheet. The linked rows hold all text.
+    if heading == '证据链' and len(text.encode('utf-16-le')) > 2 * 32767:
+        header = []
+        for line in text.splitlines()[:8]:
+            if len(line) > 500:
+                break
+            header.append(line)
+        header.append(f'完整证据链见「文本详情」第 {first} 至 {sheet.max_row} 行（点击查看）')
+        original.value = '\n'.join(header)
+        original.data_type = 's'
     original.hyperlink = Hyperlink(ref=original.coordinate, location=f'{quote_sheetname(sheet.title)}!E{first}',
                                    tooltip='查看完整文本及证据')
     font = copy(original.font)
@@ -188,6 +200,7 @@ def _evidence(pair, desc, info, audits):
         if path := info.get('candidate_path'):
             steps = [path[0]['from'], *(edge['to'] for edge in path)]
             parts.append('源码候选路径（中间步未经本次采样确认） ' + ' → '.join(map(str, steps)))
+    parts.extend(evidence_lines(info.get('step_semantics')))
     if variables := desc.get('动作变量') or pair.get('动作变量'):
         parts.append('源码动作变量（引用） ' + variables)
     detail = desc.get('证据')
@@ -563,6 +576,7 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
             kind = phase['kind']
             note = timing_note(plan, phase)
             chain = f"阶段 {phase['id']}\n{phase_evidence(plan, phase)}\n有效计时 {phase['timed']} 次。{note}"
+            chain = '\n'.join([chain, *evidence_lines(info.get('step_semantics'), kind)])
             yield {'动作': kind, '动作描述': phase['description'], '描述来源': '源码逻辑+HMI' if phase.get('hmi') else '源码逻辑',
                    '时长（ms）': phase['median_ms'], '开始标签': phase['capture_start'], '结束标签': phase['capture_end'],
                    '等待位标识（1：等待步）': 1 if kind == '等待' else None, '证据链': chain,

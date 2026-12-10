@@ -7,6 +7,7 @@ from pathlib import Path
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.branch_semantics import audit_writes
 from plc_trace.analysis.external_tasks import shared_task_reading
+from plc_trace.description.description_review import prepare_descriptions
 from plc_trace.description.source_readings import outlet_description, routing_description
 from plc_trace.description.branch_readings import branch_reading, common_reading
 from plc_trace.trace.branch_visits import BranchVisits, route_difference
@@ -445,7 +446,6 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
         rows.append(row)
     rows.sort(key=lambda r: (r['控制器'].casefold(), int(r['开始标签'].rsplit('=', 1)[1]),
                              int(r['结束标签'].rsplit('=', 1)[1]), r['分支ID']))
-    dump_rows(run / BRANCH_FILE, [*PAIR_FIELDS, *BRANCH_FIELDS], rows)
     comparison = []
     origins = []
     start_steps, observation_readings = {}, {}
@@ -575,6 +575,9 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     branch_audit = audit_writes(cached['writes'], profiles, evidence)
     (run / 'trace_branch_semantics.json').write_text(json.dumps(
         dict(schema=1, writes=branch_audit), ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    prepare_descriptions(cached, source_index, index, evidence, start_steps, observation_readings, rows,
+                         observation_display_rows(comparison))
+    dump_rows(run / BRANCH_FILE, [*PAIR_FIELDS, *BRANCH_FIELDS], rows)
     save_step_kinds(run, cached['step_kinds'], [*rows, *comparison])
     (run / EVIDENCE_FILE).write_text(json.dumps({'schema': 4, 'branches': evidence, 'start_steps': start_steps, 'observation_descriptions': observation_readings,
                                                 'candidates': links, 'observations': origins},

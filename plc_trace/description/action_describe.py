@@ -308,7 +308,7 @@ def cmd_a(run):
             })
         fields = _A_FIELDS + (['分支ID', '描述ID'] if branch_mode else [])
         pd.DataFrame(rows, columns=fields).to_csv(p, index=False, encoding='utf-8-sig')
-        print(f"Trace A档: {sum(bool(r['A档描述']) for r in rows)}/{len(rows)}行有对齐源码注释")
+        print(f"Trace A档: {sum(bool(r['A档描述']) for r in rows)}/{len(rows)}行通过注释或源码逻辑核对")
         return p
 
     wb = load_wb()
@@ -369,8 +369,7 @@ def cmd_build(run, batch_size=40):
     run = str(process_directory(run))
     p = os.path.join(run, 'action_desc_a.csv')
     df = pd.read_csv(p, dtype=str, encoding='utf-8-sig', keep_default_na=False)
-    # v9.21: only build B-tier batches for rows where A-tier description is empty
-    # (i.e. no step comment was found).  Rows with step comments keep their A-tier desc.
+    # Includes original titles which failed the source wording review.
     df = df[df['A档描述'].fillna('').str.strip() == ''].reset_index(drop=True)
     outdir = Path(run) / 'batches_desc'
     outdir.mkdir(exist_ok=True)
@@ -485,7 +484,14 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
                 '如有branch_semantic，结合本写点的指令使能、互斥旁路与放行条件组织表述。'
                 '其他动作提交{subject, action, source_ref, subject_symbol, evidence_refs}。'
                 'source_ref指向本步指令效果、控制条件或注释。证据有subjects时，从同一项选择完整symbol作为subject_symbol。'
-                '引用step_condition时填写condition_use为wait或check，action填写具体条件，程序会加上等待或判断。'
+                '核对step_semantics中的本步指令、反馈、读写条件、对端来源及未决项。observations只作实测背景，不能推断信号发生顺序或分摊时长。'
+                '存在required_release时必须提交一次{release_ref: required_release, names: {完整操作数: 中文工艺名}}，配合必需动作锚点。'
+                '多路或并联条件优先引用step_semantics.release_ref。names可省略，只能给本条件及latch.target命名，不含动作、条件、极性或比较关系。'
+                'routing提供共同选路依据，可单独提交{route_ref: routing.route_ref, names: {符号: 工艺名}}，不能据此选择实际出口。'
+                '同极性串联触点可只填release_ref与group_name。过长的串联条件可另以focus列出核对重点的完整符号，整组并联条件一并保留。'
+                '本步线圈写入可单独提交{write_ref: step_semantics.writes中的write_ref, name: 对象名}，按源码渲染置位或复位。'
+                '原注仅作命名线索，逐个核实对象，不能据此断言完成或等待。缺乏命名依据时保留原符号。'
+                '单个必要触点可引用step_condition，填写condition_use为wait或check，省略action和target，程序根据触点极性渲染。'
                 '所选对象带numeric_predicate时只填subject、source_ref、subject_symbol和condition_use，省略action和target，由程序渲染源码数值判据。'
                 'source_write写入保留对象、值和门控。定位命令、结果写入和反馈判断分别描述，避免把条件说成执行动作。'
                 '如引用本步注释且其中明确包含对象和动作，可省略subject_symbol。'
@@ -501,7 +507,7 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
             payload['task'] += '结果原样回传本批次 run_id 和 batch_id。'
         path = outdir / f'batch_{count:03d}.input.json'
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
-    print(f'Trace B档: 全部{len(rows)}行缺注释状态对进入上下文描述，{count}批')
+    print(f'Trace B档: 全部{len(rows)}项按本轮源码证据复核描述，{count}批')
     return count
 
 
@@ -632,7 +638,7 @@ def _validate_trace(run, a, evidence, allowed, stats):
             counts['a_sourced'] += 1
             counts['unresolved_rows'] -= 1
         wait, wait_ref = waiting_role(info, row['开始标签'], candidate, results.get(key))
-        if candidate and (profile := info.get('branch_semantic')):
+        if candidate and not candidate.get('uses_release') and (profile := info.get('branch_semantic')):
             note = branch_reading(profile, desc, inferred=True)
             cited_subjects = {clause['subject_symbol'].casefold() for clause in (results[key].get('actions') or ())
                               if isinstance(clause, dict) and clause.get('subject_symbol')}

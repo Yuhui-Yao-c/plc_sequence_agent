@@ -11,6 +11,9 @@ from pathlib import Path
 
 from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.boundary_logic import IDENT, symbol as normalize_symbol
+from plc_trace.description.condition_language import (
+    contact_issue, name_issue, release_phrase, route_phrase, single_contact, write_phrase,
+)
 from plc_trace.description.dispatch_annotations import branch_selectors as _branch_selectors
 from plc_trace.trace.trace_call_evidence import action_details, action_specs, named_arguments
 from plc_trace.trace.trace_source_evidence import _comment_text
@@ -416,7 +419,7 @@ def _ground_clause(clause, subject, action, target, catalog, reserved, observed)
     if category in ('bound_write', 'timer_alarm'):
         parent = catalog[data['call_ref']] if category == 'bound_write' else None
     elif category == 'direct_control' and data.get('guard_complete'):
-        pass
+        return '控制条件须引用step_condition或完整放行条件', []
     elif category == 'branch_selector':
         if clause.get('condition_use') != 'check' or action or target:
             return '分支选择信号仅支持判断，省略action和target以保留未知出口', []
@@ -435,19 +438,34 @@ def _ground_clause(clause, subject, action, target, catalog, reserved, observed)
     actual = clause.get('subject_symbol', '')
     if not isinstance(actual, str):
         return 'subject_symbol须为引用证据中的完整PLC对象或条件符号', []
+    if category in ('step_condition', 'branch_selector') and (issue := name_issue(subject)):
+        return issue, []
+    if actual.strip() and normalize_symbol(actual).casefold() not in bound:
+        return 'subject_symbol与所引用的本步对象或条件不匹配', []
     numeric = category == 'step_condition' and _numeric_predicate(data, actual)
     if numeric:
         if action or target:
             return '该条件的数值判据由源码渲染，请省略action和target', []
+    elif category == 'step_condition':
+        if 'guard' in fact.get('truncated_fields', ()):
+            return '条件已截断，不能从片段推断极性', []
+        if issue := contact_issue(data, actual, action, target):
+            return issue, []
     elif category != 'branch_selector' and (not action or subject == action):
         return '分句须分别填写具体对象和动作', []
     if not subject:
         return '分句须填写具体对象', []
-    if actual.strip():
-        if normalize_symbol(actual).casefold() not in bound:
-            return 'subject_symbol与所引用的本步对象或条件不匹配', []
-    elif not comment or subject not in comment or action not in comment:
+    if not actual.strip() and (not comment or subject not in comment or action not in comment):
         return '分句须绑定本步对象或条件符号，或引用包含该对象和动作的本步注释', []
+    if category == 'current_command':
+        op = data.get('command', '').casefold()
+        verb = {'coil_set':'置位', 'coil_reset':'复位'}.get(op)
+        if verb and (action != verb or target or name_issue(subject)):
+            return '线圈置位或复位必须与本步写入指令一致', []
+        if op in ('move_write','st_assignment','st_write','expression_write') and data.get('write_value'):
+            if action not in ('写入','赋值为','置为') or target != str(data['write_value']):
+                return '赋值目标和写入值必须与本步指令一致', []
+            return '', [ref]
     parameter = clause.get('target_parameter', '')
     if not isinstance(parameter, str) or (target and not _target_supported(target, parameter.strip(), arguments, comment)):
         return f'目标“{target}”缺少本步注释或调用实参支持', []
@@ -489,6 +507,10 @@ def _validate_action_clauses(result, context):
     reserved.update(item['id'] for item in catalog.values() if item['category'] == 'bound_write'
                     and (item['data']['call_ref'], item['data']['actual'].casefold()) in anchored)
     used, refs, phrases, clause_evidence = set(), [], [], []
+    frame = context.get('step_semantics', {})
+    uses_release = False
+    writes = {w['write_ref']:w for w in frame.get('writes', ()) if w.get('write_ref')}
+    aliases = {}
     for clause in actions:
         if not isinstance(clause, dict):
             return None, '动作分句须为JSON对象'
@@ -497,7 +519,44 @@ def _validate_action_clauses(result, context):
             return None, '动作分句须引用本行证据包中的有效证据ID'
         first_ref = len(refs)
         anchor = clause.get('action_ref')
-        if anchor is not None:
+        if 'route_ref' in clause:
+            route = context.get('routing')
+            if not route or clause['route_ref'] != route['route_ref'] or len(actions) != 1 or context.get('required_release'):
+                return None, '分流引用只适用于本起始步的共同选路说明'
+            phrase, issue = route_phrase(route, clause)
+            if issue:
+                return None, issue
+            aliases.update(clause.get('names', {}))
+            refs.append(route['route_ref'])
+            phrases.append(phrase)
+        elif 'write_ref' in clause:
+            ref = clause['write_ref']
+            if not isinstance(ref, str) or ref not in writes or ref in refs:
+                return None, '请引用本写点的唯一写入证据'
+            phrase, issue = write_phrase(writes[ref], clause)
+            if issue:
+                return None, issue
+            phrases.append(phrase)
+            refs.append(ref)
+            if clause.get('name'):
+                tag = writes[ref]['target']
+                if aliases.get(tag, clause['name']) != clause['name']:
+                    return None, '同一证据对象有不同名称'
+                aliases[tag] = clause['name']
+        elif 'release_ref' in clause:
+            release = clause['release_ref']
+            if not release or release != frame.get('release_ref') or uses_release:
+                return None, '请引用本出口唯一且未重复的release_ref'
+            phrase, issue = release_phrase(frame, clause)
+            if issue:
+                return None, issue
+            if any(k in aliases and aliases[k] != v for k,v in clause.get('names', {}).items()):
+                return None, '同一证据对象有不同名称'
+            aliases.update(clause.get('names', {}))
+            uses_release = True
+            phrases.append(phrase)
+            refs.append(release)
+        elif anchor is not None:
             if not isinstance(anchor, str) or anchor not in required or anchor in used:
                 return None, 'action_ref须为本行未重复的动作锚点'
             used.add(anchor)
@@ -507,6 +566,8 @@ def _validate_action_clauses(result, context):
             if data['label_ref']:
                 refs.append(data['label_ref'])
         else:
+            if context.get('required_release'):
+                return None, '本写点需要按完整放行条件复核，不能用自由分句代替'
             values = [clause.get(key, '') for key in ('subject', 'action', 'target')]
             if any(not isinstance(v, str) or len(v) > 80 or '\n' in v or '\r' in v for v in values):
                 return None, '对象、动作、目标字段须为单行短语'
@@ -528,10 +589,16 @@ def _validate_action_clauses(result, context):
                     subject = choice.get('label') or subject
                     predicate = ' 且 '.join(term['operator'] + term['value'] for term in terms)
                     action = ('是否满足 ' if clause['condition_use'] == 'check' else '满足 ') + predicate
+                else:
+                    high = single_contact(fact['data'], clause['subject_symbol'])
+                    positive = '稳定' if action == '稳定' else '置位'
+                    action = ('是否' if clause['condition_use'] == 'check' else '') + (positive if high else '未置位')
                 subject = _CONDITION_USES[clause['condition_use']] + subject
             phrases.append(subject + action + target)
         refs.extend(item['id'] for item in selected)
         clause_evidence.append((phrases[-1], list(dict.fromkeys(refs[first_ref:]))))
+    if context.get('required_release') and not uses_release:
+        return None, '遗漏本出口必需的放行条件'
     if missing := required - used:
         labels = [catalog[ref]['data']['object'] for ref in context['required_actions'] if ref in missing]
         return None, '遗漏本步已绑定的动作对象 ' + '、'.join(dict.fromkeys(labels))
@@ -540,10 +607,14 @@ def _validate_action_clauses(result, context):
     # Keep those phrases conditional instead of implying a sequence of moves.
     objects = [catalog[ref]['data']['actual'].casefold() for ref in used]
     prefix = '按分支条件执行，' if len(objects) != len(set(objects)) else ''
-    level = ('同类命名推断' if any(catalog[ref]['category'] == 'naming_analogy' for ref in refs)
+    level = ('同类命名推断' if any(catalog.get(ref, {}).get('category') == 'naming_analogy' for ref in refs)
              else '上下文证据推断')
-    return {'desc': prefix + '，'.join(phrases), 'kind': result['kind'],
-            'refs': list(dict.fromkeys(refs)), 'reasoning': reasoning.strip(),
+    if len({v.strip().casefold() for v in aliases.values()}) != len(aliases):
+        return None, '不同信号不能合并为同一名称'
+    if duty.get('level') == '待核' and (kind in ('等待', '工艺等待') or any(p.startswith(('等待', '等候')) for p in phrases)):
+        return None, '职责待核时不能以等待作为描述结论'
+    return {'desc': prefix + '，'.join(phrases), 'kind': result['kind'], 'uses_release': uses_release,
+            'aliases': aliases, 'refs': list(dict.fromkeys(refs)), 'reasoning': reasoning.strip(),
             'evidence_level': level, 'clause_evidence': clause_evidence}, ''
 
 
