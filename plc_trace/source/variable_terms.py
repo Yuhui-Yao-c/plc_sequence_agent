@@ -1,7 +1,7 @@
 """Scoped PLC declarations for wording only. Never used to prove an operation or a duty."""
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from plc_trace.analysis.boundary_logic import symbol
@@ -165,6 +165,7 @@ def _array_notes(node, raw, site, elements, issues):
 # inferred here. A second assignment, even one without a label, is a conflict.
 _ASSIGN = re.compile(r'^\s*(\w+(?:\.\w+)*)\s*:=\s*(\w+(?:\.\w+)*)\s*;\s*(?://(.*))?$', re.I)
 _IO = re.compile(r'[XY]\d+', re.I)
+_WRITE = re.compile(r'(?<![\w.])(\w+(?:\.\w+)*)\s*:=')
 
 
 class TermIndex:
@@ -172,6 +173,8 @@ class TermIndex:
         self.sites = []
         self.issues = []
         self.io = defaultdict(list)
+        self.links = defaultdict(list)
+        self.writes = Counter()
 
     def add_variable(self, node, raw):
         location = _location(node)
@@ -198,18 +201,35 @@ class TermIndex:
                 continue
             # For large libxml documents a text node can report the end line.
             # Store the enclosing element and the offset in the ST fragment separately.
+            owner = next((p.get('name', '') for p in part.iterancestors()
+                          if _tag(p) in ('pou', 'program', 'functionblock', 'function')), '')
             for offset, text in enumerate(code.split('\n'), 1):
-                if ':=' not in text or not (m := _ASSIGN.fullmatch(text)):
+                if ':=' not in text:
+                    continue
+                # Inline and conditional writes can also invalidate a one-to-one link.
+                self.writes.update(m[1].casefold() for m in _WRITE.finditer(text.partition('//')[0]))
+                if not (m := _ASSIGN.fullmatch(text)):
                     continue
                 write, read, label = m.groups()
+                location = dict(line=part.getparent().sourceline, st_line=offset,
+                                owner=owner, text=(label or '').strip())
                 if _IO.fullmatch(write) and write[0].upper() == 'Y' and '.' in read:
                     pin, address = read, write
                 elif _IO.fullmatch(read) and read[0].upper() == 'X' and '.' in write:
                     pin, address = write, read
+                elif '.' not in write and '.' in read:
+                    # Keep the actual output alias. Its declaration can corroborate
+                    # a device's output role even when it has no numeric Y address.
+                    self.links[read.casefold()].append(dict(location, address=write))
+                    continue
                 else:
                     continue
-                self.io[pin.casefold()].append(dict(line=part.getparent().sourceline, st_line=offset, address=address.upper(), text=(label or '').strip()))
+                self.io[pin.casefold()].append(dict(location, address=address.upper()))
 
     def save(self, path):
-        data = dict(schema='plc-variable-terms/v1', declarations=self.sites, wiring=self.io, issues=self.issues)
+        targets = {k for k in self.io}
+        targets.update(v['address'].casefold() for d in (self.io, self.links) for rows in d.values() for v in rows)
+        data = dict(schema='plc-variable-terms/v1', declarations=self.sites, wiring=self.io,
+                    output_links=self.links, multiple_writes=sorted(k for k in targets if self.writes[k] > 1),
+                    issues=self.issues)
         Path(path).write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')

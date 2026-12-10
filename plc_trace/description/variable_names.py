@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 import re
 
+from plc_trace.description import drive_directions
 from plc_trace.source.variable_terms import TERMS_FILE
 
 _PART = re.compile(r'([^\W\d]\w*)(?:\[(-?\d{1,10})\])?')
+_INDEXED_MEMBER = re.compile(r'([^\W\d]\w*)\[([^\W\d]\w*(?:\[-?\d{1,10}\])?)\](?:\.([^\W\d]\w*))?')
+_INTEGER = re.compile(r'U?(?:S|D|L)?INT', re.I)
 _SPARE = re.compile(r'(?:预留|备用|保留|未使用|空|无|轴|气缸|信号)\s*\d*$', re.I)
-_DIRECTION = r'伸出|缩回|回退|夹紧|松开|张开|上升|下降'
-_PORTS = re.compile(r'(' + _DIRECTION + r')\s*([XY]\d+)', re.I)
 _ROLES = {'axis':'轴', 'servo':'伺服', 'cyl':'气缸', 'cylinder':'气缸', 'robot':'机器人',
           'vacuum':'真空', 'vac':'真空', 'motor':'电机', 'conveyor':'输送', 'camera':'相机',
           'clamp':'夹紧机构', 'gripper':'夹爪', 'lift':'升降', 'ccd':'视觉'}
@@ -18,13 +19,25 @@ _BITS = {'bool', 'bit', 'byte', 'word', 'int', 'uint', 'dint', 'real', 'lreal', 
 
 def _label(raw):
     text = re.sub(r'^(?:(?:FALSE|TRUE)\s+){2}', '', ' '.join(raw.split()))
-    ports = list(_PORTS.finditer(text))
+    ports = list(drive_directions.PORTS.finditer(text))
     if ports:
         text = text[:ports[0].start()].strip(' _-')
     if (len(text) > 46 or not re.search(r'[\u3400-\u9fff]', text) or _SPARE.fullmatch(text)
             or re.search(r'[<>=\[\]{}:：;；，。\n\r]|(?:等待|转步|未置位|^置位|^复位)|\b(?:NOT|AND|OR|XOR)\b', text, re.I)):
         return ''
     return text.replace('_', ' ')
+
+
+def _legend_title(raw):
+    """Select the numeric field's title. Never translate or simplify the actual comparison."""
+    legend = re.fullmatch(r'([^：:]+)[：:]\s*-?\d+\s*[：:=].+', raw)
+    if legend:
+        return _label(legend[1])
+    parts = re.split(r'[,，]', raw)
+    entries = [re.fullmatch(r'\s*(-?\d+)\s*=\s*[\w-]+[（(]([^（）()]+)[）)]\s*', v) for v in parts]
+    if (len(entries) > 1 and all(entries) and len({e[1] for e in entries}) == len(entries)
+            and len({e[2] for e in entries}) == 1 and (name := _label(entries[0][2]))):
+        return name + '状态值'
 
 
 def _term(tag, label, source, *lines):
@@ -48,6 +61,8 @@ class VariableNames:
         self.scoped = defaultdict(list)
         self.examples = defaultdict(list)
         self.wiring = data.get('wiring', {})
+        self.output_links = data.get('output_links', {})
+        self.multiple_writes = set(data.get('multiple_writes', ()))
         self.cache = {}
         self.conflicts = {}
         for site in data['declarations']:
@@ -132,6 +147,60 @@ class VariableNames:
         site, item = self.cache[key]
         return site, dict(item, symbol=tag) if item else None
 
+    def operand(self, tag, scope=''):
+        """A displayed record field needs its owner. Keep dynamic selectors symbolic."""
+        if selector := _INDEXED_MEMBER.fullmatch(tag):
+            return self._indexed_member(tag, *selector.groups(), scope)
+        site, term = self.resolve(tag, scope)
+        if (not term and site and site['kind'] == 'type' and not site.get('array')
+                and _INTEGER.fullmatch(site['type']) and (title := _legend_title(site['text']))):
+            term = _term(tag, title, '声明', site['line'])
+        if not term or term['source'] != '声明' or site['kind'] != 'type':
+            return term
+        parent, sep, _ = tag.rpartition('.')
+        if not sep:
+            return term
+        owner, identity = self.resolve(parent, scope)
+        if not identity or owner['type'].casefold() != site['owner'].casefold():
+            return term
+        return _term(tag, identity['label'] + '的' + term['label'], '实例及成员声明',
+                     *identity['lines'], *term['lines'])
+
+    def _indexed_member(self, tag, table, key, field, scope):
+        # Never use the selector's slot or a sampled value as the table index.
+        array, title = self.resolve(table, scope)
+        index, selector = self.resolve(key, scope)
+        if (not title or not selector or not array.get('array_bounds') or not _INTEGER.fullmatch(index['type'])
+                or (index.get('array') and '[' not in key) or table.casefold() == key.partition('[')[0].casefold()):
+            return
+        source = f"{title['label']}按 {key} 索引，未确定运行时下标"
+        if not field:
+            return _term(tag, selector['label'] + '对应的' + title['label'],
+                         source, *title['lines'], *selector['lines'])
+        members = self.scoped.get(('type', array['type'].casefold(), field.casefold()), ())
+        if len(members) != 1 or members[0].get('array'):
+            return
+        if any(suffix.endswith('.' + field.casefold()) for suffix in array.get('elements', {})):
+            return
+        member, = members
+        label = _label(member['text'])
+        if not label and _INTEGER.fullmatch(member['type']):
+            label = _legend_title(member['text'])
+        if label:
+            return _term(tag, selector['label'] + '对应的' + label, source,
+                         *title['lines'], *selector['lines'], member['line'])
+
+    def instance_number(self, tag, scope):
+        """Only distinguish numbered siblings actually declared in the same owner and type."""
+        site, title = self.resolve(tag, scope)
+        if not title or title['source'] != '声明' or not (m := re.fullmatch(r'(.*?\D)(\d+)', site['name'])):
+            return
+        siblings = [s for s in self.examples.get(_family(site), ())
+                    if s['name'] != site['name'] and _label(s['text']) == title['label']
+                    and re.fullmatch(re.escape(m[1]) + r'\d+', s['name'], re.I)]
+        if siblings:
+            return m[2], [site['line'], *(s['line'] for s in siblings)]
+
     def hint(self, tag, scope=''):
         """Prompt a search, never transfer a sibling's name or infer motion from a signal."""
         site, term = self.resolve(tag, scope)
@@ -165,38 +234,6 @@ class VariableNames:
             if term and term['source'] == '声明':
                 return term
 
-    def direction(self, site, drive):
-        """Require matching arm, unique wiring, declaration addresses and two directional labels."""
-        request, feedback = drive['request'], drive['feedback']
-        bind = drive['binding']
-        arm = request[-1:].upper()
-        if (bind.get('family') != 'valve' or arm not in ('R', 'V') or
-                request.casefold() != (bind['inputs'] + '.Auto_' + arm).casefold() or
-                feedback.casefold() != (bind['outputs'] + '.X' + arm).casefold() or
-                drive['operation'] != f'执行{arm}向指令' or not drive.get('proof')):
-            return
-        decl = _PORTS.findall(site['text'])
-        pins = (bind['inputs'] + '.Sensor_' + arm, bind['outputs'] + '.Y' + arm)
-        lines, labels = [], []
-        for pin in pins:
-            mapping = self.wiring.get(pin.casefold(), ())
-            if len(mapping) != 1:
-                return
-            io = mapping[0]
-            address = io['address']
-            directions = [d for d,a in decl if a.upper() == address]
-            text = io['text']
-            stated = re.match(r'^[XY]\d+', text, re.I)
-            if len(directions) != 1 or not stated or stated[0].upper() != address:
-                return
-            direction = re.search('(' + _DIRECTION + ')$', text)
-            if not direction or text[stated.end():direction.start()].strip() != _label(site['text']):
-                return
-            labels.extend([directions[0].replace('回退','缩回'), direction[0].replace('回退','缩回')])
-            lines.append(f"{io['line']}·ST第{io['st_line']}行 {address}")
-        if len(set(labels)) == 1:
-            return _term(request, labels[0], '声明与输入输出接线一致', site['line'], *lines)
-
     def _mapped_role(self, drive, program):
         """Use a shared terminal array title, never a possibly copied per-slot equipment name."""
         proofs = drive.get('proof', ())
@@ -218,17 +255,31 @@ class VariableNames:
         return _term(drive['binding']['instance'], f"{item['label']}（通道{suffix[:-1]}）",
                      f"请求与反馈共同映射至{root}，取数组总注释", *item['lines'], *lines)
 
-    def drive(self, drive):
+    def drive(self, drive, issues=None):
         """Resolve the bound inputs/outputs. The FB instance subscript is not a binding."""
         bind = drive['binding']
         inp, out = bind['inputs'], bind['outputs']
         program = bind.get('scope', '').rsplit('::', 1)[0]
         left, right = inp.rpartition('.')[0], out.rpartition('.')[0]
-        if left and left == right and inp != out and bind.get('family') == 'valve':
-            site, term = self.resolve(left, program)
-            if term and term['source'] == '声明' and _PORTS.search(site['text']):
-                direction = self.direction(site, drive)
-                return term, direction
+        if (left and left.casefold() == right.casefold() and inp.casefold() != out.casefold()
+                and bind.get('family') in ('valve', 'clamp')):
+            if bind['family'] == 'clamp':
+                result, reason = drive_directions.compound(self, drive, program)
+                if result:
+                    return result
+                term, direction = None, None
+            else:
+                site, term = self.resolve(left, program)
+                if term and term['source'] == '声明':
+                    noun = re.sub(r'(?:\s+|_)[XY]\d+(?:/[XY]\d+)*$', '', term['label'], flags=re.I)
+                    direction, reason = drive_directions.valve(self, site, noun, drive)
+                    if not drive_directions.PORTS.search(site['text']):
+                        term = None
+                else:
+                    term, direction, reason = None, None, '机构声明缺失或有歧义'
+            if issues is not None and reason:
+                issues.append(f"{drive['request']} 保留端口代号，{reason}")
+            return term, direction
         a, b = (self.resolve(tag, program)[1] for tag in (inp, out))
         if (a and b and a['label'] == b['label'] and '数组总注释' not in (a['source'], b['source'])
                 and drive['request'].casefold().startswith(inp.casefold() + '.')

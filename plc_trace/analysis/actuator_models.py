@@ -88,14 +88,21 @@ def motion_wrapper(unit, types):
     return indirect.casefold(), outward.casefold(), command, reply, block.sourceline
 
 
+# Shared by recognition and wording. These edges are usable only after
+# compound_clamp has proved the whole relation in the local FB body.
+COMPOUND_OUTPUTS = {
+    'in.clamp_auto_r': 'out.openingmovement', 'in.clamp_auto_v': 'out.actioninitiation',
+    'in.press_auto_r': 'out.output1', 'in.press_auto_v': 'out.output0',
+}
+
+
 def compound_clamp(unit):
     """Recognize a dual clamp/press controller by its two pairs of powered outputs."""
     formals = interface(unit)
     if (formals.get('in', {}).get('direction') not in ('inputVars', 'inOutVars') or
             formals.get('out', {}).get('direction') not in ('inOutVars', 'outputVars')):
         return False
-    drives = {'in.clamp_auto_r': 'out.openingmovement', 'in.clamp_auto_v': 'out.actioninitiation',
-              'in.press_auto_r': 'out.output1', 'in.press_auto_v': 'out.output0'}
+    drives = COMPOUND_OUTPUTS
     proved = set()
     for body in _bodies(unit):
         if tag(body) != 'ST' or 'clamp_auto_' not in text(body).casefold():
