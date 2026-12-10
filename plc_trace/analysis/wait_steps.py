@@ -21,6 +21,8 @@ from plc_trace.analysis.operator_routes import operator_bit, production_route, s
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.retained_signals import RetainedSignals
+from plc_trace.analysis.state_checks import record_check
+from plc_trace.analysis.handshake_paths import publication_reading
 from plc_trace.analysis.step_duty import DEVICE, DUTY_SCHEMA, Duty, exit_duty, start_duty
 from plc_trace.analysis.duty_evidence import complementary_bypass, source_responsibility
 from plc_trace.analysis.step_phases import source_plan
@@ -147,6 +149,8 @@ class WaitIndex:
         self.selector_uses = defaultdict(set)
         self.dispatch_enables = defaultdict(set)
         self.protocols = {}
+        successful = {(e.channel, e.start, e.site['source_id']):e for e in self.index.writes.values()
+                      if e.site.get('source_id') and e.complete and not e.site.get('binding')}
         for edge in self.index.writes.values():
             gate = self.bound(edge.site, edge.channel, use_selector=True)
             gate = factor(substitute(gate, self.channels.get(edge.channel, edge.channel), edge.start))
@@ -184,13 +188,16 @@ class WaitIndex:
                 target = site['target']
                 if is_write:
                     role = 'signal_write'
+                success = successful.get((key, site['step'], site.get('success_of')))
+                after = ({'after_exit': success.id} if success and same_block(site, success.site)
+                         and site['network'] == success.site['network'] else {})
                 if is_write and fixed_path(target):
                     target = self.address(target, site)
                     self.writers[target.casefold()].append(dict(controller=candidate.name, step=site['step'],
                         operation=command, value=site.get('value', level), level=level, comment=site.get('comment', ''),
                         **({'wired_exits': site['wired_exits']} if site.get('wired_exits') else {}),
-                        source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
-                effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site))
+                        source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete')), **after))
+                effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site), **after)
                 if not is_write and command.casefold() in self.contracts.definitions:
                     bindings = self.contracts.request_bindings(site, lambda n: self.address(n, site))
                     if bindings:
@@ -216,6 +223,7 @@ class WaitIndex:
             verify_members(self, enabled_on_exit)
         self.releases.bind(self)
         self.external_tasks = ExternalTasks(self)
+        self.retained.link_paths(self)
         self.feedback_writers = defaultdict(dict)
         def register(site, gate):
             source = location(site)
@@ -609,6 +617,8 @@ class WaitIndex:
                             report['reading']['wording_refs'] = [dict(text=note, line=edge.site['source_line'], source='本写点网段')]
                         report['review_reasons'] = [r for r in report['review_reasons'] if r != 'incomplete_guard']
             structure, structural = structural_reading(self, edge, gate, effects, common)
+            if structural and structural['rule'] == 'signal_handoff' and report['classification'] != 'wait':
+                structural = publication_reading(self, edge, gate, effects, common) or structural
             if (structural and structural['rule'] in ('dispatch_only', 'signal_handoff', 'publish_permission', 'cursor_advance')
                     and report['classification'] == 'wait'):
                 # An established peer/timer release carries stronger evidence than
@@ -620,6 +630,16 @@ class WaitIndex:
             if not report.get('phase_plan', {}).get('phases'):
                 fact = (structural if structural and structural['rule'] == 'cursor_advance'
                         else outlet_reading(self, edge, gate, roles, effects, common, note, has_action))
+                if not fact and report['classification'] == 'review' and not structural:
+                    fact = (self.retained.acknowledgements.get(edge.id)
+                            or publication_reading(self, edge, gate, effects, common))
+                    if fact:
+                        report['evidence'].append(fact['rule'])
+                        if path := fact.get('handshake'):
+                            peers.add(path['peer']['writer']['controller'])
+                            for role in roles:
+                                if role['condition'] == path['normal']:
+                                    role.update(role='handshake', handshake_peers=[path['peer']['writer']['controller']])
                 fact = fact or structural
                 if fact:
                     report['reading'] = fact
@@ -717,6 +737,13 @@ class WaitIndex:
                 duty = replace(duty, review=duty.review.replace('门控在入步时是否已满足待核', reason))
                 report['review_reasons'] = ['unresolved_duty_evidence' if r == 'wait_or_entry_check_undetermined'
                                             else r for r in report['review_reasons']]
+            check = None
+            if duty.flow_default and duty.level == '待核' and not report.get('reading'):
+                check = record_check(self, edge, gate, effects, common)
+                if check:
+                    duty = replace(duty, basis=check['basis'], rule=check['rule'],
+                                   review='正常生产时是否需等待状态变化待核')
+                    report['evidence'].append(check['rule'])
             if duty.level in ('暂定', '待核'):
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
@@ -732,7 +759,7 @@ class WaitIndex:
             else:
                 display = structural_wording(self, edge, note, report.get('reading'))
             display = (drive_reading(edge, gate, matched, report['duty']) or display
-                       or retained or pending_peer_reading(self, edge, gate, report))
+                       or check or retained or pending_peer_reading(self, edge, gate, report))
             if overwritten:
                 names = '、'.join(dict.fromkeys(c['request'] for c in overwritten))
                 keep = drive_reading(edge, gate, retained_commands, report['duty'])

@@ -221,6 +221,15 @@ def cursor_advance(index, edge, gate):
     return dict(rule='cursor_advance', kind='其它', text=f'直接转至{edge.end}步', basis=basis, **detail)
 
 
+def shared_dispatch_keys(index, edge, common):
+    dispatch = dispatch_keys(index, edge, common)
+    # A pre-selector contact also used by another step as its whole dispatch
+    # enable is structural evidence for accounting, including after an unknown entry.
+    prefix = index.bound(dict(edge.site, guard=edge.site.get('selector_enable') or 'TRUE'), edge.channel)
+    dispatch.update(key for key in required(prefix) if index.selector_uses.get((edge.body, key), set()) - {edge.start})
+    return dispatch
+
+
 def structural_reading(index, edge, gate, effects, common):
     """Return observations separately from a business classification supported by them."""
     state = edge.channel, edge.start
@@ -268,11 +277,7 @@ def structural_reading(index, edge, gate, effects, common):
         return structure, None
     if not effects and not structure and (advance := cursor_advance(index, edge, gate)):
         return structure, advance
-    dispatch = dispatch_keys(index, edge, common)
-    # A pre-selector contact also used by another step as its whole dispatch
-    # enable is structural evidence for accounting, including after an unknown entry.
-    prefix = index.bound(dict(edge.site, guard=edge.site.get('selector_enable') or 'TRUE'), edge.channel)
-    dispatch.update(key for key in required(prefix) if index.selector_uses.get((edge.body, key), set()) - {edge.start})
+    dispatch = shared_dispatch_keys(index, edge, common)
     contacts = [atom for term in terms(gate, 'and') if term.key() not in dispatch for atom in leaves(term)]
     writes = [(site, control, data) for site, control, data in effects if data['role'] != 'timer']
     literal_writes = any(data['kind'] not in ('coil_set', 'coil_reset') for _, _, data in writes)

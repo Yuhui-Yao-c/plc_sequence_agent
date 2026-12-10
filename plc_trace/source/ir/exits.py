@@ -255,7 +255,8 @@ def exit_facts(index, edge, report):
                 competing_stores=report.get('competing_stores', []), write_competition=competition,
                 inspect_signals=inspect, retained_signals=retained, timed_inputs=delays,
                 release_checks=index.retained.by_request.get(edge.id, []),
-                writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'])
+                writes=[dict(target=e['target'], operation=e['kind'], guard=e['guard'], source=e['source'],
+                             **({'after_exit':e['after_exit']} if e.get('after_exit') else {}))
                         for e in report['compatible_effects'] if e['role']=='signal_write'],
                 phases=[dict(kind=p['kind'], start=p.get('start'), end=p.get('end'))
                         for p in plan.get('phases',())],

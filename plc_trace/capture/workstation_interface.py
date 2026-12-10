@@ -117,12 +117,62 @@ def _operating_start(row, candidate, scan):
     return None
 
 
+def _terminal_forks(rows):
+    """Find array slots that only implement a shared startup/return fork.
+
+    Compare the concrete writes and post-write coils to sibling slots with a
+    separate sequence. A family declaration alone cannot supply that sequence.
+    Keep every candidate for the normal scope review, including the witnesses.
+    """
+    witnesses = defaultdict(dict)
+    single = {}
+    for row in rows:
+        bank = array_storage(row)
+        if not bank:
+            continue
+        slot = row['identity'][len(bank[0]):]
+        networks = defaultdict(list)
+        for write in row['transitions']:
+            if write.get('network') and not write.get('binding') and write.get('guard_complete'):
+                networks[write['program'], write['scope'], write['network'], write['from']].append(write)
+        for (program, scope, network, start), group in networks.items():
+            if len(group) < 2 or len({w['to'] for w in group}) != len(group):
+                continue
+            flags = [x for x in row['effects'] if x['scope'] == scope and x['step'] == start
+                     and x.get('network') == network]
+            if (not flags or {x['kind'] for x in flags} != {'coil_set', 'coil_reset'}
+                    or any(not x['target'].casefold().endswith(slot) or len(x.get('wired_exits', ())) != 1
+                           for x in flags)
+                    or len({x['wired_exits'][0] for x in flags}) != 1):
+                continue
+            signature = (bank, start, tuple(sorted(w['to'] for w in group)),
+                         tuple(sorted((x['kind'], x['target'].casefold()[:-len(slot)]) for x in flags)))
+            proof = dict(name=row['name'], writes=[w['id'] for w in group], flags=[x['id'] for x in flags],
+                         scope=scope, lines=[w['source_line'] for w in group])
+            other_writes = {w['id'] for w in row['transitions'] if w['scope'] != scope}
+            if (row['sequence_witness'] and row['sequence_witness']['basis']
+                    and set(row['sequence_witness']['basis']) <= other_writes):
+                witnesses[signature][program] = proof
+            elif (not row['sequence_witness'] and len(group) == len(row['transitions'])
+                  and len(flags) == len(row['effects']) and not row['control_links']
+                  and not any(row.get(k) for k in ('dispatch_writes', 'entry_writes', 'other_outputs'))):
+                single[row['identity']] = (program, signature, proof)
+    for key, (program, signature, proof) in single.items():
+        peers = [value for owner, value in witnesses[signature].items() if owner != program]
+        if len(peers) >= 2:
+            yield key, dict(proof, kind='shared_entry_only', examples=peers[:2],
+                            reason='只定位到同组通道共用的起始分流和写步后置复位。同组其它实例另有生产步链，本实例缺独立生产步链，保留用途复核。')
+
+
 class WorkstationInterfaces:
     def __init__(self, rows, scan, candidates=None):
         self.fields = scan.fb_fields
         declared = [r for r in rows if r['eligibility'] in ('scope_required', 'single_write', 'distributed_write')
                     and _declared_chart(r, self.fields)]
-        self.operating_starts = {}
+        self.operating_starts = dict(_terminal_forks(declared))
+        for row in declared:
+            if hint := self.operating_starts.get(row['identity']):
+                row['scope_hint'] = hint
         if candidates is not None:
             for row in declared:
                 if proof := _operating_start(row, candidates[row['identity']], scan):
@@ -171,7 +221,8 @@ class WorkstationInterfaces:
         # A mixed project can also contain a separately implemented production
         # operation. Keep the same source-backed stages used by the omission review.
         return self.channels | {r['identity'] for r in rows if r['eligibility'] == 'scope_required'
-                                and r['identity'] not in self.channels and action_obligation(r)
+                                and r['identity'] not in self.channels and r['identity'] not in self.operating_starts
+                                and action_obligation(r)
                                 and not self.equipment_cycle(r) and not self.separate_service_section(r)}
 
     def separate_service_section(self, row):

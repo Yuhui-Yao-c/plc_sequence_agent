@@ -516,6 +516,7 @@ def scope_index(inventory):
                 parents[link['parent']][link['kind']].append(link['id'])
         yield {'name': row['name'], 'family': row['family'], 'eligibility': row['eligibility'], 'declarations': row['declarations'],
                **({'parent_links': dict(parents)} if parents else {}),
+               **({'scope_hint': row['scope_hint']} if row.get('scope_hint') else {}),
                'type_issue': row['type_issue'], 'sequence_witness': row['sequence_witness'],
                'scheduled_writers': row.get('scheduled_writers', {}), 'evidence': examples,
                **({'activation': row['activation']} if 'activation' in row else {})}

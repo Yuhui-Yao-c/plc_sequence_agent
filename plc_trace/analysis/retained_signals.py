@@ -9,6 +9,8 @@ from plc_trace.analysis.boundary_logic import Expr, combine, compatible, negate
 from plc_trace.analysis.branch_semantics import position, same_block
 from plc_trace.analysis.feedback_successor import implies_at
 from plc_trace.analysis.command_flow import watched_banks
+from plc_trace.analysis.handshake_paths import acknowledgement, return_reading
+from plc_trace.analysis.state_checks import groups
 from plc_trace.analysis.wait_conditions import bool_test, leaves, replace_atoms, required
 from plc_trace.capture.step_discovery import fixed_path
 from plc_trace.source.ir.storage import Storage
@@ -140,6 +142,9 @@ class RetainedSignals:
         self.storage = Storage()
         self.by_exit = defaultdict(list)
         self.by_request = defaultdict(list)
+        self.pending = []
+        self.acknowledgements = {}
+        self.publications = defaultdict(list)
 
     def build(self, root, index):
         requests = defaultdict(list)
@@ -148,22 +153,53 @@ class RetainedSignals:
             for writer in entries:
                 if writer['level'] is not None:
                     requests[writer['controller'].casefold(), tag, not writer['level']].append(writer)
+        alternatives = []
         for edge in index.index.writes.values():
-            for atom in required(index.guards[edge.id]).values():
+            gate = index.guards[edge.id]
+            for atom in required(gate).values():
                 test = bool_test(atom)
                 if test and fixed_path(test[0]) and (edge.channel, test[0].casefold(), test[1]) in requests:
                     queries.append((edge, *test))
+            # Don't turn an OR operand into a necessary condition for the
+            # established must-analysis. Inspect it on its own path instead.
+            for branch in gate.args if gate.kind == 'and' else (gate,):
+                if branch.kind != 'or' or len(branch.args) != 2:
+                    continue
+                for arm, other in (branch.args, branch.args[::-1]):
+                    test, bypass = bool_test(arm), bool_test(other)
+                    if (test and bypass and fixed_path(test[0]) and fixed_path(bypass[0])
+                            and (edge.channel, test[0].casefold(), test[1]) in requests):
+                        alternatives.append((edge, *test, other))
         contacts = {t[0].casefold() for gate in index.guards.values() for atom in leaves(gate)
                     if (t := bool_test(atom)) and fixed_path(t[0])}
         watched = {name.casefold() for _,name,_ in queries} | watched_banks(index)
+        watched.update(name.casefold() for _, name, _, _ in alternatives)
+        watched.update(bool_test(b)[0].casefold() for _, _, _, b in alternatives)
+        self.storage.monitor_members = {n.casefold() for gate in index.guards.values()
+                                        for _, _, group in groups(gate) for n in group.values()}
+        watched.update(self.storage.monitor_members)
         self.storage.read(root, index, watched, contacts)
+        for edge, name, level, bypass in alternatives:
+            self.pending.append((edge, self._resolve(index, edge, name, level), bypass))
         for edge, name, level in queries:
             record = self._resolve(index, edge, name, level)
             if record:
+                if any(w.get('after_exit') for w in index.writers[name.casefold()]):
+                    self.pending.append((edge, record, None))
                 self.by_exit[edge.id].append(record)
                 for source in record['requests']:
                     self.by_request[source['exit']].append(dict(signal=name, observation=edge.id,
                         bypasses=source['bypasses'], status=record['status']))
+
+    def link_paths(self, index):
+        """Check alternative branches only after mappings and external ports are bound."""
+        for edge, flow, bypass in self.pending:
+            path = flow and acknowledgement(index, self.storage, edge, flow, bypass)
+            if path and (fact := return_reading(index, edge, path)):
+                self.acknowledgements[edge.id] = fact
+                for request in flow['requests']:
+                    self.publications[request['exit']].append(path)
+        self.pending.clear()
 
     def continuous_release(self, edge, name, level):
         """A parallel unconditional store invalidates an exclusive peer attribution."""

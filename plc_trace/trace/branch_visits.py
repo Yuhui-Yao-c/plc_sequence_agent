@@ -7,7 +7,7 @@ from plc_trace.analysis.step_phases import without
 from plc_trace.analysis.wait_conditions import factor, operands, required, truth
 from plc_trace.source.source_expressions import source_condition
 from plc_trace.trace.phase_replay import association
-from plc_trace.trace.exchange_observations import ExchangeObservations
+from plc_trace.trace.exchange_observations import ExchangeObservations, peer_window
 from plc_trace.trace.external_releases import ExternalReleases, UNKNOWN
 from plc_trace.trace.wait_observations import RecordingReader
 from plc_trace.trace.write_observations import WriteObservations
@@ -52,6 +52,9 @@ class BranchVisits(RecordingReader):
         self.external_samples = {}
         self.exchanges = {}
         self.exchange_samples = {}
+        self.peer_paths = {}
+        self.peer_samples = {}
+        self.peer_lags = defaultdict(Counter)
         self.competition_samples = {}
         self.competitions = WriteObservations(
             (((e['channel'].casefold(), e['start'], e['end']), k, e['write_competition'])
@@ -74,6 +77,15 @@ class BranchVisits(RecordingReader):
                     self.channels.add(key[0])
                     self.wanted.update(replay.tags)
             start = f'{key[0]}={key[1]}'
+            if len(first) == 1:
+                step = (step_kinds or {}).get(start, {})
+                reading = step.get('exit_kinds', {}).get(first[0], {}).get('reading') or {}
+                link = reading.get('handshake')
+                if link and link.get('peer_end') is not None:
+                    peer = link['peer']['writer']['controller']
+                    self.peer_paths[key] = (peer, link['peer_end'])
+                    self.channels.add(key[0])
+                    self.wanted.add(peer)
             if start in self.device_steps and first:
                 facts = step_kinds[start]['exit_kinds']
                 releases = ExternalReleases({k: facts.get(k, {}).get('reading') for k in first})
@@ -105,6 +117,9 @@ class BranchVisits(RecordingReader):
                 if key in self.competitions.by_pair:
                     self.competition_samples[(*key, str(recording), frame.indices[i])] = (
                         self.competitions.observe(frame, name, i))
+                if key in self.peer_paths:
+                    self.peer_samples[(*key, str(recording), frame.indices[i])] = peer_window(
+                        frame, name, i, *self.peer_paths[key])
                 if key in self.exchanges:
                     self.exchange_samples[(*key, str(recording), frame.indices[i])] = (
                         self.exchanges[key].observe(frame, name, i))
@@ -129,6 +144,19 @@ class BranchVisits(RecordingReader):
                     proof = '、'.join(f'{t}={stable[t]}' for t in sorted(stable))
                     self.samples[(*key, str(recording), frame.indices[i])] = (possible[0], proof)
 
+    def peer_summary(self, key, total):
+        if key not in self.peer_paths or not total:
+            return ''
+        lags = self.peer_lags[key]
+        name, end = self.peer_paths[key]
+        if not lags:
+            return f'未取得 {name} 变为 {end} 的唯一同步样本，保留源码归属'
+        lo, hi = min(lags), max(lags)
+        span = f'{lo:g}' if lo == hi else f'{lo:g}～{hi:g}'
+        timing = '与本侧跳变在同一采样点' if hi == 0 else f'比本侧跳变早 {span} ms'
+        return (f'完整计时中 {sum(lags.values())}/{total} 次可对齐 {name} 变为 {end}，'
+                f'{timing}。仅核对步号时序，未据此判定复位原因')
+
     def event(self, key, row):
         candidates = self.first.get(key, ())
         if len(candidates) == 1:
@@ -146,6 +174,12 @@ class BranchVisits(RecordingReader):
         complete = row.get('计时状态') == '完整'
         result = self.external_samples.get(ref) if complete else None
         exchange = self.exchange_samples.get(ref) if complete else None
+        if complete and key in self.peer_paths:
+            peer = self.peer_samples.get(ref)
+            if peer:
+                exchange = [*(exchange or ()), peer]
+                if peer['status'] == 'one_peer_change':
+                    self.peer_lags[key][peer['lead_ms']] += 1
         competing = self.competition_samples.get(ref) if complete else None
         route = UNKNOWN if f'{key[0]}={key[1]}' in self.device_steps else ''
         return {'首写点依据': kind, '首写点': ident, '判别信号': proof,

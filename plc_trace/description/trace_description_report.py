@@ -207,8 +207,14 @@ def annotation_evidence_text(info):
                          f"〔XML行{timer['line']}，预置 {timer['preset']}〕" + visibility)
             for pin in timer['field_inputs']:
                 lines.append(f"现场输入 {pin['signal']}〔XML行{pin['mapping_line']}〕")
-        if fact.get('rule') == 'retained_release':
+        if fact.get('related_lines'):
             lines.append('关联写点见 XML 行 ' + '、'.join(map(str, fact['related_lines'])))
+        if fact.get('rule') == 'record_consistency':
+            for check in fact['checks']:
+                lines.append(f"{check['member']} 置真条件为 {check['condition']}")
+                for monitor in check['monitors']:
+                    lines.append(f"{monitor['inputs']['IN']} → {monitor['instance'] or monitor['type']}.Q"
+                                 f" → 置位 {monitor['output']}〔XML行{monitor['line']}〕")
         if fact.get('rule') == 'production_with_bypass':
             for command in fact['commands']:
                 lines.append(f"{command['call']}（{command['target']}） → {command['feedback']}" + _location(command['source']))

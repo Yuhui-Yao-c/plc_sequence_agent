@@ -280,6 +280,7 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
             exits = ci.command_exits.get(item['id'])
             candidate.effect(step, {**_site(item), 'kind': item['command'], 'target': item['arguments'],
                                     **({'wired_exits': sorted(exits)} if exits else {}),
+                                    **({'success_of': ci.success_coils[item['id']]} if item['id'] in ci.success_coils else {}),
                                     'value': item['write_value'],
                                     **({k: item[k] for k in ('program', 'node', 'offset', 'phase_output', 'phase_target', 'phase_aliases') if k in item} if on_symbols else {})})
     for (key, step, *_), item in ci.dispatches.items():

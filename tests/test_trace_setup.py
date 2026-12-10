@@ -223,6 +223,22 @@ class TraceSetupTests(unittest.TestCase):
             generate(self.source, self.out, member_types=supplement, **args)
         self.assertEqual(generate(self.source, self.out, **args), final)
 
+    def test_split_boundary_in_manual_table_selects_step_not_changing_feedback(self):
+        from plc_trace.capture.channel_reference import read_reference
+        phases = [dict(identity='unit[2]', sequence_witness=True, transitions=[], control_links=[],
+                       eligibility='scope_required')]
+        reference = self.root / 'manual.csv'
+        reference.write_text('开始标签,结束标签\n'
+                             'Unit[2]=81 AND Ack=0,Unit[2]=81 AND Ack=1\n'
+                             'Unit[2]=81 AND Ack=1,Unit[2]=93 AND Ack=0\n')
+        selected, _, unresolved = read_reference(reference, phases)
+        self.assertEqual(set(selected), {'unit[2]'})
+        self.assertFalse(unresolved)
+        reference.write_text('开始标签,结束标签\nAck=0,Ack=1\n')
+        selected, _, unresolved = read_reference(reference, phases)
+        self.assertFalse(selected)
+        self.assertEqual(unresolved, [{'row': 2, 'operands': ['ack']}])
+
     def test_same_step_wait_in_a_reference_does_not_promote_its_child_release_state(self):
         from plc_trace.capture.channel_reference import read_reference
         phases = [{'identity': name, 'sequence_witness': True, 'transitions': [], 'control_links': [],

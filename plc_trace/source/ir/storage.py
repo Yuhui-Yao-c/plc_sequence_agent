@@ -6,7 +6,7 @@ aggregate assignment or an escaped address must not disappear from its proof.
 from collections import defaultdict
 import re
 
-from plc_trace.analysis.boundary_logic import BoundarySyntaxError, Expr, FALSE, IDENT, TRUE, parse, symbol
+from plc_trace.analysis.boundary_logic import BoundarySyntaxError, Expr, FALSE, IDENT, TRUE, integer, parse, symbol
 from plc_trace.analysis.successor_graph import connections, own_expr, pin, pins, tag
 from plc_trace.analysis.wait_conditions import bind, bool_test, operands
 from plc_trace.capture.extract_step_variables import _executable_text
@@ -99,6 +99,9 @@ class Storage:
         self.unresolved_regions = defaultdict(set)
         self.predicate_reads = defaultdict(set)
         self.record_calls = {}
+        self.bank_initializers = {}
+        self.monitors = defaultdict(list)
+        self.monitor_members = set()
         self.unbound_fragments = set()
         self.addresses = {}
         self.copies = defaultdict(list)
@@ -183,6 +186,10 @@ class Storage:
                 if not raw:
                     continue
                 path = index.address(symbol(raw), site)
+                if (self.monitor_members and node.get('storage', '').casefold() == 'set'
+                        and len(refs := connections(node)) == 1 and refs[0][1].upper() == 'Q'):
+                    wire = wire or EvidenceWire(body, {}, {})
+                    self._monitor(wire, node, refs[0], site, path, index.address)
                 if _root(path) not in roots:
                     continue
                 wire = wire or EvidenceWire(body, {}, {})
@@ -226,6 +233,24 @@ class Storage:
         key = _root(target)
         self.writes[key].append(dict(target=target, scope=site['scope'], program=site['program'],
                                       line=line, kind=kind, **info))
+
+    def _monitor(self, wire, node, ref, site, path, address):
+        if (wire.duplicate_ids or node.get('negated', '').lower() == 'true'
+                or node.get('edge', 'none').casefold() not in ('none', '')
+                or site['unit'] not in ('program', 'action')
+                or any(p.get('pouType', '').casefold() in ('function', 'functionblock')
+                       for p in node.iterancestors('{*}pou'))):
+            return
+        for arm in _arm(wire, *ref, lambda n: address(n, site), None):
+            values = arm.get('inputs', {})
+            if not values.get('IN') or not values.get('PT'):
+                continue
+            condition = source_condition(values['IN'])
+            if not any(n.casefold() in self.monitor_members for n in operands(condition)):
+                continue
+            entry = dict(arm, output=path, coil_line=node.sourceline, scope=site['scope'])
+            if entry not in self.monitors[condition.key()]:
+                self.monitors[condition.key()].append(entry)
 
     def _ladder(self, node, site, path, wire, address):
         kind = node.get('storage','').casefold()
@@ -287,7 +312,25 @@ class Storage:
         resolve = lambda raw: index.address(symbol(raw), site)
         lower = Lowering()
         seen = set()
-        for ordinal, op in enumerate(lower.read(code, line, outer)):
+        ops = lower.read(code, line, outer)
+        # An aggregate clear may share an initialization fragment with integer
+        # stores to the participating cursors. Retain that execution context,
+        # without inferring the value of a call or deleting the possible write.
+        if not lower.issues and any(op.arguments and op.target.casefold() == 'clear' for op in ops):
+            assignments = {}
+            for ordinal, op in enumerate(ops):
+                if op.arguments is None:
+                    path = resolve(op.target).casefold()
+                    if path in index.channels:
+                        try:
+                            value = integer(op.value)
+                        except ValueError:
+                            value = None
+                        assignments[path] = (op.line, value) if op.guard == outer else None
+                elif (op.target.casefold() == 'clear' and len(op.arguments) == 1 and op.guard == outer
+                        and symbol(op.arguments[0]).isidentifier() and _root(resolve(op.arguments[0])) in roots):
+                    self.bank_initializers[site['fragment'], ordinal] = assignments.copy()
+        for ordinal, op in enumerate(ops):
             order = dict(fragment=site['fragment'], ordinal=ordinal)
             if op.arguments is not None:
                 self._call(op, site, index, resolve, roots, order)

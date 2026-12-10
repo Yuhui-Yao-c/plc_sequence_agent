@@ -5,8 +5,42 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from plc_trace.capture.extract_step_variables import generate
-from plc_trace.capture.workstation_interface import WorkstationInterfaces
+from plc_trace.capture.workstation_interface import WorkstationInterfaces, _terminal_forks
 from tests.test_capture_coverage import neutral
+
+
+class SharedEntryTests(unittest.TestCase):
+    @staticmethod
+    def sample(slot, cycle):
+        program, path = 'Unit' + str(slot), f'Lane[{slot}]'
+        common = dict(scope=program+'::Reset', program=program, network=1, source_line=30)
+        writes = [dict(common, id=f't{i}', to=n, guard_complete=True, **{'from': 72})
+                  for i,n in enumerate([61,88])]
+        flags = [dict(common, step=72, id=f'e{i}', target=f'{symbol}[{slot}]', kind=kind, wired_exits=['x'])
+                 for i,(symbol,kind) in enumerate([('Alpha','coil_set'), ('Beta','coil_reset')])]
+        if cycle:
+            writes += [dict(id=k, scope=program+'::Run', network=2) for k in ('t3','t4')]
+        return dict(identity=path.casefold(), name=path, transitions=writes, effects=flags,
+                    declarations=[dict(array_bounds=[1,90], path=path, line=12)],
+                    sequence_witness=dict(basis=['t3','t4']) if cycle else None, control_links=[])
+
+    def test_only_the_isolated_fork_is_flagged(self):
+        rows = [self.sample(14,False),self.sample(2,True),self.sample(87,True)]
+        self.assertFalse(dict(_terminal_forks(rows[:2])))
+        hints = dict(_terminal_forks(rows))
+        self.assertEqual(set(hints), {'lane[14]'})
+        self.assertEqual([p['name'] for p in hints['lane[14]']['examples']], ['Lane[2]', 'Lane[87]'])
+
+    def test_cannot_suppress_an_independent_operation_or_mismatched_bank(self):
+        for change in (lambda r: r['control_links'].append({'id':'l1'}),
+                       lambda r: r['effects'][0].update(wired_exits=['y']),
+                       lambda r: r['effects'][0].update(target='Alpha[5]'),
+                       lambda r: r['declarations'][0].update(line=16),
+                       lambda r: r['transitions'][0].update(guard_complete=False),
+                       lambda r: r.update(entry_writes=[{'id':'u1'}])):
+            rows = [self.sample(14,False),self.sample(2,True),self.sample(87,True)]
+            change(rows[0])
+            self.assertFalse(dict(_terminal_forks(rows)))
 
 
 class StationPreviewTests(unittest.TestCase):

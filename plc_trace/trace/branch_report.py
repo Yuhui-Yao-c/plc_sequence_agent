@@ -356,7 +356,7 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
     profiles = cached.get('branch_semantics', {})
     visits = BranchVisits(outcomes, profiles, cached.get('phase_aliases', {}), unresolved,
                           cached.get('step_kinds', {}), cached.get('program_analysis', {}).get('exits'))
-    if trace_path and (visits.gates or visits.external or visits.exchanges or visits.competitions.by_pair):
+    if trace_path and (visits.gates or visits.external or visits.exchanges or visits.peer_paths or visits.competitions.by_pair):
         visits.run(trace_path, sample_interval_ms)
     links = {}
     event_counts = Counter()
@@ -518,6 +518,8 @@ def prepare(run, source, raw, jumps, source_index, sampled_names, reuse=None, so
             raise ValueError(f'分支访问计数不守恒 {key}')
         supported = visits.support[key]
         audit = [f'{ident} 有 {count} 次退出窗口采样支持' for ident, count in sorted(supported.items())]
+        if peer_summary := visits.peer_summary(key, int(row.get('有效计时次数') or 0)):
+            audit.append(peer_summary)
         if len(first) > 1 and counts['分支待辨']:
             audit.append(f"{counts['分支待辨']} 次首个写点待辨")
         if first and (difference := route_difference(outcome['origin'])):

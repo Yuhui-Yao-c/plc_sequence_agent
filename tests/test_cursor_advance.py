@@ -91,6 +91,18 @@ class CursorAdvanceTests(unittest.TestCase):
                    + '<variable>Spare</variable></coil>')
         self.assert_not_advance(read(sibling))
 
+    def test_partial_logger_limits_only_literal_predicate_copies(self):
+        select = operand(1, 'Phase') + operand(2, 'INT#13') + compare(3, 1, 2)
+        advance = network(40, '13') + select + operand(4, '47') + move(5, 3, 4, 'Phase')
+        def read(code):
+            xml = project('', code + ' FOR i:=0 TO 5 DO a[i]:=i; END_FOR;')
+            return self.inspect(xml.replace('<body><ST><![CDATA[]]></ST></body>', ladder(advance)), 'Phase=13')
+        self.assert_advance(read('Spare:=Phase=UINT#47; Present:=NOT (Phase=47);'), 47)
+        for code in ('Spare:=Phase=13;', 'Spare:=NOT (Phase=13);', 'Spare:=Phase=Peer;',
+                     'IF Phase=13 THEN Ping(); END_IF;', 'Spare:=Phase=47 AND Present;'):
+            with self.subTest(code=code):
+                self.assert_not_advance(read(code))
+
     def test_grid_contact_position_and_parallel_coil(self):
         def arg(key, value):
             return {'__type':'PRM', 'Arg':key, 'Var':value}

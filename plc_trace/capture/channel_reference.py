@@ -98,7 +98,13 @@ def read_reference(path, candidates):
                         x = _states(row[a]) if a < len(row) else {}
                         y = _states(row[b]) if b < len(row) else {}
                         varied = {k for k in x.keys() & y if x[k].isdisjoint(y[k])}
-                        if len(varied) == 1:
+                        # A split interval can hold the step constant while a
+                        # flag changes from 0 to 1. A change alone must not
+                        # turn that feedback into a second sampling channel.
+                        subjects = (x.keys() | y.keys()) & state
+                        if subjects and varied and not (subjects & varied):
+                            loose.append((number, x, y, set()))
+                        elif len(varied) == 1 and (not state or subjects):
                             add(next(iter(varied)))
                         elif x or y:
                             loose.append((number, x, y, varied))

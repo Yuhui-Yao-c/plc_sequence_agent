@@ -62,3 +62,33 @@ def _window(frame, channel, end, flow, route, limit=4096):
     received, = replies
     return dict(status='sampled_sequence' if issued < received < reset else 'coincident_edges',
                 reply_index=frame.indices[received], **event)
+
+
+def peer_window(frame, channel, end, peer, destination):
+    """A single observed peer step change inside this continuous local visit.
+
+    No time threshold, interpolation, search in other recordings or inference
+    of unobserved intermediate writes. This is evidence, not a branch vote.
+    """
+    info = dict(peer=peer, destination=destination, release_source_proven=False)
+    if peer not in frame.columns:
+        return dict(info, status='missing_peer')
+    local, remote = frame.columns[channel], frame.columns[peer]
+    first = end - 1
+    while first > 0 and local[first-1] == local[first]:
+        first -= 1
+    if not first:
+        return dict(info, status='partial_visit')
+    cuts = (frame.cuts, frame.signal_cuts.get(channel, ()), frame.signal_cuts.get(peer, ()))
+    for i in range(first-1, end+1):
+        if local[i] is None or remote[i] is None or frame.estimated[i]:
+            return dict(info, status='missing_or_estimated_sample')
+        if i >= first and (any(i in gap for gap in cuts) or frame.times[i] <= frame.times[i-1]):
+            return dict(info, status='sampling_gap')
+    hits = [i for i in range(first, end+1) if remote[i] == destination and remote[i-1] != destination]
+    if len(hits) != 1:
+        return dict(info, status='multiple_peer_changes' if hits else 'no_peer_change')
+    hit, = hits
+    return dict(info, status='one_peer_change', start_index=frame.indices[first],
+                peer_index=frame.indices[hit], observed_from=remote[hit-1],
+                lead_ms=round(frame.times[end] - frame.times[hit], 6))

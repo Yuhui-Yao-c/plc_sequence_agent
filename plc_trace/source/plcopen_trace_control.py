@@ -586,6 +586,7 @@ class ControlIndex:
         self.bindings_found = set()
         self.branch_guards = {}
         self.command_exits = {}
+        self.success_coils = {}
 
     def _issue(self, reason, targets, site=None, detail=''):
         self.issues[reason] += 1
@@ -728,6 +729,33 @@ class ControlIndex:
             return f'({left}) {operator} ({right})'
         return wire.value(data[0]) if len(data) == 1 and not operator else ''
 
+    def _partial_uses(self, tokens, site, actuals):
+        """Limit simple status copies to their referenced step in an opaque ST body.
+
+        A later unsupported loop must not hide unrelated pure LD advances.
+        IF/CASE, calculated expressions, calls and unresolved references still
+        block the entire channel. The compared value itself remains a blocker.
+        """
+        for i, raw in enumerate(tokens):
+            if not _NAME.fullmatch(raw):
+                continue
+            key = bound_expr(symbol(raw), actuals).casefold()
+            if key not in self.wanted:
+                continue
+            start = None
+            if (i >= 2 and tokens[i-1] == '(' and tokens[i-2].upper() == 'NOT'):
+                left, end = i-3, [')', ';']
+            else:
+                left, end = i-1, [';']
+            if (left >= 1 and tokens[left] == ':=' and _NAME.fullmatch(tokens[left-1])
+                    and (left == 1 or tokens[left-2] == ';')
+                    and tokens[i+3:i+3+len(end)] == end and tokens[i+1] in ('=', '<>', '!=')):
+                try:
+                    start = integer(tokens[i+2])
+                except ValueError:
+                    pass
+            self.other_step_uses.add((key, start, site.program))
+
     def _st(self, code, site, outer, actuals, read_only):
         def target(lhs):
             return '' if _root(lhs) in read_only else bound_expr(lhs, actuals)
@@ -750,11 +778,7 @@ class ControlIndex:
         except ERRORS as exc:
             self._issue('unsupported_st', candidates, site, str(exc))
             if self.collect_calls:
-                # An incomplete body cannot exclude additional work selected by these cursors.
-                for match in _NAME.finditer(' '.join(parser.ts)):
-                    key = bound_expr(symbol(match[0]), actuals).casefold()
-                    if key in self.wanted:
-                        self.other_step_uses.add((key, None, site.program))
+                self._partial_uses(parser.ts, site, actuals)
             if self.recover_st is None:
                 return set()
             statements = self.recover_st(code, parser, exc)
@@ -973,6 +997,24 @@ class ControlIndex:
                 ident = self._write(state, target, value, site, gate, command)
                 if exits := wire.exit_sources(wired, state_writers[state]):
                     self.command_exits[ident] = exits
+                    # Direct *positive* success wire, not ENO equivalence to EN.
+                    # A parallel feed, intervening contact or custom block can
+                    # give a store different semantics. Keep its original guard.
+                    if self.collect_calls and command in ('coil_set', 'coil_reset') and len(exits) == 1:
+                        coil = wire.nodes.get(site.node)
+                        refs = connections(coil)
+                        if len(refs) != 1 or refs[0][1].upper() != 'ENO' or coil.get('edge', 'none').lower() != 'none':
+                            continue
+                        ref = refs[0][0]
+                        driver = wire.nodes.get(ref)
+                        if driver is None or wire.duplicate_ids:
+                            continue
+                        output = pin(driver, 'outputVariables', 'ENO')
+                        if (state_writers[state].get(ref) in exits and output is not None
+                                and output.get('negated', '').lower() != 'true'
+                                and not driver.get('instanceName')
+                                and driver.get('typeName', '').casefold() not in self.templates):
+                            self.success_coils[ident] = state_writers[state][ref]
 
     def _ladder_work(self, body, wire, actuals, outer, program):
         """Count step-selected writes even in a separate network with no cursor writer."""
