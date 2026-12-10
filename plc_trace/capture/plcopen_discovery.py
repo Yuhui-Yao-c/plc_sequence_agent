@@ -259,7 +259,12 @@ def discover(source, scan, *, on_transition=None, on_unresolved=None, on_entry=N
                 peer = resolve(other, item).name
                 result.possible_links.append((candidate.name, item['from'], peer, value, 'waits_for_child', site))
     for key, step, program in ci.other_step_uses:
-        resolve(key, {'program': program}).other_step_work.add(step)
+        candidate = resolve(key, {'program': program})
+        candidate.other_step_work.add(step)
+        # Preserve which side of a selector performs work, including instructions
+        # in another network. Missing or unparsed scopes keep the whole-step veto.
+        candidate.work_guards.setdefault(step, []).extend(
+            (program, g) for g in ci.other_work_guards.get((key, step, program), ()))
     if on_register_write:
         # A numeric I/O register may also be nominated by its readback comparison.
         # Keep the state-qualified write alongside its register identity.

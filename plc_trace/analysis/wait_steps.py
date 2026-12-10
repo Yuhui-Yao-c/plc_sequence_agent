@@ -1,6 +1,6 @@
 """Branch-resolved wait intent, entry checks and communicating signal writers."""
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import re
 
 from plc_trace.source.ir.exits import command_facts, exit_facts, write_conflicts
@@ -21,7 +21,8 @@ from plc_trace.analysis.operator_routes import operator_bit, production_route, s
 from plc_trace.analysis.phase_releases import ReleaseIndex, zero_preset
 from plc_trace.analysis.permission_proofs import same_step_exchange
 from plc_trace.analysis.retained_signals import RetainedSignals
-from plc_trace.analysis.step_duty import DEVICE, Duty, exit_duty, start_duty
+from plc_trace.analysis.step_duty import DEVICE, DUTY_SCHEMA, Duty, exit_duty, start_duty
+from plc_trace.analysis.duty_evidence import complementary_bypass, source_responsibility
 from plc_trace.analysis.step_phases import source_plan
 from plc_trace.analysis.structural_releases import review_structure, structural_reading
 from plc_trace.analysis.wait_conditions import asserted, bind, bool_test, factor, leaves, operands, required, wire_tree, without
@@ -131,6 +132,8 @@ class WaitIndex:
         self.channels = {k: c.name for k, c in discovery.candidates.items() if c.edges}
         self.other_step_work = {(key, step) for key, candidate in discovery.candidates.items()
                                 for step in candidate.other_step_work}
+        self.work_guards = {(key, step): guards for key, c in discovery.candidates.items()
+                            for step, guards in c.work_guards.items()}
         # Mode/register writes selected by a production step do not make the register a peer sequencer.
         self.independent_cursors = {edge.channel for edge in self.index.writes.values() if gate_known(edge) and
             (edge.dispatch or (not edge.site.get('co_cursors') and any(next_edge.body == edge.body
@@ -188,6 +191,10 @@ class WaitIndex:
                         **({'wired_exits': site['wired_exits']} if site.get('wired_exits') else {}),
                         source=location(site), guard=gate.text(), guard_complete=bool(site.get('guard_complete'))))
                 effect = dict(kind=command, role=role, target=target, guard=gate.text(), source=location(site))
+                if not is_write and command.casefold() in self.contracts.definitions:
+                    bindings = self.contracts.request_bindings(site, lambda n: self.address(n, site))
+                    if bindings:
+                        effect.update(role='actuator_command', native_bindings=bindings)
                 if is_write and (mapped := self.scan.input_addresses.get(target.casefold())) and OUTPUT_ADDRESS.search(mapped[1]):
                     declaration = symbol_reading(self, target, site)
                     label = re.sub(r'(?<=[a-z])(?=[A-Z])|_', ' ', target)
@@ -336,10 +343,11 @@ class WaitIndex:
                     guards={e.write.id: e.condition.text() for e in analysis.exits},
                     effects=report['effects'], writers={n: ws for n, ws in report['signal_writers'].items()
                                                        if n in relay_tags and ws})
-            record = dict(fact_schema=6, classification=report['classification'], duty=report['duty'], signals=list(signals),
+            record = dict(fact_schema=DUTY_SCHEMA, classification=report['classification'], duty=report['duty'], signals=list(signals),
                           exits=[e['id'] for e in report['exits']],
                           exit_kinds={e['id']: dict(classification=e['classification'], duty=e['duty'], reading=e.get('reading'), reasons=e['review_reasons'] + e.get('phase_plan', {}).get('review', []),
-                                                   signals=e['signals'], **({'structure':e['structure']} if e.get('structure') else {}), **({'decision':e['decision']} if e.get('decision') else {}))
+                                                   signals=e['signals'], **({'duty_evidence':e['duty_evidence']} if e.get('duty_evidence') else {}),
+                                                   **({'structure':e['structure']} if e.get('structure') else {}), **({'decision':e['decision']} if e.get('decision') else {}))
                                       for e in report['exits']})
             for e in report['exits']:
                 relation = e.get('write_competition')
@@ -668,18 +676,29 @@ class WaitIndex:
                 report['review_reasons'] = [r for r in report['review_reasons']
                                             if r != 'wait_or_entry_check_undetermined']
             duty = exit_duty(report, f'{name}={step}', only_exit=len(edges) == 1)
+            if duty.flow_default:
+                resolved = source_responsibility(self, edge, gate, common, report)
+                if resolved:
+                    prior = duty
+                    duty, report['duty_evidence'] = resolved
+                    if duty.confirmed_wait:
+                        report['classification'] = 'wait'
+                    duty = duty.with_review(*(r for r in prior.review.split('。')
+                                              if r != '门控在入步时是否已满足待核'))
+                    report['evidence'].append(duty.rule)
+                    report['review_reasons'] = [r for r in report['review_reasons'] if r != 'wait_or_entry_check_undetermined']
             candidates = [e['port_candidate'] for e in local_effects if e.get('port_candidate')]
             if candidates:
                 report['port_candidates'] = candidates
                 if not has_action and duty.flow_default and not (protocol or sync or timed):
                     duty = Duty('动作', '同型设备的互补端口存在重复的请求和回执关联', '暂定',
-                                '需核实设备库实现及端口定义，未采用候选反馈划分阶段')
+                                '需核实设备库实现及端口定义，未采用候选反馈划分阶段', rule='paired_ports')
             if overwritten:
                 independent = [d for d in local_effects if d['role'] == 'actuator_command'
                                and d['target'].casefold() not in affected]
                 reason = '本步存在先发令后复位的写入，设备读取时刻待核'
                 if not independent:
-                    duty = Duty('动作', '本步写入机构请求', '暂定')
+                    duty = Duty('动作', '本步写入机构请求', '暂定', rule='overwritten_command')
                     report['classification'] = 'review'
                     report['command_required_on_exit'] = False
                 duty = duty.with_review(reason)
@@ -692,7 +711,13 @@ class WaitIndex:
                    for c in report.get('command_facts', {}).get('commands', ())):
                 report['evidence'].append('shared_command_input')
                 duty = duty.with_review('该机构请求同时存在步序写入和同步复制，实际生效来源待核')
-            if duty.level == '暂定':
+            if duty.flow_default and 'wait_or_entry_check_undetermined' in report['review_reasons']:
+                # A residual guard alone says nothing about its producer or whether it held up the step.
+                reason = '写步条件的信号来源或本步操作职责待核'
+                duty = replace(duty, review=duty.review.replace('门控在入步时是否已满足待核', reason))
+                report['review_reasons'] = ['unresolved_duty_evidence' if r == 'wait_or_entry_check_undetermined'
+                                            else r for r in report['review_reasons']]
+            if duty.level in ('暂定', '待核'):
                 duty = duty.with_review(*review_structure(structure))
             report['duty'] = asdict(duty)
             if relation := competition(self, edge, report):
@@ -729,6 +754,15 @@ class WaitIndex:
             exits.append(Exit(edge, gate, report))
         unresolved = [*self.index.unresolved.get((channel, step), ()), *self.index.unresolved.get((channel, None), ())]
         production = production_route(self, exits) if not unresolved else None
+        if not production and not unresolved and (resolved := complementary_bypass(self, exits)):
+            outlet, proof = resolved
+            fact = dict(kind='其它', basis='此支路与机构启动条件互补，只写入目标步号',
+                        text=f'旁路本步机构动作，转步{outlet.write.end}', **proof)
+            outlet.report.update(classification='decision', reading=fact, duty_evidence=proof,
+                                 duty=asdict(Duty('其它', fact['basis'], rule=proof['rule'])))
+            outlet.report['evidence'].append(proof['rule'])
+            outlet.report['review_reasons'] = [r for r in outlet.report['review_reasons']
+                                               if r not in ('wait_or_entry_check_undetermined', 'unresolved_duty_evidence')]
         if production:
             for outlet in exits:
                 bypass = outlet.write.id == production['bypass']

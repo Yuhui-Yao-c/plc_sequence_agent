@@ -169,12 +169,56 @@ class CompletionContracts:
             return None
         return None
 
+    def request_bindings(self, site, address):
+        """Resolve a visible call independently of which feedback a particular exit reads.
+
+        Only use the two complete callee proofs. A pin spelling, a lone Done
+        assignment or an opaque block cannot establish an actuator role.
+        """
+        if site['kind'].casefold() not in self.definitions:
+            return []
+        bindings = list(self.resolve(site, address, None))
+        seen = set()
+        for binding in bindings:
+            if (binding['method'] not in ('selected_request_sensor', 'bound_request_completion')
+                    or not binding.get('requests') or not binding.get('proof')
+                    or not fixed_path(binding['instance'])):
+                return []
+            names = {address(r).casefold() for r in binding['requests']}
+            feedback = binding['feedback'].casefold()
+            ready = source_condition(binding.get('ready_when') or 'FALSE')
+            # A software latch which simply echoes a request has no distinct
+            # completion observation. A single untyped acknowledgement bit
+            # alone also cannot turn an unknown routine into a drive.
+            reads = {n.casefold() for n in operands(ready)}
+            if not reads or not reads.isdisjoint(names | {feedback}):
+                return []
+            if binding['method'] == 'bound_request_completion':
+                # Require the callee to test the requested target. An index that
+                # merely selects the caller's device instance is not a target.
+                pins = {pin for pin, value in named_arguments(site['target']).items()
+                        if integer(value) is not None}
+                predicate = source_condition(binding['proof'][0]['guard'])
+                selected = set()
+                for atom in required(predicate).values():
+                    for name in operands(atom):
+                        selected.update(i.strip().casefold() for i in re.findall(r'\[([^\[\]]+)\]', name))
+                        if atom.kind == 'veq':
+                            selected.add(name.casefold())
+                if not pins.intersection(selected):
+                    return []
+            if (not all(map(fixed_path, names)) or feedback in names
+                    or seen.intersection(names | {feedback})):
+                return []
+            seen.update(names | {feedback})
+        return bindings
+
     def resolve(self, site, address, contacts):
         kind = site['kind'].casefold()
         if kind in POSITION_BLOCKS and site.get('phase_output'):
             for raw in dict.fromkeys([site['phase_output'], *site.get('phase_aliases', ())]):
                 name = address(raw)
-                if name.casefold() in contacts:
+                if contacts is not None and name.casefold() in contacts:
                     yield dict(feedback=name, ready_when='', method='declared_motion_output',
                                instance=site['target'], target=site.get('phase_target', ''), proof=[])
             return
@@ -193,7 +237,7 @@ class CompletionContracts:
             if self.scan.directions.get((unit, root)) != {'inoutvars'} or root not in actuals:
                 continue
             result = address(bound_expr(constant_indices(rows[0]['arguments'], actuals), actuals))
-            if not fixed_path(result) or result.casefold() not in contacts:
+            if not fixed_path(result) or (contacts is not None and result.casefold() not in contacts):
                 continue
             computed = self.computed_completion(kind, unit, root, rows, actuals, address, result)
             if computed:

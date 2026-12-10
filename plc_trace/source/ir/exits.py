@@ -109,10 +109,12 @@ def command_facts(edge, gate, matched, enabled_on_exit):
         when_incomplete = data.get('when_incomplete', False)
         complete = complete and site.get('guard_complete') and not when_incomplete
         controls.append(substitute(control, edge.channel, edge.start))
-        commands.append(Command(data['target'], drive.get('binding',{}).get('instance', data['target']),
+        native = data.get('native_bindings', ())
+        instance = native[0]['instance'] if len(native) == 1 else data['target']
+        commands.append(Command(data['target'], drive.get('binding',{}).get('instance', instance),
                          drive.get('feedback',''), site.get('source_line'), data['guard'],
                          None if when_incomplete or not site.get('guard_complete') or not edge.guard_known
-                         else required, tuple(drive.get('proof',())), when_incomplete))
+                         else required, tuple(drive.get('proof', native)), when_incomplete))
     control_known = any(command.required_at_write for command in commands)
     # "If necessary, issue until done" is also execution responsibility, not
     # proof that the request is true on the final scan.
@@ -247,7 +249,8 @@ def exit_facts(index, edge, report):
                 tasks=model.schedule(site.get('program') or site['scope']), guard=report['guard'],
                 complete=report['guard_complete'], classification=report['classification'],
                 evidence=report.get('evidence', []),
-                duty=report['duty'], commands=commands, completion_contracts=bindings, command_flow=origin,
+                duty=report['duty'], duty_evidence=report.get('duty_evidence'), commands=commands,
+                completion_contracts=bindings, command_flow=origin,
                 conditions=conditions, port_candidates=candidates, activation_cases=cases,
                 competing_stores=report.get('competing_stores', []), write_competition=competition,
                 inspect_signals=inspect, retained_signals=retained, timed_inputs=delays,
@@ -267,7 +270,8 @@ def analysis_report(index, exits):
     missing = []
     for key, row in exits.items():
         duty = row['duty']
-        totals[duty['kind']+' / '+duty['level']] += 1
+        if duty['kind'] is not None:
+            totals[duty['kind']+' / '+duty['level']] += 1
         if duty.get('flow_default'):
             missing.append(key)
     tags = {v.casefold() for row in exits.values() for c in row['conditions'] for v in c['operands']}
@@ -276,7 +280,7 @@ def analysis_report(index, exits):
                for name in sorted(tags) if index.writers.get(name)}
     # A partially decoded guard is useful for review, never proof of a handshake.
     for row in exits.values():
-        if row['duty']['level'] != '暂定':
+        if row['duty']['level'] not in ('暂定','待核'):
             continue
         for c in row['conditions']:
             for tag in c['operands']:
@@ -329,13 +333,17 @@ def analysis_report(index, exits):
                    bound_instances=len(bound), parser_issues=len(program.issues),
                    command_exits=sum(bool(e['commands'] or e['completion_contracts']) for e in exits.values()),
                    provisional_flow_exits=len(missing), fallback_examples=missing[:5],
+                   duty_levels=dict(Counter(e['duty']['level'] for e in exits.values())),
+                   duty_states=dict(Counter(e['duty']['state'] for e in exits.values())),
+                   unassigned_exits=sum(e['duty']['level'] == '待核' for e in exits.values()),
+                   duty_rules=dict(Counter(e['duty']['rule'] for e in exits.values() if e['duty'].get('rule'))),
                    uncertain_port_exits=sum(bool(e['port_candidates']) for e in exits.values()),
                    port_candidate_limits=dict(Counter(
                        c.get('blocked_by', {}).get('reason', c['requires'])
                        for e in exits.values() for c in e['port_candidates'])),
                    unresolved_call_exits=sum(bool(e['unresolved_calls']) for e in exits.values()),
                    diagnostics=status)
-    return dict(schema='plc-program-analysis/v1', dialect=index.dialect, diagnostics=status,
+    return dict(schema='plc-program-analysis/v2', dialect=index.dialect, diagnostics=status,
                 source_exits=len(exits), duties=dict(totals), provisional_flow=missing,
                 bound_instances=len(bound), controller_evidence=program.diagnostic(),
                 signal_writers=writers, library_interfaces=contracts, quality=quality, exits=exits)

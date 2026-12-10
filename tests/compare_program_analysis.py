@@ -92,6 +92,8 @@ def signature(row, inverse, *, realign=False):
         checks=evidence(row.get('release_checks', [])),
         outlet=(symbol(row['channel']), row['start'], row['end'], predicate(row['guard']), row['complete']),
         duty=(row['classification'], row['duty']['kind'], row['duty']['level'], row['duty']['flow_default']),
+        resolution=(row['duty'].get('state'), tuple(row['duty'].get('candidates', ())),
+                    row['duty'].get('rule'), evidence(row.get('duty_evidence'))),
         commands=Counter(commands()),
         completions=Counter((symbol(c['instance']), symbol(c['request']), symbol(c['feedback']), c['method'])
                             for c in row['completion_contracts']),
@@ -103,7 +105,8 @@ def signature(row, inverse, *, realign=False):
 
 
 def compare(before, after, renames=()):
-    if before['schema'] != 'plc-program-analysis/v1' or after['schema'] != before['schema']:
+    supported = {'plc-program-analysis/v1', 'plc-program-analysis/v2'}
+    if before['schema'] not in supported or after['schema'] not in supported:
         raise ValueError('程序证据版本不匹配')
     inverse = inverse_map(renames)
     left, right = before['exits'], after['exits']

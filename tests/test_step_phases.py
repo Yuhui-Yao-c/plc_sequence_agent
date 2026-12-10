@@ -170,6 +170,12 @@ class PhaseTests(unittest.TestCase):
         def matches():
             return list(resolver.resolve(site,str,{'jaw[7].confirmed'}))
         c, = matches()
+        self.assertEqual(resolver.request_bindings(site, str), [c])
+        for predicate in ('TRUE', 'Tool.Request', 'Tool.Confirmed', 'Tool.GenericAck'):
+            with self.subTest(predicate=predicate):
+                altered = CompletionContracts(scan)
+                altered.read({'native_commands': [row(2, 'coil_write', 'Reached', predicate), *commands[1:]]})
+                self.assertFalse(altered.request_bindings(site, str))
         self.assertEqual(c['feedback'], 'Jaw[7].Confirmed')
         self.assertIn('Jaw[7].At[4]',c['ready_when'])
         self.assertEqual(c['requests'],['Jaw[7].Request'])

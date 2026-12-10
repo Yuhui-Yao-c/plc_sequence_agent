@@ -150,7 +150,7 @@ class SourceTests(unittest.TestCase):
             report = analysis_report(index, exits)
             item, = [r for r in exits.values() if r['channel']=='phase' and r['start']==8]
             flow, = item['retained_signals']
-            self.assertEqual(item['duty']['level'],'暂定')
+            self.assertEqual(item['duty']['level'],'待核')
             self.assertNotEqual(item['duty']['kind'],'第三方动作')
             self.assertEqual(report['quality']['mapped_exchange_candidates'], 2)
             first, second = flow['exchanges']

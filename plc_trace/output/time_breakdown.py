@@ -4,6 +4,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from copy import copy
+from dataclasses import replace
 from itertools import groupby
 from math import ceil
 from pathlib import Path
@@ -15,7 +16,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 
-from plc_trace.analysis.step_duty import Duty, exit_duty, provisional
+from plc_trace.analysis.step_duty import DUTY_SCHEMA, KINDS, Duty, exit_duty, unassigned
 from plc_trace.description.dispatch_annotations import annotated_description
 from plc_trace.description.trace_description_report import action_text, annotation_evidence_text, annotation_supplement, waiting_role
 from plc_trace.output.process_stages import read_stages, stage_rows, write_sheets
@@ -440,8 +441,9 @@ def _branch_sheet(book, run, kinds):
             step = kinds.get(row['开始标签'].casefold(), {})
             duty = step.get('exit_kinds', {}).get(row['分支ID'], {}).get('duty')
             if duty:
-                row['动作'] = duty['kind'] + ('（暂定）' if duty['level'] == '暂定' else '')
-                row['归属依据'] = duty['basis']
+                decision = Duty(**duty)
+                row['动作'] = decision.display_kind + ('（暂定）' if decision.level == '暂定' else '')
+                row['归属依据'] = decision.text()
             for col, key in enumerate(fields, 1):
                 value = row.get(aliases.get(key, key))
                 if value and key in numeric:
@@ -502,21 +504,22 @@ def _origin(desc):
 def _row_duty(pair, source, plan=None):
     start = pair['开始标签']
     step = source.get(start.casefold(), {})
-    if 'fact_schema' in step and step['fact_schema'] < 6:
-        return provisional('旧版分类依据需由当前源码重新生成', flow_default=True)
+    if 'fact_schema' in step and step['fact_schema'] != DUTY_SCHEMA:
+        return unassigned('旧版分类依据需由当前源码重新生成', 'stale_evidence')
     branch = pair.get('分支ID') or pair.get('首个源码分支')
     production = step.get('production_route')
     if not branch and production:
         group = set((pair.get('同端点工序写点') or '').split('、'))
         if (group != {production['normal'], production['bypass']} or
                 pair.get('结束标签', '').casefold() != f"{start.rsplit('=', 1)[0]}={production['target']}".casefold()):
-            return provisional('本次区间尚未绑定至已核对的生产出口或旁路', flow_default=True)
+            return unassigned('本次区间尚未绑定至已核对的生产出口或旁路', 'unmatched_interval',
+                              branch=True, choices=('其它', '动作'))
         sampled = pair.get('采样归属分支')
         if sampled in group:
             return Duty(**step['exit_kinds'][sampled]['duty']).with_review('该区间全部退出窗口的采样均支持此分支')
         return Duty(**step['duty']).with_review('按生产动作计，时长为整个步号区间，逐次支路见实测记录')
     candidate_id = pair.get('端点唯一源码写点')
-    if (not branch and candidate_id and candidate_id == pair.get('同端点候选分支') and step.get('fact_schema') == 6
+    if (not branch and candidate_id and candidate_id == pair.get('同端点候选分支') and step.get('fact_schema') == DUTY_SCHEMA
             and (record := step.get('exit_kinds', {}).get(candidate_id, {}).get('duty'))):
         candidate = Duty(**record)
         target = step['exit_kinds'][candidate_id].get('required_for_target')
@@ -531,23 +534,25 @@ def _row_duty(pair, source, plan=None):
                 and all(e.get('duty', {}).get('kind') == candidate.kind and e['duty'].get('level') in ('源码逻辑', '工时口径')
                         for e in step['exit_kinds'].values())):
             return Duty(**shared).with_review('起始步各出口归属一致，本次具体写点待核')
-        return Duty(candidate.kind, candidate.basis, '暂定', candidate.review).with_review('按该端点唯一源码路径归属，实际写点待核')
+        if candidate.kind in KINDS:
+            candidate = replace(candidate, level='暂定', rule='candidate_outlet')
+        return candidate.with_review('按该端点唯一源码路径归属，实际写点待核')
     # An exact exit can differ from the shared heading or from another exit
     # with identical endpoints. Never transfer a sibling's classification.
     item = step.get('exit_kinds', {}).get(branch, {}) if branch else step
-    if 'duty' in item and step.get('fact_schema') != 6 and item['duty'].get('level') == '源码注释':
-        duty = provisional('旧版注释归属需由当前源码重新生成', flow_default=True)
+    if 'duty' in item and step.get('fact_schema') != DUTY_SCHEMA and item['duty'].get('level') == '源码注释':
+        duty = unassigned('旧版注释归属需由当前源码重新生成', 'stale_evidence')
     elif 'duty' in item:
         duty = Duty(**item['duty'])
     elif item:
         duty = exit_duty({**item, 'phase_plan': plan} if plan else item, start)
     elif branch:
-        duty = provisional('本写点的机构执行依据待核', flow_default=True)
+        duty = unassigned('本写点未匹配到本步的源码依据', 'unmatched_outlet')
     else:
-        duty = provisional('观测起步尚未定位机构执行依据', flow_default=True)
+        duty = unassigned('观测起步尚未定位至源码职责', 'unmatched_start')
 
     if pair.get('首个源码分支') and not pair.get('分支ID') and item:
-        duty = Duty(duty.kind, f"按起始步首个源码写点 {branch} 归属。{duty.basis}", duty.level, duty.review)
+        duty = replace(duty, basis=f"按起始步首个源码写点 {branch} 归属。{duty.basis}")
     return duty
 
 
@@ -569,12 +574,12 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
         duty = Duty(plan['phases'][0]['kind'], '本出口已绑定执行指令和完成反馈', review=duty.review)
     elif plan and plan['review']:
         duty = duty.with_review(*plan['review'])
-    kind = duty.kind
-    role = '等待' if kind == '等待' and duty.level != '暂定' else ''
+    kind = duty.display_kind
+    role = '等待' if duty.confirmed_wait else ''
     remark = _remark(pair, desc, info, owner, role) or ''
     if pair.get('同端点候选分支') and not pair.get('首个源码分支'):
         remark = '。'.join(filter(None, [remark.rstrip('。'), '该端点的源码写点为候选，时长按两个步号采计']))
-    pending = duty.text() if duty.level == '暂定' else ''
+    pending = duty.text() if duty.level in ('暂定','待核') else ''
     details = '。'.join(filter(None, [pending, duty.review]))
     if details:
         remark = '。'.join(filter(None, [remark.rstrip('。'), details]))
@@ -583,7 +588,8 @@ def _delivery_rows(pair, desc, info, audits, owner, kinds, plan):
            '时长（ms）': float(duration) if duration not in (None, '') else None,
            '开始标签': start, '结束标签': end, '等待位标识（1：等待步）': 1 if role else None,
            '备注': remark or None, '证据链': _evidence(pair, desc, info, audits) + '\n动作分类 ' + duty.text() + ('。' + duty.review if duty.review else ''),
-           'link': pair.get('分支ID'), 'wait_role': role, 'level': duty.level,
+           'link': pair.get('分支ID'), 'wait_role': role, 'level': duty.level, 'state': duty.state,
+           'rule': duty.rule, 'choices': duty.candidates,
            'pending': pending, 'duty_note': details, 'route_review': duty.review}
 
 
@@ -611,9 +617,9 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
     stages = read_stages(run) if branch_mode else {}
     kind_file = Path(run) / STEP_KINDS_FILE
     kinds = json.loads(kind_file.read_text(encoding='utf-8')) if kind_file.is_file() else {}
-    if (any(s.get('fact_schema', 6) < 6 or ('duty' in s and 'fact_schema' not in s) for s in kinds.values())
+    if (any(s.get('fact_schema', DUTY_SCHEMA) != DUTY_SCHEMA or ('duty' in s and 'fact_schema' not in s) for s in kinds.values())
             or any('duty' not in p['parent'] for p in stages.values())):
-        raise ValueError('此运行的归属可能含旧版注释依据，请用原 XML 和 Trace 重新运行 plc_cli.py trace')
+        raise ValueError('旧版归属协议可能含默认等待或注释依据，请用原 XML 和 Trace 重新运行 plc_cli.py trace')
     station_blocks, components = _component_blocks(groups, owners, stages)
     longest = max((_width(line) for name, _ in components.values() for line in name.splitlines()), default=0)
     component_width = min(42, max(COLUMNS[0][1], longest + 3))
@@ -631,7 +637,9 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
             component_labels[key], = matches
     review_rows = b_rows = measured = 0
     waits, kind_counts, main_sources = Counter(), Counter(), Counter()
-    levels = Counter()
+    levels, states = Counter(), Counter()
+    unresolved_time_rows = 0
+    duty_review = []
     route_review_rows = 0
     phase_links = {}
     r = 3
@@ -669,8 +677,19 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                 for values in rendered:
                     start, end = values['开始标签'], values['结束标签']
                     origin, role, ms = values['描述来源'], values['wait_role'], values['时长（ms）']
-                    kind_counts[values['动作']] += 1
+                    if values['动作'] in KINDS:
+                        kind_counts[values['动作']] += 1
+                    elif values['动作'] != '待核' or values['level'] != '待核':
+                        raise ValueError('非法归属或待核状态')
                     levels[values['level']] += 1
+                    state = values.get('state', values['level'])
+                    states[state] += 1
+                    if values['动作'] == '待核':
+                        unresolved_time_rows += int(ms is not None)
+                    if values['level'] in ('暂定', '待核'):
+                        duty_review.append((r, components[station, channel, owner][0], start, end, ms,
+                                            values['动作'], state, '、'.join(values.get('choices', ())),
+                                            values.get('rule',''), values.get('duty_note','')))
                     route_review_rows += int(bool(values.get('route_review')))
                     base_origin = (origin or '').removesuffix('+HMI')
                     b_rows += int(base_origin == 'LLM')
@@ -692,6 +711,8 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
                         if heading == '动作' and values['level'] == '暂定':
                             # Retain the four machine-readable kinds, show uncertainty in Excel.
                             cell.number_format = ';;;@"（暂定）"'
+                            cell.fill = FILLS['暂定']
+                        elif heading == '动作' and value == '待核':
                             cell.fill = FILLS['暂定']
                         elif heading == '动作' and value == '等待':
                             cell.fill = FILLS['等待']
@@ -746,11 +767,26 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         _branch_sheet(book, run, kinds)
         write_coverage_sheet(book, run)
     _write_sampling_gaps(book, run)
+    if duty_review:
+        ws = book.create_sheet('职责待核')
+        ws.append(('主表行', '工位', '开始标签', '结束标签', '时长（ms）', '动作', '证据状态', '候选职责', '判定规则', '依据及待核事项'))
+        for item in duty_review:
+            ws.append(item)
+            ws.cell(ws.max_row, 1).hyperlink = Hyperlink(ref=ws.cell(ws.max_row, 1).coordinate,
+                                                        location=f"'时序拆解'!D{item[0]}")
+        ws.freeze_panes = 'C2'
+        ws.auto_filter.ref = ws.dimensions
+        for cell, width in zip(ws[1], (10, 42, 40, 40, 14, 12, 14, 24, 32, 90)):
+            cell.fill, cell.font = FILLS['表头'], BOLD
+            ws.column_dimensions[cell.column_letter].width = width
     book.save(out)
-    return {'rows': sum(kind_counts.values()), 'phase_rows': sum(len(p['phases']) for p in plans.values()
+    return {'rows': sum(levels.values()), 'phase_rows': sum(len(p['phases']) for p in plans.values()
                                                                 if has_split(p) and p['phases'][0]['id'] in phase_links),
             'visit_groups': len(stages), 'visit_decisions': sum(bool(s['decision']) for s in stages.values()),
             'main_description_sources': dict(main_sources), 'trace_review_rows': review_rows, 'b_desc_rows': b_rows,
             'trace_duration_backfilled': measured > 0, 'wait_rows': dict(waits),
             'action_kind_rows': dict(kind_counts), 'action_kind_sources': dict(levels),
-            'action_kind_review_rows': levels['暂定'], 'action_kind_route_review_rows': route_review_rows}
+            'action_kind_states': dict(states), 'action_kind_unassigned_rows': levels['待核'],
+            'action_kind_provisional_rows': levels['暂定'],
+            'action_kind_unassigned_timed_rows': unresolved_time_rows,
+            'action_kind_review_rows': levels['暂定'] + levels['待核'], 'action_kind_route_review_rows': route_review_rows}

@@ -223,8 +223,8 @@ class TraceDescriptionTests(unittest.TestCase):
         self.assertIn('这条注释指「极片厚度测量」流程。', sheet_rows['Step[2]=20'][14])
         self.assertIn(first, sheet_rows['Step[1]=0'][15])
         self.assertIn(second, sheet_rows['Step[2]=20'][15])
-        self.assertEqual(sheet_rows['Step[3]=20'][3], '等待')
-        self.assertIn('暂定归属', sheet_rows['Step[3]=20'][15])
+        self.assertEqual(sheet_rows['Step[3]=20'][3], '待核')
+        self.assertIn('未判定', sheet_rows['Step[3]=20'][15])
         self.assertNotIn('源码注释归属', sheet_rows['Step[3]=20'][15])
 
     def test_source_station_name_is_used_for_csv_and_existing_workbook_export(self):

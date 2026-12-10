@@ -123,7 +123,7 @@ class TimeBreakdownTests(unittest.TestCase):
             self.assertEqual(len(rows), len(comments))
             for i, expected in enumerate(comments):
                 row = rows[f'S[{i}]=10']
-                self.assertEqual(row[3].value, '等待')
+                self.assertEqual(row[3].value, '待核')
                 self.assertEqual(row[4].value, expected or None)
                 self.assertEqual(row[5].value, '注释' if expected else None)
                 self.assertEqual(row[6].value, 207.974)
@@ -135,7 +135,7 @@ class TimeBreakdownTests(unittest.TestCase):
                 # The fixture only shows the cursor and a comment, without an executable wait proof.
                 self.assertIsNone(row[13].value)
                 kind_cell = row[3]
-                self.assertIn('暂定', kind_cell.number_format)
+                self.assertNotIn('暂定', kind_cell.number_format)
                 self.assertEqual((kind_cell.fill.patternType, kind_cell.fill.fgColor.rgb), ('solid', 'FFFFF2CC'))
                 for cell in row[4:]:
                     self.assertIsNone(cell.fill.patternType)
@@ -159,17 +159,17 @@ class TimeBreakdownTests(unittest.TestCase):
             'other.phase=8': {'classification': 'wait'}}
         wait = {'动作描述': '等待夹具', '描述来源': 'A档注释', '等待判定': '等待', '等待依据': '起始步原注 N1'}
         get = lambda pair, desc, info: _row_duty({**row, **pair}, source)
-        self.assertEqual(get({'分支ID': 'normal'}, wait, {}).kind, '等待')
+        self.assertEqual(get({'分支ID': 'normal'}, wait, {}).kind, None)
         self.assertIn('竞争写入', get({'分支ID': 'normal'}, wait, {}).review)
         self.assertEqual(get({'分支ID': 'bypass'}, wait, {}).level, '工时口径')
         self.assertIn('直接写入', get({'首个源码分支': 'bypass'}, wait, {}).basis)
-        self.assertEqual(get({}, {}, {}).level, '暂定')
+        self.assertEqual(get({}, {}, {}).level, '待核')
         self.assertEqual(get({'开始标签': 'Other.Phase=8'}, {}, {}).kind, '等待')
-        self.assertEqual(get({}, wait, {'relation': 'ambiguous_scope'}).level, '暂定')
+        self.assertEqual(get({}, wait, {'relation': 'ambiguous_scope'}).level, '待核')
         self.assertTrue(get({'分支ID': 'normal'}, {'动作描述': '等待夹具', '描述来源': 'B档'}, {}).flow_default)
         supported = dict(wait, 描述来源='B档(上下文推断)', 等待依据='已校验的本步等待条件 TX1')
         inferred = get({'分支ID': 'normal'}, supported, {})
-        self.assertEqual((inferred.kind, inferred.level), ('等待', '暂定'))
+        self.assertEqual((inferred.kind, inferred.level), (None, '待核'))
         source['line.phase=8']['exit_kinds']['optional'] = {'duty': {
             'kind': '动作', 'basis': '本出口有条件执行夹紧', 'level': '暂定', 'review': '旁路待核'}}
         scoped = get({'分支ID': 'optional'}, wait, {'description': '8-等待夹具', 'description_refs': ['N1']})

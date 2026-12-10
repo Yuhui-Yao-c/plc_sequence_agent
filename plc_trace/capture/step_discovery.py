@@ -139,6 +139,7 @@ class Candidate:
     effects: dict = field(default_factory=dict)
     # Steps selecting additional work, including instructions outside the write network.
     other_step_work: set = field(default_factory=set)
+    work_guards: dict = field(default_factory=dict)
     edges: set = field(default_factory=set)
     links: dict = field(default_factory=dict)
     reasons: set = field(default_factory=set)

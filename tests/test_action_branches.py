@@ -283,12 +283,18 @@ class ActionBranchTests(unittest.TestCase):
             self.assertIn('Permit', r['证据链'])
         entries = [r for r in data if r['开始标签'] == 'phase=1' and r['结束标签'] == 'phase=8']
         self.assertTrue(entries)
-        self.assertTrue(all(r['动作'] == '等待' and '暂定归属' in r['备注'] for r in entries))
+        self.assertTrue(all(r['动作'] == '待核' and r['等待位标识（1：等待步）'] is None for r in entries))
         self.assertTrue(all(row[3] is None for row in rows[2:] if not row[8]))
         stats = run['workstation_xlsx']
-        self.assertEqual(set(stats['action_kind_rows']), {r['动作'] for r in data})
-        self.assertEqual(sum(stats['action_kind_rows'].values()), len(data))
-        self.assertEqual(stats['action_kind_review_rows'], sum('暂定归属' in (r['备注'] or '') for r in data))
+        pending = [r for r in data if r['动作'] == '待核']
+        self.assertEqual(set(stats['action_kind_rows']), {r['动作'] for r in data} - {'待核'})
+        review = audit_rows(book, '职责待核')
+        for r in review:
+            record = rows[r['主表行'] - 1]
+            self.assertEqual((r['开始标签'], r['结束标签'], r['时长（ms）']), (record[8], record[9], record[6]))
+        self.assertEqual(len(pending), stats['action_kind_unassigned_rows'])
+        self.assertEqual(sum(stats['action_kind_rows'].values()) + len(pending), len(data))
+        self.assertEqual(stats['action_kind_review_rows'], len(pending) + sum('暂定归属' in (r['备注'] or '') for r in data))
 
         snapshot = out/'过程/trace_step_kinds.json'
         snapshot.write_text('{}')

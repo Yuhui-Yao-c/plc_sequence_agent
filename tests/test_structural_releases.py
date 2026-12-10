@@ -97,7 +97,7 @@ class StructuralReleaseTests(unittest.TestCase):
             return self.analyze(project(code).replace('</globalVars>',declarations+'</globalVars>'),72)[0]
         self.assertEqual(outlet('T#35ms')['duty']['level'],'源码逻辑')
         zero = outlet('T#0ms')
-        self.assertEqual(zero['duty']['level'],'暂定')
+        self.assertEqual(zero['duty']['level'],'待核')
         self.assertIn('没有正延时',zero['duty']['review'])
 
     @staticmethod

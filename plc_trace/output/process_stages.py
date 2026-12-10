@@ -7,6 +7,7 @@ from openpyxl.cell import Cell
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.hyperlink import Hyperlink
 
+from plc_trace.analysis.step_duty import Duty
 from plc_trace.trace.process_visits import PLAN_FILE, VISIT_FILE
 
 
@@ -77,8 +78,12 @@ def stage_rows(plan):
              "逐次事件见「步序访问」，采样端点见「实测跳变」。")
     base = {'动作': '等待', '描述来源': '源码逻辑', '等待位标识（1：等待步）': 1, 'wait_role': '等待', 'level': '源码逻辑'}
     duty = parent['duty']
-    wait = duty['kind'] == '等待'
-    parent_kind = {'动作': duty['kind'], '等待位标识（1：等待步）': 1 if wait else None,
+    decision = Duty(**duty)
+    wait = decision.confirmed_wait
+    parent_kind = {'动作': decision.display_kind,
+                   'state': decision.state, 'rule': decision.rule, 'choices': decision.candidates,
+                   'pending': decision.text() if decision.level in ('暂定','待核') else '',
+                   'duty_note': decision.text(), '等待位标识（1：等待步）': 1 if wait else None,
                    'wait_role': '等待' if wait else '', 'level': duty['level']}
     fact = parent.get('outlet_reading') or {}
     if fact.get('wording_refs'):
@@ -90,7 +95,7 @@ def stage_rows(plan):
         from plc_trace.description.hmi_delivery import evidence_text
         chain += '\n' + evidence_text(note)
         parent_kind['描述来源'] = parent_kind.get('描述来源', base['描述来源']) + '+HMI'
-    chain += '\n动作分类 ' + duty['level'] + '归属「' + duty['kind'] + '」。' + duty['basis']
+    chain += '\n动作分类 ' + decision.text()
     yield {**base, **parent_kind, '动作描述': descriptions[0], '开始标签': label, '结束标签': end,
            '时长（ms）': plan['parent_time']['median'], 'link': tag,
            '备注': '按本次步号满足至首次不满足配对计时。', '证据链': chain}

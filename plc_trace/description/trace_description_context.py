@@ -462,6 +462,8 @@ def _validate_action_clauses(result, context):
         return None, 'B档须提交动作分句actions，逐项交代对象和动作'
     duty = context.get('source_duty', {})
     source_kind = duty.get('kind')
+    if duty.get('level') == '待核' and any(isinstance(c, dict) and c.get('condition_use') == 'wait' for c in actions):
+        return None, '职责待核时可描述源码所读条件，不能将其写成已确定的等待'
     if (source_kind in ('动作', '其它') and not (duty.get('level') == '暂定' and duty.get('flow_default')) and
             any(isinstance(c, dict) and c.get('condition_use') == 'wait' for c in actions)):
         return None, f'该出口的源码职责为{source_kind}，普通门控须按条件判断描述'

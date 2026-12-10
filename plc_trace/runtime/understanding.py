@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from plc_trace import __version__
 from plc_trace.analysis.wait_steps import WaitIndex
+from plc_trace.analysis.step_duty import Duty
 from plc_trace.source.ir.exits import analysis_report, exit_facts
 from plc_trace.runtime.workflow import _check_output_location, fingerprint, lock_run_dir, pipeline_fingerprint
 from plc_trace.runtime.run_layout import LEGACY_DELIVERY, PROCESS, STATUS, checked_child, publish_run, publish_update, read_status, task_root
@@ -41,17 +42,19 @@ def csv_summary(path, steps):
         writer = csv.writer(stream)
         writer.writerow(['步序变量', '步号', '源码判定', '步注释', '出口与判定', '握手许可条件',
                          '对端步序', '观测停留段', '观测退出次数', '完整停留次数', '停留中位数(ms)', '采样见门控放行次数', '实测条件等待次数',
-                         '起始步归属', '归属来源', '归属依据', '待核事项'])
+                         '起始步归属', '归属来源', '归属依据', '待核事项', '证据状态', '候选职责'])
         for step in steps:
             r = step.report
             trace = r.get('trace', {})
+            duty = Duty(**r['duty'])
             handshake = dict.fromkeys(c['condition'] for e in r['exits'] for c in e['conditions'] if c['handshake_peers'])
             writer.writerow([step.channel, step.value, LABELS[r['classification']], ' / '.join(r['comments']),
                              ' / '.join(f"{e['to']} {LABELS[e['classification']]}" for e in r['exits']),
                              ' / '.join(handshake), ' / '.join(r['peer_controllers']), trace.get('segments'),
                              trace.get('observed_exits'), trace.get('complete_dwells'),
                              (trace.get('dwell_ms') or {}).get('median'), trace.get('sampled_release_events'),
-                             trace.get('observed_condition_waits'), *(r['duty'][k] for k in ('kind', 'level', 'basis', 'review'))])
+                             trace.get('observed_condition_waits'), duty.display_kind, duty.level, duty.basis,
+                             duty.review, duty.state, '、'.join(duty.candidates)])
 
 
 def run(args):
@@ -149,7 +152,7 @@ def run(args):
             exits = {e.write.id: exit_facts(index, e.write, e.report) for s in steps for e in s.exits}
             program = analysis_report(index, exits)
             write_json(stage/'program_analysis.json', program)
-            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v3', dialect=index.dialect,
+            write_json(stage/'wait_steps.json', dict(schema='plc-wait-steps/v4', dialect=index.dialect,
                        source_issues=index.issues, recordings=recordings, steps=[s.report for s in steps]))
             if inputs['source_sha256'] != fingerprint(source) or (trace and inputs['trace_sha256'] != trace_input_digest(trace)):
                 raise ValueError('运行中源文件或采集发生变化，请使用同一份输入重试')

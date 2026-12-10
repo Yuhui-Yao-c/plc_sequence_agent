@@ -38,13 +38,13 @@ class StepDutyTests(unittest.TestCase):
             return dict(e, duty=asdict(exit_duty(e, self.start)))
         first = write('alpha', '73-等待另一工位许可', 'review')
         last = write('beta', '73-等待另一工位许可', 'action')
-        self.assertEqual((first['duty']['kind'], last['duty']['kind']), ('等待', '动作'))
+        self.assertEqual((first['duty']['kind'], last['duty']['kind']), (None, '动作'))
         d = start_duty([first, last], self.start)
-        self.assertEqual((d.kind, d.level), ('等待', '暂定'))
+        self.assertEqual((d.kind, d.level, d.candidates), (None, '待核', ('动作',)))
         self.assertIn('不同职责', d.review)
         other = write('gamma', '73-夹具松开', 'action')
         d = start_duty([first, first, other], self.start)
-        self.assertEqual((d.kind, d.level), ('等待', '暂定'))
+        self.assertEqual((d.kind, d.level, d.candidates), (None, '待核', ('动作',)))
         self.assertIn('未解析', start_duty([first], self.start, unresolved=True).review)
 
     def test_optional_actuator_is_not_proof_that_it_ran_on_every_branch(self):
@@ -59,11 +59,11 @@ class StepDutyTests(unittest.TestCase):
         self.assertEqual((mixed.kind,mixed.level), ('动作','暂定'))
         self.assertIn('阶段边界',mixed.review)
 
-    def test_unbound_signal_write_is_provisional_and_does_not_prove_stalling(self):
+    def test_unbound_signal_write_has_no_business_kind(self):
         e = dict(classification='review', review_reasons=['wait_or_entry_check_undetermined'],
                  compatible_effects=[dict(role='signal_write', kind='coil_set')])
         duty = exit_duty(e, self.start)
-        self.assertEqual((duty.kind, duty.level), ('等待', '暂定'))
+        self.assertEqual((duty.kind, duty.level, duty.display_kind), (None, '待核', '待核'))
         self.assertIn('写入', duty.basis)
         self.assertIn('入步', duty.review)
 
@@ -87,6 +87,6 @@ class StepDutyTests(unittest.TestCase):
     def test_software_request_feedback_does_not_identify_a_physical_device(self):
         receipt = dict(rule='request_feedback', kind='动作', basis='本步请求及同实例应答')
         e = dict(reading=receipt, classification='action', comment='73-请求同步文件')
-        self.assertEqual((exit_duty(e,self.start).kind, exit_duty(e,self.start).level),('等待','暂定'))
+        self.assertEqual((exit_duty(e,self.start).kind, exit_duty(e,self.start).level),(None,'待核'))
         e['comment'] = '73-轴组走安全位'
-        self.assertEqual(exit_duty(e,self.start).kind,'等待')
+        self.assertEqual(exit_duty(e,self.start).kind,None)

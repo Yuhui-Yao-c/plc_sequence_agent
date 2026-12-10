@@ -79,6 +79,8 @@ def source_plan(index, edge, gate, report, effects):
             matches = [dict(method='structured_drive', instance=drive['binding']['instance'], target=data['target'],
                             feedback=feedback, ready_when=feedback, requests=[drive['request']], drive=drive,
                             proof=[drive['binding']])] if feedback and feedback.casefold() in contacts else []
+        elif data.get('native_bindings'):
+            matches = [c for c in data['native_bindings'] if c['feedback'].casefold() in contacts]
         else:
             matches = list(index.contracts.resolve(site, lambda n: index.address(n, site), contacts))
         if len(matches) > 1 and all(c['method'] == 'selected_request_sensor' for c in matches):

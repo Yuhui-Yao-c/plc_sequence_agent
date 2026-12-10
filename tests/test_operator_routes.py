@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tests import reported_workbook
 from openpyxl import load_workbook
 
+from plc_trace.analysis.step_duty import DUTY_SCHEMA
 from plc_trace.analysis.wait_steps import WaitIndex
 from plc_trace.cli import main
 from plc_trace.output.time_breakdown import _row_duty
@@ -114,7 +115,7 @@ class OperatorRouteTests(unittest.TestCase):
         src = {'phase=73':step}
         self.assertEqual((_row_duty(pair,src).kind,_row_duty(pair,src).level), ('动作','工时口径'))
         self.assertEqual(_row_duty(dict(pair, 采样归属分支=group[1]),src).kind,'其它')
-        self.assertEqual(_row_duty(dict(pair, 结束标签='Phase=92'),src).level,'暂定')
+        self.assertEqual(_row_duty(dict(pair, 结束标签='Phase=92'),src).level,'待核')
         for invalid in (machine('PhotoSwitch'),machine(feedback='Travel.Done AND Permit'),
                         machine(other='PanelButton:=FALSE;'),machine(end=65)):
             self.assertNotIn('production_route',invalid)
@@ -147,7 +148,7 @@ class OperatorRouteTests(unittest.TestCase):
 
     def test_common_duty_survives_an_uncertain_first_write(self):
         fact = dict(kind='其它', level='源码逻辑', basis='同类出口')
-        step = dict(fact_schema=6, duty=fact, exit_kinds={'a':dict(duty=fact),'b':dict(duty=fact)})
+        step = dict(fact_schema=DUTY_SCHEMA, duty=fact, exit_kinds={'a':dict(duty=fact),'b':dict(duty=fact)})
         pair = {'开始标签':'Cursor=73','同端点候选分支':'a','端点唯一源码写点':'a'}
         self.assertEqual(_row_duty(pair,{'cursor=73':step}).level, '源码逻辑')
         self.assertEqual(_row_duty(dict(pair,其他写入来源='别处写入'),{'cursor=73':step}).level, '暂定')

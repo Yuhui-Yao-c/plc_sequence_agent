@@ -162,7 +162,7 @@ class LifetimeTests(unittest.TestCase):
         actual = visits.event(key,{'采集ID':'20260111000000','样本索引':5,'计时状态':'完整'})
         self.assertEqual(json.loads(actual['请求回执采样']),events[0]['exchange_samples'])
         self.assertEqual(row['duty'], before)
-        self.assertEqual(row['duty']['level'],'暂定')
+        self.assertEqual(row['duty']['level'],'待核')
 
     def test_intermediate_step_needs_a_unique_first_write(self):
         step = self.step(transport())

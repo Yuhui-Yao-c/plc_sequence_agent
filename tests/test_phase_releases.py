@@ -122,11 +122,14 @@ class ReleaseTests(unittest.TestCase):
         rows = [row(1,'coil_set','Head.Request','Forward'), row(2,'coil_reset','Head.Request','NOT Forward'),
                 row(3,'coil_write','OK','(Forward AND Head.Front) OR (NOT Forward AND Head.Rear)'),
                 row(4,'coil_write','Head.Ack','OK AND EN')]
-        def bind(inputs):
+        def bind(inputs, *, role=False):
             resolver = CompletionContracts(scan)
             resolver.read({'native_commands':inputs})
-            return list(resolver.resolve(dict(kind='Stroke',target='Head=Car[2];Forward=1'),str,{'car[2].ack'}))
+            site = dict(kind='Stroke', target='Head=Car[2];Forward=1')
+            return resolver.request_bindings(site, str) if role else list(resolver.resolve(site,str,{'car[2].ack'}))
         bound, = bind(rows)
+        self.assertEqual(bind(rows, role=True), [bound])
+        self.assertEqual(bind([*rows[:2], row(3,'coil_write','OK','Head.Request'), rows[3]], role=True), [])
         self.assertEqual((bound['feedback'],bound['ready_when'],bound['requests']),('Car[2].Ack','Car[2].Front',['Car[2].Request']))
         self.assertFalse(bind(rows[:1]+rows[2:]))
         self.assertFalse(bind([*rows, row(5,'coil_write','OK','TRUE')]))

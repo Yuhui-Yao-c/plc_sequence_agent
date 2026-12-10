@@ -564,6 +564,7 @@ class ControlIndex:
     def __init__(self, wanted, templates, types, recover_st=None, collect_dispatch=False, collect_calls=False):
         self.collect_calls = collect_calls
         self.other_step_uses = set()
+        self.other_work_guards = defaultdict(set)
         self.selector_enables = {}
         self.recover_st = recover_st
         self.collect_dispatch = collect_dispatch
@@ -717,6 +718,7 @@ class ControlIndex:
                 if destination is not None and destination != start:
                     continue
             self.other_step_uses.add((name, start, program))
+            self.other_work_guards[name, start, program].add(gate)
 
     @staticmethod
     def _wired_assignment(wire, node, operator):

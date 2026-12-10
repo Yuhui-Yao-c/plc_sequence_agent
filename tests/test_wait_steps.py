@@ -198,7 +198,7 @@ class WaitStepsTests(unittest.TestCase):
                {'__type':'F','Name':'MOVE','X':2,'In':[arg('IN','9')],'Out':[arg('OUT','Cycle')]}]
         raw=json.dumps({'CMT':'8-等待设备空闲','CLs':cells},ensure_ascii=False)
         s=self.step(self.index('<smc2><entry type="json" name="Unit"><![CDATA['+raw+']]></entry></smc2>'),'Cycle=8').report
-        self.assertEqual((s['classification'],s['duty']['level']),('review','暂定'))
+        self.assertEqual((s['classification'],s['duty']['level']),('review','待核'))
         self.assertIn('NOT (Unit::Busy)',[r['condition'] for r in s['exits'][0]['conditions']])
 
     def test_ambiguous_unqualified_controller_requires_selection(self):
