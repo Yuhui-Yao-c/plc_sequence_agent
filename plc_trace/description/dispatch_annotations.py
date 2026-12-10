@@ -188,6 +188,8 @@ def dispatch_annotations(graph):
 
 
 def annotated_description(info):
+    if wording := info.get('named_wording'):
+        return wording['text']
     note = info.get('dispatch_annotation')
     if not note:
         return info.get('description', '')

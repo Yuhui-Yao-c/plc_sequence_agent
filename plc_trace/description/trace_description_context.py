@@ -15,6 +15,8 @@ from plc_trace.description.condition_language import (
     contact_issue, name_issue, release_phrase, route_phrase, single_contact, write_phrase,
 )
 from plc_trace.description.dispatch_annotations import branch_selectors as _branch_selectors
+from plc_trace.description.variable_names import VariableNames
+from plc_trace.source.variable_terms import TERMS_FILE
 from plc_trace.trace.trace_call_evidence import action_details, action_specs, named_arguments
 from plc_trace.trace.trace_source_evidence import _comment_text
 
@@ -100,6 +102,7 @@ class DescriptionContext:
         docs = _json(self.run / 'variable_documentation.json', {})
         self.docs = {key.casefold(): (key, _clean(value))
                      for key, value in (docs.get('all') or {}).items() if _clean(value)}
+        self.names = VariableNames.load(self.run)
         self.control = index.control is not None
         used_symbols = set()
         for commands in index.commands.values():
@@ -113,7 +116,7 @@ class DescriptionContext:
             families = {_family(name) for name in used_symbols} - {''}
         self.families = defaultdict(list)
         entries = []
-        for symbol, text in self.docs.values():
+        for symbol, text in (() if self.names else self.docs.values()):
             family = _family(symbol)
             if not family or (self.control and family not in families):
                 continue
@@ -169,7 +172,7 @@ class DescriptionContext:
                     annotated.append({'state': [state[0], state[1]], **_compact_command(command)})
         # Hash source evidence, not run paths, timestamps or previous LLM results.
         digest = hashlib.sha256()
-        names = ('variable_documentation.json',)
+        names = ('variable_documentation.json',) + ((TERMS_FILE,) if self.names else ())
         if not self.control:
             names += ('native_command_evidence.csv', 'source_stage_candidates.csv',
                       'indexed_candidates.csv', 'indexed_events.csv', 'step_comments.json')
@@ -189,6 +192,13 @@ class DescriptionContext:
         step_only = end is None
         scoped = self.control or branch or step_only
         evidence, seen = [], set()
+        owners = {d.get('program') or d['scope'].rsplit('::', 1)[0]
+                  for d in (*direct, *writes, *commands) if d.get('scope') or d.get('program')}
+        owner = next(iter(owners)) if len(owners) == 1 else ''
+
+        def term_for(symbol, scope=owner):
+            if self.names and (scope or len(owners) <= 1):
+                return self.names.resolve(symbol, scope)[1]
 
         def add(kind, data, *, local=False, **extra):
             item = {'category': kind, 'local': local, 'data': data, **extra}
@@ -198,7 +208,9 @@ class DescriptionContext:
                     if name.casefold() in _EXPRESSION_WORDS or name.casefold() == variable:
                         continue
                     choice = {'symbol': name}
-                    if found := self.docs.get(name.casefold()):
+                    if term := term_for(name):
+                        choice['label'] = term['label']
+                    elif not self.names and (found := self.docs.get(name.casefold())):
                         choice['label'] = found[1]
                     if terms := _numeric_predicate(data, name):
                         choice['numeric_predicate'] = terms
@@ -248,7 +260,8 @@ class DescriptionContext:
                     caveat='实参代入后的源码条件写入，保留门控，不能证明现场输出或到位')
             for actual, mechanism, operation, target, request_writes in specs:
                 binding = self.index.call_evidence.binding(c['scope'], actual)
-                doc = self.docs.get(actual.casefold(), ('', ''))[1]
+                term = term_for(actual, c['scope'].rsplit('::', 1)[0])
+                doc = (term['label'] if term else '') if self.names else self.docs.get(actual.casefold(), ('', ''))[1]
                 label, operation, phrase = action_details(actual, mechanism, operation, target, doc, binding)
                 if not label:
                     continue
@@ -256,7 +269,10 @@ class DescriptionContext:
                 if key in action_keys:
                     continue
                 action_keys.add(key)
-                label_ref = add('object_binding', binding) if binding else ''
+                if term:
+                    label_ref = add('exact_mapping', dict(term, text=doc))
+                else:
+                    label_ref = add('object_binding', binding) if binding else ''
                 required.append(add('action_anchor', {
                     'call_ref': ref, 'actual': actual, 'object': label, 'operation': operation,
                     'target': target, 'phrase': phrase, 'object_documentation': doc or (binding or {}).get('text', ''),
@@ -339,7 +355,17 @@ class DescriptionContext:
                           or re.sub(r'\[\d+\]', '', symbol).casefold() in self.docs)
             return (not documented, symbol)
         ordered = sorted(local_symbols, key=rank) + sorted(symbols - local_symbols, key=rank)
+        hints = []
         for symbol in ordered:
+            if self.names:
+                if term := term_for(symbol):
+                    add('exact_mapping', dict(term, text=term['label']),
+                        caveat='仅用于本作用域对象命名，数组总注释仅表示角色')
+                elif len(hints) < 8 and len(owners) <= 1 and (hint := self.names.hint(symbol, owner)):
+                    hints.append(hint)
+                if len(evidence) >= 100:
+                    break
+                continue
             found = self.docs.get(symbol.casefold()) or self.docs.get(re.sub(r'\[\d+\]', '', symbol).casefold())
             if found:
                 name, text = found
@@ -365,6 +391,9 @@ class DescriptionContext:
                   'limitations': ['描述起始步；结束步注释和静态路径只作上下文',
                                  '调用实参、门控和映射可共同支持推断；机构同类命名只支持类别推断',
                                  '不得仅按步号大小、0值、工位名或相邻展示行猜动作']}
+        if hints:
+            packet['name_hints'] = hints
+            packet['limitations'].append('name_hints 只供回查同类型实例或信号，不能用于确定动作、用途、方向和归属。')
         if step_only:
             packet['limitations'].append('只描述该起始步本身。出口未唯一确认，保留命令的适用条件。')
             packet['source_issues'] = list(issues)
@@ -508,6 +537,16 @@ def _validate_action_clauses(result, context):
                     and (item['data']['call_ref'], item['data']['actual'].casefold()) in anchored)
     used, refs, phrases, clause_evidence = set(), [], [], []
     frame = context.get('step_semantics', {})
+    names_by_tag, conflicts = {}, set()
+    for item in catalog.values():
+        if item['category'] == 'exact_mapping' and item['data'].get('lines'):
+            tag = item['data']['symbol']
+            if tag in names_by_tag and names_by_tag[tag]['data'] != item['data']:
+                conflicts.add(tag)
+            names_by_tag[tag] = item
+    for tag in conflicts:
+        names_by_tag.pop(tag)
+    verified = {k:v['data']['text'] for k,v in names_by_tag.items()}
     uses_release = False
     writes = {w['write_ref']:w for w in frame.get('writes', ()) if w.get('write_ref')}
     aliases = {}
@@ -523,7 +562,7 @@ def _validate_action_clauses(result, context):
             route = context.get('routing')
             if not route or clause['route_ref'] != route['route_ref'] or len(actions) != 1 or context.get('required_release'):
                 return None, '分流引用只适用于本起始步的共同选路说明'
-            phrase, issue = route_phrase(route, clause)
+            phrase, issue = route_phrase(route, clause, verified=verified)
             if issue:
                 return None, issue
             aliases.update(clause.get('names', {}))
@@ -533,7 +572,7 @@ def _validate_action_clauses(result, context):
             ref = clause['write_ref']
             if not isinstance(ref, str) or ref not in writes or ref in refs:
                 return None, '请引用本写点的唯一写入证据'
-            phrase, issue = write_phrase(writes[ref], clause)
+            phrase, issue = write_phrase(writes[ref], clause, verified=verified)
             if issue:
                 return None, issue
             phrases.append(phrase)
@@ -547,7 +586,7 @@ def _validate_action_clauses(result, context):
             release = clause['release_ref']
             if not release or release != frame.get('release_ref') or uses_release:
                 return None, '请引用本出口唯一且未重复的release_ref'
-            phrase, issue = release_phrase(frame, clause)
+            phrase, issue = release_phrase(frame, clause, verified=verified)
             if issue:
                 return None, issue
             if any(k in aliases and aliases[k] != v for k,v in clause.get('names', {}).items()):
@@ -595,6 +634,9 @@ def _validate_action_clauses(result, context):
                     action = ('是否' if clause['condition_use'] == 'check' else '') + (positive if high else '未置位')
                 subject = _CONDITION_USES[clause['condition_use']] + subject
             phrases.append(subject + action + target)
+        for tag, label in aliases.items():
+            if label == verified.get(tag) and label in phrases[-1]:
+                refs.append(names_by_tag[tag]['id'])
         refs.extend(item['id'] for item in selected)
         clause_evidence.append((phrases[-1], list(dict.fromkeys(refs[first_ref:]))))
     if context.get('required_release') and not uses_release:

@@ -5,6 +5,7 @@ from plc_trace.analysis.atomic_boundaries import stable_id
 from plc_trace.analysis.boundary_logic import substitute
 from plc_trace.analysis.wait_conditions import operands
 from plc_trace.description.dispatch_annotations import annotated_description
+from plc_trace.description.named_wording import name_description
 from plc_trace.description.step_semantics import neutral_title, placeholder, project, review_reason
 from plc_trace.description.trace_description_report import action_text
 from plc_trace.source.source_expressions import source_condition
@@ -118,6 +119,7 @@ def prepare_descriptions(cached, source, index, evidence, starts, observations, 
         traces.setdefault(key, []).append({k:row.get(k) for k in (
             '开始标签', '结束标签', '本次状态', '发生次数', '有效计时次数', '中位数时长ms', '分支判定') if row.get(k) != ''})
     entries = {**evidence, **starts, **observations}
+    names = getattr(getattr(source, 'context', None), 'names', None)
     repeated = Counter()
     for ident, info in evidence.items():
         edge = index.writes[ident]
@@ -148,5 +150,6 @@ def prepare_descriptions(cached, source, index, evidence, starts, observations, 
         trace = traces.get(key, [])
         start = trace[0]['开始标签'] if trace else ''
         _prepare(info, frame, source, duty, start, step_only, trace)
+        name_description(info, names, frame)
     for row in rows:
         row['动作描述'] = annotated_description(evidence[row['分支ID']])

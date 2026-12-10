@@ -19,6 +19,9 @@ def attach_context(run, branches):
         if info is None:
             continue
         info['hmi'] = item
+        # Keep the original source anchor for a verified HMI replacement.
+        if item.get('annotation_conflict') or item.get('outlet_display'):
+            info.pop('named_wording', None)
         if packet := info.get('description_context'):
             packet['hmi_terms'] = {'wording':item['text'], 'symbols':sorted({p['symbol'] for p in item['evidence']})}
             packet['basis'] = stable_id('TB4', [packet['basis'], item])

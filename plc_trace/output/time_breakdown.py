@@ -628,7 +628,7 @@ def write_breakdown(groups, descriptions, out, proc, digest, run, evidence, *, o
         owners[pair_key], annotation_owners[pair_key] = _row_owners(info, native_source)
     for row in observations or ():
         owners[_owner_key(row)] = _observation_owner(row, evidence, owners, native_source)
-    stages = read_stages(run) if branch_mode else {}
+    stages = read_stages(run, evidence) if branch_mode else {}
     kind_file = Path(run) / STEP_KINDS_FILE
     kinds = json.loads(kind_file.read_text(encoding='utf-8')) if kind_file.is_file() else {}
     if (any(s.get('fact_schema', DUTY_SCHEMA) != DUTY_SCHEMA or ('duty' in s and 'fact_schema' not in s) for s in kinds.values())

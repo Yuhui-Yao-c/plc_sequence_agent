@@ -120,24 +120,26 @@ def name_issue(text):
     return ''
 
 
-def validate_names(names, tags):
+def validate_names(names, tags, *, verified=None):
     if not isinstance(names, dict) or set(names) - tags:
         return '名称没有绑定本写点的条件或指令对象'
     for key, value in names.items():
         if issue := name_issue(value):
             return issue
-        if set(re.findall(r'\d+', value)) - set(re.findall(r'\d+', key)):
+        # A station or device number can differ from the PLC array index. Only
+        # the exact scoped XML label may introduce that additional number.
+        if value != (verified or {}).get(key) and set(re.findall(r'\d+', value)) - set(re.findall(r'\d+', key)):
             return '工艺名称的编号须与引用对象一致'
     if len({names.get(tag, tag).strip().casefold() for tag in tags}) != len(tags):
         return '不同信号不能合并为同一名称'
     return ''
 
 
-def route_phrase(route, clause):
+def route_phrase(route, clause, *, verified=None):
     if set(clause) - {'route_ref', 'names', 'evidence_refs'}:
         return '', '未确定的出口只可描述分流依据'
     names = clause.get('names', {})
-    if issue := validate_names(names, set(route['symbols'])):
+    if issue := validate_names(names, set(route['symbols']), verified=verified):
         return '', issue
     if route['selectors']:
         return '按条件分流，' + '，'.join(f'步{end}需{names.get(tag,tag)}' for end, tag in route['selectors']), ''
@@ -148,7 +150,7 @@ def route_phrase(route, clause):
     return '根据' + objects + more + '选择步' + '、'.join(map(str,route['destinations'])), ''
 
 
-def release_phrase(fact, clause):
+def release_phrase(fact, clause, *, verified=None):
     """The cited tree belongs to one source write; labels cannot select a different path."""
     if set(clause) - {'release_ref', 'names', 'group_name', 'focus', 'evidence_refs'}:
         return '', '放行分句不能指定操作或改写判据'
@@ -160,7 +162,7 @@ def release_phrase(fact, clause):
     latch = fact.get('latch')
     if latch:
         tags.add(latch['target'])
-    if issue := validate_names(names, tags):
+    if issue := validate_names(names, tags, verified=verified):
         return '', issue
     if 'group_name' in clause:
         group = clause['group_name']
@@ -195,11 +197,11 @@ def release_phrase(fact, clause):
     return '核对' + body, ''
 
 
-def write_phrase(data, clause):
+def write_phrase(data, clause, *, verified=None):
     if set(clause) - {'write_ref', 'name', 'evidence_refs'}:
         return '', '写入分句只能提供name及辅助引用'
     name = clause.get('name', data['target'])
-    if name != data['target'] and (issue := validate_names({data['target']:name}, {data['target']})):
+    if name != data['target'] and (issue := validate_names({data['target']:name}, {data['target']}, verified=verified)):
         return '', issue
     verb = {'coil_set':'置位', 'coil_reset':'复位'}[data['operation']]
     return '按条件' + verb + name, ''

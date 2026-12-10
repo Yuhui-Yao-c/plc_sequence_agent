@@ -481,6 +481,8 @@ def _build_trace_batches(df, outdir, evidence, batch_size, run_id):
             'task': (
                 '为起始步写中文动作分句actions。每个分句说明具体机构或处理对象及动作，保留有证据的目标位和多个动作对象。'
                 '逐项核验context.required_actions，为每个锚点提交{action_ref: ID}。锚点包含对象、指令、目标及原始证据引用。'
+                '优先用同一symbol的exact_mapping和已绑定的HMI名称，确切的XML名称可保留其设备编号。'
+                'name_hints只提示检索方向，须回查本作用域的实例、命令与反馈，禁止据此补写工艺名、方向、到位或归属。'
                 '如有branch_semantic，结合本写点的指令使能、互斥旁路与放行条件组织表述。'
                 '其他动作提交{subject, action, source_ref, subject_symbol, evidence_refs}。'
                 'source_ref指向本步指令效果、控制条件或注释。证据有subjects时，从同一项选择完整symbol作为subject_symbol。'
@@ -657,6 +659,9 @@ def _validate_trace(run, a, evidence, allowed, stats):
             '证据': '\n'.join(filter(None, [action_evidence_text(info, candidate), *semantic_evidence(info)])) if candidate else annotation_evidence_text(info),
             '等待判定': wait, '等待依据': wait_ref, '待核原因': reason,
         })
+        if wording := info.get('named_wording'):
+            from plc_trace.description.named_wording import naming_evidence
+            rows[-1]['证据'] += '\n' + naming_evidence(wording)
         confirmed = row.get('分支ID') or first_writes.get((row['开始标签'],row['结束标签']))
         if desc and confirmed == key and (note := info.get('hmi')):
             from plc_trace.description.hmi_delivery import describe, evidence_text

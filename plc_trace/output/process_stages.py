@@ -11,21 +11,32 @@ from plc_trace.analysis.step_duty import Duty
 from plc_trace.trace.process_visits import PLAN_FILE, VISIT_FILE
 
 
-def read_stages(run):
+def read_stages(run, evidence=None):
     path = Path(run) / PLAN_FILE
     if not path.is_file():
         return {}
     plans = json.loads(path.read_text(encoding='utf-8'))['plans']
     from plc_trace.description.hmi_delivery import records
+    from plc_trace.trace.branch_report import step_id
     terminology = records(run)
     for plan in plans.values():
-        if note := terminology.get(plan['parent']['id']):
-            plan['parent']['hmi'] = note
+        parent = plan['parent']
+        if note := terminology.get(parent['id']):
+            parent['hmi'] = note
+            if note.get('annotation_conflict') or note.get('outlet_display'):
+                continue
+        # A visit can span multiple trace endpoints. Only reuse wording for
+        # the same unique source write, never for one of the decision arms.
+        info = (evidence or {}).get(step_id(plan['label']), {})
+        wording = info.get('named_wording')
+        if (wording and info.get('description_refs') == [parent['id']]
+                and wording['original'] == parent['heading']):
+            parent['named_wording'] = wording
     return plans
 
 
 def stage_descriptions(plan):
-    parent = plan['parent']['heading']
+    parent = plan['parent'].get('named_wording', {}).get('text') or plan['parent']['heading']
     if not parent:
         parent = '等待' + ('、'.join(plan['signals']) or '本步放行条件')
     if note := plan['parent'].get('hmi'):
@@ -91,6 +102,9 @@ def stage_rows(plan):
     if fact.get('rule') in ('external_task', 'stable_feedback', 'peer_change', 'signal_handoff', 'timed_release'):
         from plc_trace.description.trace_description_report import annotation_evidence_text
         chain += '\n' + annotation_evidence_text(dict(outlet_reading=fact, description_refs=[parent['id']]))
+    if wording := parent.get('named_wording'):
+        from plc_trace.description.named_wording import naming_evidence
+        chain += '\n' + naming_evidence(wording)
     if note := parent.get('hmi'):
         from plc_trace.description.hmi_delivery import evidence_text
         chain += '\n' + evidence_text(note)

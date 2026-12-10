@@ -123,6 +123,8 @@ def _fact_text(item):
             detail += f'「{example}」'
     elif category in {'exact_mapping', 'object_binding'}:
         detail = f'名称依据 {data["symbol"]}「{data["text"]}」'
+        if data.get('lines'):
+            detail += '（' + data['source'] + '，XML行' + '、'.join(map(str, data['lines'])) + '）'
     elif category in {'start_comment', 'neighbor_comment'}:
         role = '本步注释' if item['local'] else '注释上下文'
         detail = f'{role}「{data["text"]}」'

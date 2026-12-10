@@ -2,44 +2,12 @@
 import re
 
 from plc_trace.analysis.boundary_logic import symbol
+from plc_trace.source.variable_terms import declaration
 
 
 def family(name):
     """Reading groups only. Group membership never selects another address."""
     return re.sub(r'\d+', '#', name.casefold())
-
-
-def declaration(node):
-    """Only the declared object's own prose and expressly indexed element notes."""
-    doc = next((child for child in node if isinstance(child.tag, str)
-                and child.tag.rsplit('}', 1)[-1].lower() == 'documentation'), None)
-    raw = ''.join(doc.itertext()).strip() if doc is not None else ''
-    # Some PLCopen exports append a watch table to the author's instance label.
-    group = re.search(r'<GrpComment_zh-cn>(.*?)</GrpComment_zh-cn>', raw, re.S)
-    raw = re.split(r'<Sub\s*/?>', group[1] if group else raw, maxsplit=1)[0]
-    note = ' '.join((re.sub(r'<[^>]+>', '', raw) if group else raw).split())
-    elements = {}
-    for item in node.iter('{*}ElementComment'):
-        owner = next((p for p in item.iterancestors() if p is node or
-                      p.tag.rsplit('}', 1)[-1].lower() in {'variable', 'member'}), None)
-        if owner is not node:
-            continue
-        address = symbol(item.get('element', '')).casefold()
-        texts = [' '.join(t.itertext()).strip() for t in item.findall('{*}Text')]
-        if address and any(texts):
-            elements.setdefault(address, []).append(
-                {'line': item.sourceline, 'text': ' / '.join(t for t in texts if t)})
-    site = {'name': node.get('name'), 'line': node.sourceline, 'text': note}
-    dims = node.findall('{*}type/{*}array/{*}dimension')
-    if len(dims) == 1:
-        bounds = dims[0].get('lower', ''), dims[0].get('upper', '')
-    else:
-        typename = node.findtext('{*}Type/{*}TypeName', '')
-        match = re.match(r'^\s*ARRAY\s*\[\s*(-?\d+)\s*\.\.\s*(-?\d+)\s*\]\s*OF\b', typename, re.I)
-        bounds = match.groups() if match else ()
-    if bounds and all(re.fullmatch(r'-?\d+', b) for b in bounds) and int(bounds[0]) <= int(bounds[1]):
-        site['array_bounds'] = [int(b) for b in bounds]
-    return site, elements
 
 
 def at_path(definition, parts, index):

@@ -229,6 +229,40 @@ class ProcessVisitTests(unittest.TestCase):
         self.assertIsNone(single['时长（ms）'])
         self.assertEqual(plan['reference_time']['same_window'],1)
 
+    def test_visit_wording_requires_the_same_parent_write_and_preserves_choice(self):
+        from plc_trace.source.hmi_index import BINDINGS
+        from plc_trace.trace.process_visits import PLAN_FILE
+        graph = self.graph(self.st(ST))
+        plan = self.group(graph)['carrier=76']
+        plan.update(channel='Carrier', label='Carrier=76',
+                    trace={'left_censored':0,'right_censored':0}, parent_time={'count':1,'median':28},
+                    decision_time={'count':0,'median':None})
+        plan['parent']['heading'] = '等待Permit'
+        ref = plan['parent']['id']
+        (self.root / PLAN_FILE).write_text(json.dumps({'plans': {'carrier=76': plan}}))
+        baseline, choice = stage_rows(plan)
+        wording = dict(original='等待Permit', text='等待放料许可',
+                       terms=[dict(symbol='Permit', label='放料许可', source='成员', lines=[31])])
+        def read(refs):
+            data = {'STEP:carrier=76': dict(description_refs=refs, named_wording=wording)}
+            return list(stage_rows(read_stages(self.root, data)['carrier=76']))
+        first, second = read([ref])
+        self.assertEqual(first['动作描述'], '等待放料许可')
+        self.assertIn('Permit → 放料许可', first['证据链'])
+        self.assertEqual(first['时长（ms）'], 28)
+        self.assertEqual(second, choice)
+        for refs in (['other'], [ref, 'other']):
+            self.assertEqual(read(refs), [baseline, choice])
+        wording['original'] = '等待另一许可'
+        self.assertEqual(read([ref]), [baseline, choice])
+        wording['original'] = '等待Permit'
+        note = dict(annotation_conflict=True, text='面板名称')
+        (self.root / BINDINGS).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / BINDINGS).write_text(json.dumps({'records': {ref: note}}))
+        self.assertNotIn('named_wording', read_stages(self.root, {
+            'STEP:carrier=76': dict(description_refs=[ref], named_wording=wording)
+        })['carrier=76']['parent'])
+
     def test_archived_report_keeps_source_clock_with_full_indexed_labels(self):
         graph = self.graph(self.st(ST))
         plan = self.group(graph)['carrier=76']

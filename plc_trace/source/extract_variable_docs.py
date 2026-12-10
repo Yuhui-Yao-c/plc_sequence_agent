@@ -14,6 +14,8 @@ Usage:
 import argparse, json
 from lxml import etree
 
+from plc_trace.source.variable_terms import TermIndex
+
 
 def local(e):
     return etree.QName(e).localname if isinstance(e.tag, str) else ''
@@ -26,7 +28,7 @@ def doc_text(e):
     return ''.join(doc.itertext()).strip()
 
 
-def extract(source, out):
+def extract(source, out, *, terms_path=None):
     """Extract variable-level documentation from PLC source XML.
 
     Reads <variable>/<Variable> elements and their <documentation> children.
@@ -35,27 +37,40 @@ def extract(source, out):
     docs = {}       # first seen (local) fallback
     gdocs = {}      # global-scope override
     stations = {}
-    for tag in ('{*}variable', '{*}Variable'):
-        for _, e in etree.iterparse(source, events=('end',), tag=tag,
-                                    huge_tree=True, resolve_entities=False, no_network=True):
-            name = e.get('name', '')
-            text = doc_text(e)
-            if name and text:
-                parent = e.getparent()
-                pl = local(parent) if parent is not None else ''
-                target = gdocs if pl.lower().startswith('global') else docs
-                if name not in target:
-                    target[name] = text
-                typ = e.find('{*}type/{*}derived')
-                if typ is not None and 'station' in str(typ.get('name', '')).lower():
-                    stations.setdefault(name, text)
+    terms = TermIndex() if terms_path else None
+    tags = ('{*}variable', '{*}Variable', '{*}ST', '{*}STCode', '{*}Member')
+    for _, e in etree.iterparse(source, events=('end',), tag=tags,
+                                 huge_tree=True, resolve_entities=False, no_network=True):
+        if local(e) in ('ST', 'STCode'):
+            if terms:
+                terms.add_st(e)
             e.clear()
-            while e.getprevious() is not None and local(e.getprevious()) in ('variable', 'Variable'):
-                del e.getparent()[e.getparent().index(e) - 1]
+            continue
+        name = e.get('name', '')
+        text = doc_text(e)
+        if terms and name:
+            terms.add_variable(e, text)
+        if local(e) == 'Member':
+            e.clear()
+            continue
+        if name and text:
+            parent = e.getparent()
+            pl = local(parent) if parent is not None else ''
+            target = gdocs if pl.lower().startswith('global') else docs
+            if name not in target:
+                target[name] = text
+            typ = e.find('{*}type/{*}derived')
+            if typ is not None and 'station' in str(typ.get('name', '')).lower():
+                stations.setdefault(name, text)
+        e.clear()
+        while e.getprevious() is not None and local(e.getprevious()) in ('variable', 'Variable'):
+            del e.getparent()[e.getparent().index(e) - 1]
     merged = dict(docs)
     merged.update(gdocs)
     with open(out, 'w', encoding='utf-8') as f:
         json.dump({'all': merged, 'stations': stations}, f, ensure_ascii=False, indent=1)
+    if terms:
+        terms.save(terms_path)
     return len(merged), len(stations)
 
 

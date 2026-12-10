@@ -14,7 +14,8 @@ def _extract_source_evidence(src,out,include_comments=True,include_station_ident
   Called by the same Trace preparation path as full-workflow."""
   try:
    from plc_trace.source.extract_variable_docs import extract as extract_vdocs
-   extract_vdocs(str(src),str(out/'variable_documentation.json'))
+   from plc_trace.source.variable_terms import TERMS_FILE
+   extract_vdocs(str(src),str(out/'variable_documentation.json'),terms_path=out/TERMS_FILE)
   except Exception as exc:
    print(f'variable_documentation 提取失败（不影响主流程）：{exc}',file=sys.stderr)
   if include_comments:
